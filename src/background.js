@@ -714,10 +714,10 @@ async function probe (id) {
       // the plainest sense, so it gets the state whose label and advice
       // already fit: wrong exit, pick another. First time through it gets the
       // recheck instead, and 'unknown' blocks while the retry settles it.
-      if (recheck(id, key, startedAt, 'The last check did not travel this server. Checking again.')) return
+      if (recheck(id, key, startedAt, 'The last check bypassed this server. Checking again.')) return
       delete renamed[id]
       markHealth(id, via ? 'misrouted' : 'down', via
-        ? 'A different server carried the check, not this one.'
+        ? 'A different server carried the check.'
         : 'The check bypassed this server entirely, so it is not carrying traffic.')
       return
     }
@@ -857,8 +857,8 @@ async function checkDoh () {
   log('[bulkhead] DNS-over-HTTPS is active; network.trr.mode is not 5')
   browser.notifications.create('bulkhead-doh', {
     type: 'basic',
-    title: 'DNS-over-HTTPS is switched on',
-    message: 'Every container is resolving names through one provider over your main connection, which links them back together. Set network.trr.mode to 5 in about:config.'
+    title: 'DNS-over-HTTPS is on',
+    message: 'Every container resolves names through one provider over your ordinary connection, which links them back together. Set network.trr.mode to 5 in about:config.'
   })
 }
 
@@ -1020,28 +1020,28 @@ function badgeTab (tab) {
   if (reroute) {
     text = '!'
     color = '#c50042'
-    title = `Blocked — ${fmt.rerouteText(reroute.via)}`
+    title = `Blocked: ${fmt.rerouteText(reroute.via)}`
   } else if (c && c.health === 'up') {
     // the check can be ten minutes old, so say when it was
     const where = c.custom
       ? fmt.exitName(c)
       : c.host === MULLVAD_DIRECT.host ? 'Mullvad tunnel exit' : `${c.host}, ${c.city}`
     const ago = fmt.timeAgo(c.healthAt, Date.now())
-    title = `Protected — ${where}${ago ? ` · checked ${ago}` : ''}`
+    title = `Protected: ${where}${ago ? ` · checked ${ago}` : ''}`
   } else if (c && c.health === 'unknown') {
     text = '?'
     color = '#8f6400'
-    title = 'Blocked — verifying this exit. Nothing is being sent direct.'
+    title = 'Blocked: checking this exit. Nothing is being sent direct.'
   } else if (c) {
     text = '!'
     color = '#c50042'
     const why = fmt.explainDetail(c.healthDetail, c.custom)
-    title = `Blocked — ${c.health === 'misrouted' ? 'wrong exit' : c.health === 'taken' ? 'another proxy' : 'server down'}. ${why}`.trim()
+    title = `Blocked: ${c.health === 'misrouted' ? 'wrong exit' : c.health === 'taken' ? 'another proxy' : 'server down'}. ${why}`.trim()
   } else if (managing) {
     // managed elsewhere, but not here -- say so rather than look identical
     // to a verified tab
     text = '·'
-    title = 'Not protected — no exit assigned here'
+    title = 'Not protected: no server set here'
   }
 
   // The badge is per tab, so a container whose only tab is in the background
@@ -1249,8 +1249,8 @@ async function checkAssignedOffline () {
       type: 'basic',
       title: o.listed ? `${o.host} is out of service` : `${o.host} has left Mullvad's server list`,
       message: o.listed
-        ? `The server assigned to "${name}" is out of service. Pick another in the extension settings.`
-        : `The server assigned to "${name}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in the extension settings when you can.`
+        ? `The server assigned to "${name}" is out of service. Pick another in Bulkhead's settings.`
+        : `The server assigned to "${name}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`
     })
   }
 }
@@ -1320,8 +1320,8 @@ async function assign (cookieStoreId, host) {
       return {
         ok: false,
         error: state.dohActive
-          ? `Could not look up ${relay.socksName}. DNS-over-HTTPS is switched on, and at its strictest setting Firefox will not ask Mullvad's resolver — so this name cannot be found. Set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
-          : `Could not look up ${relay.socksName}. Check the Mullvad app is connected — these names only exist inside the tunnel.`
+          ? `Could not look up ${relay.socksName}. DNS-over-HTTPS is on, and at its strictest setting Firefox will not ask Mullvad's resolver, so this name cannot be found. Set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
+          : `Could not look up ${relay.socksName}. Check the Mullvad app is connected. These names only exist inside the tunnel.`
       }
     }
     const ip = (rec.addresses || []).find(a => relaylib.isTunnelAddress(a))
@@ -1332,7 +1332,7 @@ async function assign (cookieStoreId, host) {
       return {
         ok: false,
         error: state.dohActive
-          ? `${relay.socksName} was answered from outside the tunnel, so it was refused. DNS-over-HTTPS is switched on — set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
+          ? `${relay.socksName} was answered from outside the tunnel, so it was refused. DNS-over-HTTPS is on. Set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
           : `${relay.socksName} was answered from outside the tunnel, so it was refused. Check the Mullvad app is connected.`
       }
     }
@@ -1403,7 +1403,7 @@ async function saveCustomExit (raw) {
   const port = typeof raw.port === 'number' ? raw.port : NaN
   const username = typeof raw.username === 'string' ? raw.username.slice(0, 255) : ''
   const password = typeof raw.password === 'string' ? raw.password.slice(0, 255) : ''
-  if (!host || /[\s/]/.test(host)) return { ok: false, error: 'A custom exit needs a host — an IP address or a name, nothing else.' }
+  if (!host || /[\s/]/.test(host)) return { ok: false, error: 'A custom exit needs a host: an IP address or a name, nothing else.' }
   if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port must be a number from 1 to 65535.' }
   // SOCKS5 has no password-only mode, so storing one would be a setting that
   // silently does nothing -- and a server that wanted it would refuse.
@@ -1456,7 +1456,7 @@ async function deleteCustomExit (id) {
     // routed to a proxy that no longer exists on any page of the UI.
     // Refusing is less code than orphan-handling and easier to explain.
     if (Object.keys(containers).some(cid => containers[cid] && containers[cid].host === `custom:${id}`)) {
-      return { ok: false, error: 'This exit is still assigned. Move those containers to another server first.' }
+      return { ok: false, error: 'This exit is still in use. Move its containers to another server first.' }
     }
     await browser.storage.local.set({ customExits: exits.filter(e => e.id !== id) })
     return { ok: true }

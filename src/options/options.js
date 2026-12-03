@@ -63,10 +63,10 @@
       mark.className = 'badmark'
       mark.textContent = '✗ '
       doh.append(mark, document.createTextNode(
-        'DNS-over-HTTPS is active — Firefox answered a lookup from a trusted recursive resolver, so this pref is not at 5.'
+        'DNS-over-HTTPS is on. Firefox answered a lookup from a trusted recursive resolver, so this pref is not at 5.'
       ))
     } else {
-      doh.textContent = 'No DoH seen on the last check. Firefox exposes no way to read this pref directly, so this is not a confirmation — only the absence of a warning.'
+      doh.textContent = 'No DoH seen on the last check. Firefox exposes no way to read this pref directly, so this does not confirm it is at 5.'
     }
   }
 
@@ -126,7 +126,7 @@
     if (!snapshot.privateAllowed && snapshot.containers['firefox-private']) {
       const b = document.createElement('div')
       b.className = 'banner warn'
-      b.textContent = 'Private windows are assigned, but Bulkhead is not allowed to run in them — so they are browsing unprotected. Open about:addons → Bulkhead → Details and turn on "Run in Private Windows".'
+      b.textContent = 'Private windows have a server set, but Bulkhead is not allowed to run in them, so they are browsing unprotected. Open about:addons → Bulkhead → Details and turn on "Run in Private Windows".'
       box.append(b)
     }
 
@@ -178,8 +178,8 @@
       const b = document.createElement('strong')
       b.textContent = o.host
       p.append(b, document.createTextNode((o.listed
-        ? ` — Mullvad has taken the server assigned to “${who}” out of service. `
-        : ` — the server assigned to “${who}” has gone from Mullvad's server list. `) + trafficNote(c, o.listed)))
+        ? `: Mullvad has taken the server assigned to “${who}” out of service. `
+        : `: the server assigned to “${who}” has left Mullvad's server list. `) + trafficNote(c, o.listed)))
       banner.append(p)
 
       const row = document.createElement('div')
@@ -296,7 +296,7 @@
         sub.className = 'sub'
         const ago = fmt.timeAgo(reroute ? reroute.at : c.healthAt, Date.now())
         const why = reroute
-          ? `Turn the other proxy off, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'} The server checks out.`
+          ? `Turn off the other proxy, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'} The server checks out.`
           : c.health === 'up'
             ? (c.exitIp ? `exit ${c.exitIp}` : '')
             : fmt.explainDetail(c.healthDetail, c.custom)
@@ -336,7 +336,7 @@
         const stop = document.createElement('button')
         stop.className = 'quiet danger'
         stop.textContent = ident.colorCode ? 'Stop proxying' : 'Use direct'
-        stop.title = 'Remove this exit — traffic here goes over your ordinary connection'
+        stop.title = 'Remove this exit. Traffic here then goes over your ordinary connection.'
         stop.addEventListener('click', async () => {
           stop.disabled = true
           await browser.runtime.sendMessage({ cmd: 'unassign', cookieStoreId: ident.cookieStoreId })
@@ -349,7 +349,7 @@
         copy.textContent = 'Copy about:addons'
         copy.addEventListener('click', async () => {
           await navigator.clipboard.writeText('about:addons')
-          copy.textContent = 'Copied — paste in a new tab'
+          copy.textContent = 'Copied. Paste in a new tab'
           setTimeout(() => {
             copy.textContent = 'Copy about:addons'
           }, 4000)
@@ -395,8 +395,8 @@
     $('picker-title').textContent = ident
       ? `Exit for ${ident.name}`
       : cookieStoreId === 'firefox-default'
-        ? 'Exit for default traffic'
-        : cookieStoreId === 'firefox-private' ? 'Exit for private windows' : 'Choose exit'
+        ? 'Exit for No container'
+        : cookieStoreId === 'firefox-private' ? 'Exit for Private windows' : 'Choose exit'
     const mount = $('picker-mount')
     const errBox = $('picker-error')
     errBox.textContent = ''
@@ -595,7 +595,7 @@
         // The stored password never comes back from the background page, so
         // the box starts empty and an empty box means "leave it as it is".
         input('cx-pass').value = ''
-        input('cx-pass').placeholder = e.username ? 'Password — unchanged' : 'Password'
+        input('cx-pass').placeholder = e.username ? 'Password (unchanged)' : 'Password'
         $('cx-save').textContent = 'Save'
         $('cx-cancel').hidden = false
         input('cx-label').focus()

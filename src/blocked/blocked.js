@@ -9,16 +9,16 @@
   // First sentence is always what to do next; the explanation follows.
   /** @type {Record<string, string>} */
   const EXPLAIN = Object.assign(Object.create(null), {
-    'proxy-unverified': 'Nothing to do — the page will load on its own once the check passes, usually within a second or two. Bulkhead checks a container\'s server before it lets anything through, and this check has not finished. Normal right after Firefox starts or after Mullvad reconnects.',
-    'proxy-down': 'Check this container\'s server is running — for a Mullvad exit, that the app is connected — then press Re-check and retry. The server did not answer, so Bulkhead cancelled the request rather than let Firefox find another way out. On a Mullvad exit this often clears by itself — its servers go quiet for a few seconds on every reconnect.',
-    'misrouted': 'Press Re-check and retry — if it keeps happening, pick a different server in Settings. The server answered, but traffic came out at a different exit than the one you chose.',
+    'proxy-unverified': 'Nothing to do. The page loads by itself once the check on this container\'s server passes, usually within a second or two. This is normal right after Firefox starts or Mullvad reconnects.',
+    'proxy-down': 'Check that this container\'s server is running, then press Re-check and retry. For a Mullvad server, check the Mullvad app is connected. Mullvad servers also go quiet for a few seconds on every reconnect, so this often clears by itself.',
+    'misrouted': 'Press Re-check and retry. If it keeps happening, pick a different server in Settings. The last check came out somewhere other than this container\'s server.',
     'rerouted': 'Turn off the other proxy for this container, then press Try again. Another proxy, most likely another extension, took this request off your server, so Bulkhead stopped it. Your server is fine. To use the other proxy here instead, stop proxying this container in Bulkhead.',
-    'check-taken': 'Turn off any proxy another extension sets for all of Firefox or for requests outside containers, then press Re-check and retry. Once it is off, this page also loads on its own within about a minute. That proxy took the check on this container\'s server, so Bulkhead cannot confirm where the container\'s traffic would go, and blocks it instead.',
-    'not-ready': 'Nothing to do — the page will load on its own once Bulkhead has finished starting, usually within a second or two. Firefox had only just started and Bulkhead had not finished loading its settings. Until it has, it blocks everything rather than guess which containers are meant to be protected.',
-    'unattributed': 'If this keeps happening on a site you trust, turn off Strict mode in Bulkhead\'s settings. Firefox did not say which container this request belonged to, so there was no way to tell whether it came from a protected one.',
-    'speculative': 'Nothing to do — this was not a page you asked for. Firefox was connecting to a site in advance, in case you clicked something. Those early connections do not reliably say which container they belong to, so Strict mode turns them away.',
+    'check-taken': 'Turn off any proxy another extension sets for all of Firefox or for requests outside containers, then press Re-check and retry. Once it is off, this page also loads by itself within about a minute. That proxy took the check on this container\'s server, so Bulkhead cannot confirm where the container\'s traffic would go, and blocks it instead.',
+    'not-ready': 'Nothing to do. The page loads by itself once Bulkhead has finished starting, usually within a second or two. Until its settings are loaded, Bulkhead blocks everything rather than guess which containers are protected.',
+    'unattributed': 'If this keeps happening on a site you trust, turn off Strict mode in Settings. Firefox did not say which container this request belonged to, so there was no way to tell whether it came from a protected one.',
+    'speculative': 'Nothing to do. This was not a page you asked for. Firefox was connecting to a site in advance, in case you clicked something. Those early connections do not reliably say which container they belong to, so Strict mode turns them away.',
     'no-proxy': 'Open Settings and pick a server for this container. It is set to be protected, but there is no working server saved for it, so there is nowhere for its traffic to go.',
-    'error': 'Press Re-check and retry. Something went wrong inside Bulkhead itself, and it blocked rather than let traffic through — so nothing escaped. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
+    'error': 'Press Re-check and retry. Something went wrong inside Bulkhead, so it blocked the request rather than let it through. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
   })
 
   const HINT = 'If the Mullvad app is connected and this keeps failing, close Firefox completely and open it yourself. None of your Mullvad servers is answering, which is what a Firefox outside the tunnel looks like: one opened by an app that Mullvad\'s split tunnelling excludes (a link clicked in Steam, say). Tabs with no server set are then on your real connection.'
@@ -120,8 +120,8 @@
       $('status').textContent = step.show === 'proxy-unverified' || step.show === 'check-taken'
         ? ''
         : step.show === 'rerouted'
-          ? 'This page will not load on its own while the other proxy holds the route.'
-          : 'The check failed. This page will still load on its own once one passes.'
+          ? 'This page will not load by itself while the other proxy holds the route.'
+          : 'The check failed. This page will still load by itself once one passes.'
     } else if (viaChanged && shown === 'rerouted') {
       render(shown)
     }
@@ -206,7 +206,7 @@
       // the button carries the news; a second announcement next to it would
       // just compete, and any stale "Still blocked" line is now wrong
       $('status').textContent = ''
-      retry.textContent = safeTarget ? 'Exit is back — reload page' : 'Exit is back'
+      retry.textContent = safeTarget ? 'Exit is back: reload page' : 'Exit is back'
       retry.disabled = false
     }
     poll = setInterval(tick, 2000)

@@ -22,10 +22,10 @@
   /** @type {Record<string, string>} */
   const HEALTH_LABEL = Object.assign(Object.create(null), {
     up: 'Protected',
-    down: 'Blocked — server down',
-    misrouted: 'Blocked — wrong exit',
-    unknown: 'Blocked — checking',
-    taken: 'Blocked — another proxy'
+    down: 'Blocked: server down',
+    misrouted: 'Blocked: wrong exit',
+    unknown: 'Blocked: checking',
+    taken: 'Blocked: another proxy'
   })
 
   /** @param {string | undefined} health @returns {string} */
@@ -33,7 +33,7 @@
     if (!health) return 'Not protected'
     // An unrecognised state must not render as the most reassuring label in
     // the set; fail loud instead.
-    return HEALTH_LABEL[health] || 'Blocked — unknown state'
+    return HEALTH_LABEL[health] || 'Blocked: unknown state'
   }
 
   /** @param {string | undefined} health @returns {string} */
@@ -119,7 +119,7 @@
     'speculative': 'Speculative connection',
     'preview': 'Link preview',
     'no-proxy': 'No server set',
-    'error': 'Bulkhead error — blocked to be safe'
+    'error': 'Bulkhead error, blocked to be safe'
   })
 
   /** @param {string} reason @returns {string} */
@@ -127,7 +127,7 @@
     return REASON_LABEL[reason] || reason
   }
 
-  // lower case: it follows "Blocked — " in the badge title
+  // lower case: it follows "Blocked: " in the badge title
   /** @param {string} via host:port, or '' when the request had no proxy at all @returns {string} */
   function rerouteText (via) {
     return via

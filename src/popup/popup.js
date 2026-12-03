@@ -59,7 +59,7 @@
           ? `${who}: blocked, another proxy tried to take this tab's traffic.`
           : c.health === 'up'
             ? `${who}: protected via ${fmt.exitName(c)}.`
-            : `${who}: ${fmt.healthLabel(c.health)}. Nothing is being sent direct.`
+            : `${who}. ${fmt.healthLabel(c.health)}. Nothing is being sent direct.`
         : `${who}: not protected. Traffic uses your ordinary connection.`
     if (line === announced) return
     announced = line
@@ -82,14 +82,14 @@
     if (!snapshot) return
     view.textContent = ''
     if (!snapshot.ready) {
-      msg('Starting up — traffic stays blocked until settings load.')
+      msg('Starting up. Traffic stays blocked until settings load.')
       // hydrate keeps retrying on its own; without this line a persistent
       // storage failure is indistinguishable from a slow start
-      if (snapshot.hydrateError) msg(`Cannot read settings: ${snapshot.hydrateError} — retrying.`)
+      if (snapshot.hydrateError) msg(`Cannot read settings, retrying: ${snapshot.hydrateError}`)
       return
     }
     if (!identity && cookieStoreId !== 'firefox-default' && cookieStoreId !== 'firefox-private') {
-      msg('Nothing to manage here — this page sits outside the container system.')
+      msg('Nothing to manage here. This page sits outside the container system.')
       return
     }
     const c = snapshot.containers[cookieStoreId]
@@ -103,10 +103,10 @@
   function renderSetupWarning () {
     if (!snapshot) return
     const texts = []
-    if (snapshot.dohActive) texts.push('DNS-over-HTTPS is on — it links your containers back together. Fix it →')
-    else if (!snapshot.prefsAck) texts.push('Setup unfinished — two about:config settings still to set →')
+    if (snapshot.dohActive) texts.push('DNS-over-HTTPS is on, which links your containers back together. Fix it →')
+    else if (!snapshot.prefsAck) texts.push('Setup unfinished: two about:config settings still to set →')
     // its own strip, since a policy can keep it there for good
-    if (snapshot.webrtcUnmet) texts.push('WebRTC leaks are not blocked. See Settings →')
+    if (snapshot.webrtcUnmet) texts.push('WebRTC leaks are not blocked. See Settings →')
     for (const text of texts) {
       const strip = document.createElement('button')
       strip.className = 'banner warn setup-strip'
@@ -160,14 +160,14 @@
     const p = document.createElement('p')
     p.className = 'sub'
     p.textContent = isPrivate
-      ? 'Private windows use your ordinary connection — private browsing hides nothing from the network. Give them a server of their own and they get the same treatment as everything else.'
-      : 'Tabs outside any container use your ordinary connection, and so do Bulkhead\'s own background requests. Give them a server of their own and they get the same treatment as everything else.'
+      ? 'Private windows use your ordinary connection, and private browsing hides nothing from the network. Give them a server of their own and Bulkhead blocks them if that server stops working.'
+      : 'Tabs outside any container use your ordinary connection, and so do Bulkhead\'s own background requests. Give them a server of their own and Bulkhead blocks them if that server stops working.'
     view.append(p)
 
     const md = document.createElement('button')
     md.className = 'primary'
     md.textContent = 'Use the Mullvad tunnel exit'
-    md.title = '10.64.0.1 — follows whatever server the Mullvad app is connected to'
+    md.title = '10.64.0.1, which follows whatever server the Mullvad app is connected to'
     md.addEventListener('click', async () => {
       md.disabled = true
       await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId, host: 'mullvad-direct' })
@@ -192,7 +192,7 @@
 
     const p = document.createElement('p')
     p.className = 'sub'
-    p.textContent = 'This container uses your ordinary connection. Give it a server of its own, and if that server ever stops working Bulkhead blocks this container instead of letting it fall back.'
+    p.textContent = 'This container uses your ordinary connection. Give it a server of its own and Bulkhead blocks it if that server stops working.'
     view.append(p)
 
     const btn = document.createElement('button')
@@ -251,7 +251,7 @@
       const note = document.createElement('div')
       note.className = `banner ${c.health === 'unknown' ? 'warn' : 'danger'}`
       if (c.health === 'unknown') {
-        note.textContent = 'Verifying this exit. Traffic here is blocked until it checks out.'
+        note.textContent = 'Checking this exit. Traffic here is blocked until the check passes.'
       } else {
         const lead = document.createElement('div')
         lead.textContent = fmt.explainDetail(c.healthDetail, c.custom) || 'This server is not answering.'
@@ -270,7 +270,7 @@
       const note = document.createElement('div')
       note.className = 'banner danger'
       const what = fmt.rerouteText(reroute.via)
-      note.textContent = `Turn the other proxy off for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.`
+      note.textContent = `Turn off the other proxy for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.`
       view.append(note)
     }
 
@@ -291,7 +291,7 @@
     const stop = document.createElement('button')
     stop.className = 'quiet danger'
     stop.textContent = identity ? 'Stop proxying' : 'Use direct'
-    stop.title = 'Remove this exit — traffic here goes over your ordinary connection'
+    stop.title = 'Remove this exit. Traffic here then goes over your ordinary connection.'
     stop.addEventListener('click', async () => {
       stop.disabled = true
       await browser.runtime.sendMessage({ cmd: 'unassign', cookieStoreId })
@@ -319,7 +319,7 @@
     title.className = 'sub grow'
     title.textContent = identity
       ? `Exit for ${identity.name}`
-      : cookieStoreId === 'firefox-private' ? 'Exit for private windows' : 'Exit for default traffic'
+      : cookieStoreId === 'firefox-private' ? 'Exit for Private windows' : 'Exit for No container'
     back.append(backBtn, title)
     view.append(back)
 

@@ -290,7 +290,7 @@
         const sub = document.createElement('span')
         sub.className = 'sub'
         sub.textContent = 'follows the app’s server'
-        sub.title = 'Routes through 10.64.0.1, the SOCKS endpoint of whatever server the Mullvad app is connected to. Unreachable — and therefore blocked — whenever the app is off.'
+        sub.title = 'Routes through 10.64.0.1, the SOCKS endpoint of whatever server the Mullvad app is connected to. When the app is off it cannot be reached, so traffic is blocked.'
         md.append(name, sub)
         md.addEventListener('click', () => opts.onPick('mullvad-direct'))
         frag.append(md)

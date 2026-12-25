@@ -1,74 +1,122 @@
 'use strict'
-/* global fmt */
+/* global fmt, parts */
 ;(() => {
+  const { h, mark, nameTag } = parts
+  // everything in this page's address can be chosen by another extension or
+  // a redirect, so each part is only compared, looked up or shown as text
   const q = new URLSearchParams(location.search)
-  const reason = q.get('reason') || 'unknown'
-  const container = q.get('container') || ''
+  const asked = q.get('reason') || ''
+  const reason = fmt.knownReason(asked) ? asked : 'unknown'
+  let container = q.get('container') || ''
   const url = q.get('url') || ''
+  // The target came in via a query parameter; only ever navigate somewhere
+  // that plainly came out of the address bar.
+  const safeTarget = /^https?:\/\//i.test(url) ? url : ''
 
-  // First sentence is always what to do next; the explanation follows.
-  /** @type {Record<string, string>} */
-  const EXPLAIN = Object.assign(Object.create(null), {
-    'proxy-unverified': 'Nothing to do. The page loads by itself once the check on this container\'s server passes, usually within a second or two. This is normal right after Firefox starts or Mullvad reconnects.',
-    'proxy-down': 'Check that this container\'s server is running, then press Re-check and retry. For a Mullvad server, check the Mullvad app is connected. Mullvad servers also go quiet for a few seconds on every reconnect, so this often clears by itself.',
-    'misrouted': 'Press Re-check and retry. If it keeps happening, pick a different server in Settings. The last check came out somewhere other than this container\'s server.',
-    'rerouted': 'Turn off the other proxy for this container, then press Try again. Another proxy, most likely another extension, took this request off your server, so Bulkhead stopped it. Your server is fine. To use the other proxy here instead, stop proxying this container in Bulkhead.',
-    'check-taken': 'Turn off any proxy another extension sets for all of Firefox or for requests outside containers, then press Re-check and retry. Once it is off, this page also loads by itself within about a minute. That proxy took the check on this container\'s server, so Bulkhead cannot confirm where the container\'s traffic would go, and blocks it instead.',
-    'not-ready': 'Nothing to do. The page loads by itself once Bulkhead has finished starting, usually within a second or two. Until its settings are loaded, Bulkhead blocks everything rather than guess which containers are protected.',
-    'unattributed': 'If this keeps happening on a site you trust, turn off Strict mode in Settings. Firefox did not say which container this request belonged to, so there was no way to tell whether it came from a protected one.',
-    'speculative': 'Nothing to do. This was not a page you asked for. Firefox was connecting to a site in advance, in case you clicked something. Those early connections do not reliably say which container they belong to, so Strict mode turns them away.',
-    'no-proxy': 'Open Settings and pick a server for this container. It is set to be protected, but there is no working server saved for it, so there is nowhere for its traffic to go.',
-    'error': 'Press Re-check and retry. Something went wrong inside Bulkhead, so it blocked the request rather than let it through. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
-  })
+  // states that are no failed check, or where no check comes by itself
+  const QUIET = new Set(['proxy-unverified', 'check-taken', 'tor-checking', 'assignments-damaged', 'tor-webrtc', 'tor-prefetch', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'pages-failing', 'unknown'])
+  let early = reason === 'not-ready' || reason === 'assignments-damaged'
 
-  const HINT = 'If the Mullvad app is connected and this keeps failing, close Firefox completely and open it yourself. None of your Mullvad servers is answering, which is what a Firefox outside the tunnel looks like: one opened by an app that Mullvad\'s split tunnelling excludes (a link clicked in Steam, say). Tabs with no server set are then on your real connection.'
+  const HINT = 'If the Mullvad app is connected and this keeps failing, close Firefox completely and open it yourself. None of your Mullvad servers is answering, which is what a Firefox outside the tunnel looks like: one opened by an app that Mullvad\'s split tunnelling excludes (a link clicked in Steam, say). Tabs with no exit set are then on your real connection.'
 
   /** @param {string} id @returns {HTMLElement} */
   const $ = id => /** @type {HTMLElement} */ (document.getElementById(id))
+  const retry = $('retry')
+  const circuit = $('circuit')
+  const options = $('options')
+  const load = $('load')
 
+  /** @param {HTMLElement} el @param {string} text */
+  const write = (el, text) => {
+    if (el.textContent !== text) el.textContent = text
+  }
+
+  let opened = reason
   // the reason on screen; a page opened on a wait keeps up with the exit,
   // so this can differ from the one in the URL
-  let shown = ''
+  let shown = reason
   // the screen has left that reason at some point, and from then on follows
   // the exit like a page opened on a wait
   let moved = false
   // where the other proxy wanted to take this tab's traffic, once known
   /** @type {string | undefined} */
   let via
+  /** @type {StateSnapshot | null} */
+  let last = null
+  let busy = false
+  let back = false
+  let name = ''
+  // the advice names the exit, so it waits for the first snapshot
+  let known = !(container || early)
+
+  /** @param {StateSnapshot} st */
+  const own = st => Object.hasOwn(st.containers, container) ? st.containers[container] : undefined
+  /** @param {StateSnapshot} st @param {ContainerView | undefined} c */
+  const portOf = (st, c) => c && c.provider === 'tor' ? st.torPorts.find(p => p.port === c.port) : undefined
+
+  let exitDrawn = ''
+  function draw () {
+    const c = last ? own(last) : undefined
+    const port = last ? portOf(last, c) : undefined
+    const words = fmt.blockedWords(shown, c, { container: container !== '', port, via: shown === 'rerouted' ? via : undefined })
+    // keep the slug for bug reports, but it is not an explanation
+    write($('reason'), words.label)
+    $('reason').title = shown
+    const box = $('explain')
+    box.className = `banner ${words.amber ? 'warn' : 'danger'}`
+    if (!back || !box.textContent) write(box, words.advice)
+    box.hidden = !known
+
+    retry.hidden = !words.retry
+    write(retry, busy ? 'Checking…' : back ? (safeTarget ? 'Exit is back: reload page' : 'Exit is back') : words.retry)
+    if (busy) retry.setAttribute('aria-disabled', 'true')
+    else retry.removeAttribute('aria-disabled')
+    circuit.hidden = !words.circuit
+    if (words.circuit && last) {
+      const w = fmt.circuitWords({ perSite: last.torPerSite, scope: 'site', name: name || container, now: Date.now() })
+      circuit.title = w.tip
+      circuit.ariaLabel = w.name
+    }
+    options.hidden = words.gone
+    write(options, words.retry ? 'Settings' : fmt.DAMAGE.open)
+    options.classList.toggle('primary', !words.retry)
+    load.hidden = !(words.load && safeTarget)
+
+    const e = last
+      ? fmt.blockedExit(c, port, { container: container !== '', ready: last.ready, damaged: last.damaged })
+      : { provider: '', lead: '', text: '—' }
+    const key = [e.provider, e.lead, e.text].join('\n')
+    if (key === exitDrawn) return
+    exitDrawn = key
+    $('exit').replaceChildren(...[mark(e.provider), e.lead ? h('span', { class: 'visually-hidden', text: e.lead }) : null, h('span', { text: e.text })].filter(Boolean))
+  }
+
   /** @param {string} r */
   function render (r) {
     shown = r
-    if (r !== reason) moved = true
-    // keep the slug for bug reports, but it is not an explanation
-    $('reason').textContent = fmt.reasonLabel(r)
-    $('reason').title = r
-    const explain = EXPLAIN[r] || 'Press Re-check and retry. Bulkhead blocked this request but did not record why.'
-    $('explain').textContent = r === 'rerouted' && via !== undefined
-      ? `${explain} The other route: ${via || 'no proxy at all'}.`
-      : explain
-    // the exit is up; only another try shows whether the other proxy let go
-    $('retry').textContent = r === 'rerouted' ? 'Try again' : 'Re-check and retry'
-  }
-  render(reason)
-  $('reason').classList.remove('mono')
-  $('url').textContent = url || '—'
-  browser.runtime.sendMessage({ cmd: 'blockedShown', container, reason }).catch(() => null)
-
-  if (container === 'firefox-default') {
-    $('container').textContent = 'No container'
-  } else if (container === 'firefox-private') {
-    $('container').textContent = 'Private windows'
-  } else if (container) {
-    browser.contextualIdentities.get(container).then((ident) => {
-      $('container').textContent = ident.name
-    }, () => {
-      $('container').textContent = container
-    })
+    if (r !== opened) moved = true
+    draw()
   }
 
-  // The target came in via a query parameter; only ever navigate somewhere
-  // that plainly came out of the address bar.
-  const safeTarget = /^https?:\/\//i.test(url) ? url : ''
+  write($('url'), url || '—')
+  // as the address has it, since the background holds a page to its own tab's container
+  browser.runtime.sendMessage({ cmd: 'blockedShown', container, reason: !asked || asked === 'no-exit-since-reset' ? 'unknown' : asked }).catch(() => null)
+
+  function nameIt () {
+    if (container === 'firefox-default') {
+      name = 'No container'
+    } else if (container === 'firefox-private') {
+      name = 'Private windows'
+    } else if (container) {
+      browser.contextualIdentities.get(container).then((ident) => {
+        name = fmt.shown(ident.name)
+        $('container').replaceChildren(...[h('span', { text: name }), nameTag(container, name)].filter(Boolean))
+      }, () => {
+        if (!gone) write($('container'), container)
+      })
+    }
+    if (name) write($('container'), name)
+  }
 
   // a server has been seen set here since the page opened
   let managed = false
@@ -80,6 +128,9 @@
   let poll = 0
   // a click and a poll tick can both find the exit up; navigate once
   let leaving = false
+  // healthAt when a new circuit was asked for, until the check that follows has ended
+  /** @type {number | undefined} */
+  let circuitAt
 
   function leave () {
     leaving = true
@@ -87,19 +138,50 @@
     location.replace(safeTarget)
   }
 
-  /** @param {StateSnapshot} st */
-  const own = st => Object.hasOwn(st.containers, container) ? st.containers[container] : undefined
-
   // a takeover is per tab, so this page reads its own
   /** @type {number | undefined} */
   let tabId
+  // Where the container in the address is not the tab's own, the page speaks
+  // for its tab and nothing loads by itself.
+  let foreign = false
+  let gone = false
+  /** @param {string} mine */
+  const settle = (mine) => {
+    if (!container || container === mine) return
+    foreign = true
+    container = mine
+    opened = shown = 'unknown'
+    early = false
+    known = !container
+  }
   const ownTab = browser.tabs.getCurrent().then((t) => {
     tabId = t && t.id
-  }, () => null)
+    settle((t && t.cookieStoreId) || '')
+  }, () => settle(''))
 
   /** @param {StateSnapshot} st @returns {'wait' | 'go' | 'back' | 'stop'} */
   function follow (st) {
-    const step = fmt.blockedNext(reason, st, container, managed, tabId, shown, moved)
+    last = st
+    known = true
+    const was = gone
+    gone = st.removed === true
+    if (gone) {
+      opened = shown = 'container-gone'
+      back = false
+      name = fmt.GONE.name
+      write($('container'), name)
+      draw()
+      write($('status'), '')
+      return 'wait'
+    }
+    if (was) {
+      opened = shown = foreign ? 'unknown' : reason
+      moved = false
+      nameIt()
+    }
+    const step = fmt.blockedNext(opened, st, container, managed, tabId, shown, moved)
+    // a page that was not stopped in this container leaves the loading to a press
+    if (foreign && step.next === 'go') step.next = 'back'
     const c = own(st)
     if (c) managed = true
     if (!c || c.health !== 'down') {
@@ -110,20 +192,21 @@
     }
     const mine = tabId !== undefined && Object.hasOwn(st.reroutedTabs || {}, String(tabId)) ? st.reroutedTabs[String(tabId)] : undefined
     const seen = mine && mine.id === container ? mine.via : undefined
-    const viaChanged = seen !== undefined && seen !== via
     if (seen !== undefined) via = seen
+    back = step.next === 'back'
     if (step.show && step.show !== shown) {
       render(step.show)
-      // the banner is not a live region, and unlike a page opened on the
-      // failure this one still loads by itself -- unless another proxy
-      // holds the route
-      $('status').textContent = step.show === 'proxy-unverified' || step.show === 'check-taken'
-        ? ''
-        : step.show === 'rerouted'
-          ? 'This page will not load by itself while the other proxy holds the route.'
-          : 'The check failed. This page will still load by itself once one passes.'
-    } else if (viaChanged && shown === 'rerouted') {
-      render(shown)
+      // unlike a page opened on the failure this one still loads by itself,
+      // unless another proxy holds the route
+      write($('status'), step.show === 'no-exit-since-reset'
+        ? 'The assignments were reset.'
+        : QUIET.has(step.show)
+          ? ''
+          : step.show === 'rerouted'
+            ? 'This page will not load by itself while the other proxy holds the route.'
+            : 'The check failed. This page will still load by itself once one passes.')
+    } else {
+      draw()
     }
     return step.next
   }
@@ -132,31 +215,68 @@
   function hint (st) {
     const text = shown === 'proxy-down' && fmt.tunnelHint(st, container, downAt, rechecked) ? HINT : ''
     // a live region reads out every write, changed or not
-    if ($('hint').textContent !== text) $('hint').textContent = text
+    write($('hint'), text)
   }
 
-  $('options').addEventListener('click', () => browser.runtime.openOptionsPage())
+  /** @param {StateSnapshot} st @returns {Status} */
+  const statusOf = st => fmt.status(own(st), { now: Date.now(), port: portOf(st, own(st)) })
 
-  const retry = /** @type {HTMLButtonElement} */ ($('retry'))
+  // after the user's own press the page says what stops the container now,
+  // and still leaves the loading to a click
+  /** @param {StateSnapshot} st */
+  function catchUp (st) {
+    const c = own(st)
+    if (c && c.gate.open !== true && typeof c.gate.reason === 'string' && c.gate.reason !== shown && shown !== 'rerouted') {
+      shown = c.gate.reason
+      draw()
+    }
+  }
+
+  options.addEventListener('click', async () => {
+    if (shown === 'assignments-damaged') {
+      const out = await browser.runtime.sendMessage({ cmd: 'openSettings', at: 'damaged' }).catch(() => null)
+      if (out && out.ok) return
+    }
+    browser.runtime.openOptionsPage()
+  })
+
+  load.addEventListener('click', () => {
+    if (safeTarget && !leaving) leave()
+  })
+
+  circuit.addEventListener('click', async () => {
+    if (busy || !container) return
+    await ownTab
+    const before = last ? own(last) : undefined
+    const out = await browser.runtime.sendMessage({ cmd: 'newCircuit', cookieStoreId: container, tabId }).catch(() => null)
+    if (leaving) return
+    if (out && out.ok) {
+      circuitAt = before ? before.healthAt : undefined
+      write($('status'), 'Checking again on a new circuit.')
+    }
+    tick().catch(() => null)
+  })
+
   retry.addEventListener('click', async () => {
+    if (busy) return
     if (shown === 'rerouted') {
       if (safeTarget && !leaving) leave()
       return
     }
-    retry.style.minWidth = `${retry.offsetWidth}px`
-    retry.disabled = true
-    retry.textContent = 'Checking…'
+    busy = true
+    circuitAt = undefined
+    draw()
     /** @type {StateSnapshot} */
     let st
     try {
-      if (container) await browser.runtime.sendMessage({ cmd: 'probe', cookieStoreId: container })
-      st = await browser.runtime.sendMessage({ cmd: 'getState' })
       await ownTab
+      if (container) await browser.runtime.sendMessage({ cmd: 'probe', cookieStoreId: container, tabId })
+      st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
     } catch (e) {
       // a background that cannot answer would otherwise leave a dead button
-      retry.disabled = false
-      retry.textContent = 'Re-check and retry'
-      $('status').textContent = `Bulkhead did not answer: ${e instanceof Error ? e.message : String(e)}`
+      busy = false
+      draw()
+      write($('status'), `Bulkhead did not answer: ${e instanceof Error ? e.message : String(e)}`)
       return
     }
     if (leaving) return
@@ -165,61 +285,90 @@
       leave()
       return
     }
-    retry.disabled = false
-    retry.textContent = 'Re-check and retry'
+    busy = false
     const c = own(st)
     if (c && c.health === 'down') rechecked = true
+    if (!st.ready && st.damaged) {
+      opened = shown = 'assignments-damaged'
+      moved = false
+      draw()
+      write($('status'), '')
+      return
+    }
+    catchUp(st)
+    draw()
     // with no container there is nothing to re-check
-    $('status').textContent = !st.ready
+    write($('status'), !st.ready
       ? `Bulkhead is still starting. ${st.hydrateError ? `It cannot read its settings: ${st.hydrateError}` : ''}`.trim()
       : c
-        ? `Still blocked. ${fmt.explainDetail(c.healthDetail, c.custom) || ''}`.trim()
+        ? fmt.stillBlocked(statusOf(st))
         : container
-          ? 'This container no longer has a server set.'
-          : 'This request had no container, so there is nothing to re-check. Turn off Strict mode in Settings if you need it through.'
+          ? 'This container no longer has an exit set.'
+          : 'This request had no container, so there is nothing to re-check. Turn off Strict mode in Settings if you need it through.')
     hint(st)
   })
 
   // The background probes on its own schedule; when the exit comes back, say
   // so instead of leaving a stale error page. A page that was only waiting
-  // continues the navigation the user already asked for. With no container
-  // there is nothing to follow, so no poll at all.
-  if (container) {
-    const tick = async () => {
-      const st = await browser.runtime.sendMessage({ cmd: 'getState' })
-      await ownTab
-      if (leaving) return
-      const next = follow(st)
-      hint(st)
-      if (next === 'wait') return
-      clearInterval(poll)
-      if (next === 'go' && safeTarget) {
-        leave()
-        return
-      }
-      if (next === 'stop') {
-        // a page that was waiting must not go on promising to load
-        $('status').textContent = 'This container no longer has a server set.'
-        return
-      }
-      if (!managed) return
-      // the button carries the news; a second announcement next to it would
-      // just compete, and any stale "Still blocked" line is now wrong
-      $('status').textContent = ''
-      retry.textContent = safeTarget ? 'Exit is back: reload page' : 'Exit is back'
-      retry.disabled = false
+  // continues the navigation the user already asked for.
+  async function tick () {
+    await ownTab
+    const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
+    if (leaving || busy) return
+    const next = follow(st)
+    hint(st)
+    const c = own(st)
+    if (circuitAt !== undefined && c && c.healthAt !== circuitAt) {
+      circuitAt = undefined
+      catchUp(st)
+      write($('status'), c.gate.open === true ? '' : fmt.stillBlocked(statusOf(st)))
     }
-    poll = setInterval(tick, 2000)
-    tick()
-
-    // Back can restore this page from the cache mid-leave. Its button has
-    // to work again, but it must not leave by itself: that is a Back trap.
-    window.addEventListener('pageshow', (e) => {
-      if (!e.persisted || !leaving) return
-      leaving = false
-      retry.disabled = false
-      render(shown)
-      $('status').textContent = shown === 'rerouted' ? 'Press Try again to load the page.' : 'Press Re-check and retry to load the page.'
-    })
+    if (next === 'wait') return
+    clearInterval(poll)
+    if (!container) return
+    if (next === 'go' && safeTarget) {
+      leave()
+      return
+    }
+    if (next === 'stop') {
+      // a page that was waiting must not go on promising to load
+      write($('status'), 'This container no longer has an exit set.')
+      return
+    }
+    if (!managed) return
+    // the button carries the news; a second announcement next to it would
+    // just compete, and any stale "Still blocked" line is now wrong
+    write($('status'), '')
   }
+
+  // a page with no container can only learn that it was stopped for damaged
+  // settings, so only one stopped that early asks
+  ownTab.then(() => {
+    nameIt()
+    draw()
+    if (!(container || early)) return
+    poll = setInterval(() => tick().catch(() => null), 2000)
+    // a background that does not answer must not leave the page without its advice
+    const show = () => {
+      known = true
+      draw()
+    }
+    const soon = setTimeout(show, 1000)
+    tick().catch(() => null).then(() => {
+      clearTimeout(soon)
+      show()
+    })
+  })
+
+  // Back can restore this page from the cache mid-leave. Its button has
+  // to work again, but it must not leave by itself: that is a Back trap.
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted || !leaving) return
+    leaving = false
+    busy = false
+    draw()
+    write($('status'), retry.hidden
+      ? ''
+      : retry.textContent === 'Try again' ? 'Press Try again to load the page.' : 'Press Re-check and retry to load the page.')
+  })
 })()

@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Bulkhead",
   "version": "1.0.10",
-  "description": "Gives each Firefox container its own Mullvad server. If that server stops working, the container's tabs stop loading rather than fall back to your real connection. Unofficial, not by Mullvad VPN AB.",
+  "description": "Gives each Firefox container its own exit: a Mullvad server, your own Tor or a SOCKS5 server. If that exit fails, the container stops loading pages rather than fall back to your real connection. Unofficial, not by Mullvad VPN AB or The Tor Project.",
   "author": "S4N-T0S",
   "homepage_url": "https://github.com/S4N-T0S/Bulkhead",
 
@@ -34,7 +34,7 @@
   "content_security_policy": "script-src 'self'; object-src 'none'",
 
   "background": {
-    "scripts": ["decide.js", "relays.js", "ui/fmt.js", "background.js"],
+    "scripts": ["decide.js", "relays.js", "providers.js", "ui/fmt.js", "background.js"],
     "persistent": true
   },
 

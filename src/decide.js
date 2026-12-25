@@ -15,6 +15,7 @@
   const R = {
     PROBE: 'probe',
     NOT_READY: 'not-ready',
+    DAMAGED: 'assignments-damaged',
     LOOPBACK: 'loopback',
     SPECULATIVE: 'speculative',
     UNATTRIBUTED: 'unattributed',
@@ -38,35 +39,96 @@
     // Link Preview's fetch of a linked page, see refusesPreview.
     PREVIEW: 'preview',
     ERROR: 'error',
+    TOR_DOWN: 'tor-down',
+    TOR_CHECKING: 'tor-checking',
+    TOR_NOT_EXIT: 'tor-not-exit',
+    TOR_CHECK_FAILED: 'tor-check-failed',
+    CHECK_FAILED: 'check-failed',
+    PAGES_FAILING: 'pages-failing',
+    // a Firefox setting a container on Tor needs is not in force, see torLock
+    TOR_WEBRTC: 'tor-webrtc',
+    TOR_PREFETCH: 'tor-prefetch',
+    // asking a port on this computer whether Tor is there
+    LOOK: 'look',
+    // open on a check that passed and returned no address
+    REACHABLE: 'reachable',
+    // open with nobody asked, by the user's own choice
+    UNCHECKED: 'unchecked',
     OK: 'ok'
   }
 
+  // the token sits behind the #, which Firefox shows to both listeners and never sends
   const PROBE_MARKER = 'bkh_probe'
-  const PROBE_URL = 'https://am.i.mullvad.net/json'
+  const TOKEN_RE = /^bkh_probe=([0-9a-f]{16,64})$/
   // The router sends what it refuses to this proxy. .invalid is reserved
   // by RFC 2606 and never resolves.
   const UNROUTABLE_HOST = 'bulkhead.invalid'
   const PREVIEW_HEADER = 'x-firefox-ai'
 
-  /** @param {string} url @returns {string | null} */
-  function probeToken (url) {
-    if (typeof url !== 'string') return null
-    const m = url.match(/[?&]bkh_probe=([0-9a-f]{16,64})(?:&|$)/)
-    return m ? m[1] : null
+  // The token is the whole fragment, since a page can put the marker in a
+  // query or a path. Whole strings are compared, since a prefix admits
+  // /jsonextra and /json/.. and this decides what may skip the gate.
+  /**
+   * @param {Map<string, Issued> | undefined} issued
+   * @param {string} url
+   * @returns {{ token: string, entry: Issued, exact: boolean } | null}
+   */
+  function issuedFor (issued, url) {
+    if (!(issued instanceof Map) || typeof url !== 'string') return null
+    const hash = url.indexOf('#')
+    if (hash < 0) return null
+    const m = TOKEN_RE.exec(url.slice(hash + 1))
+    if (!m) return null
+    const entry = issued.get(m[1])
+    if (!entry || typeof entry !== 'object') return null
+    return { token: m[1], entry, exact: url.slice(0, hash) === entry.url }
   }
 
-  // Identity check, not a prefix match: a prefix admits /jsonextra and
-  // /json/.. , and this is the comparison that decides whether a request may
-  // skip the gate.
-  /** @param {string} url @returns {boolean} */
-  function isProbeUrl (url) {
-    if (typeof url !== 'string') return false
+  // No tab, and both origin and document are this page's address. A web page
+  // cannot produce the three, and a copy of this page in a tab has a tab id.
+  /** @param {KillswitchState} state @param {GateRequest} req @returns {boolean} */
+  function ours (state, req) {
+    const self = state.self
+    return typeof self === 'string' && self !== '' && req.tabId === -1 && req.originUrl === self && req.documentUrl === self
+  }
+
+  /** @param {unknown} url @returns {string | null} */
+  function originOf (url) {
+    if (typeof url !== 'string') return null
     try {
-      const u = new URL(url)
-      return u.origin + u.pathname === PROBE_URL
+      const origin = new URL(url).origin
+      return origin === 'null' ? null : origin
     } catch {
-      return false
+      return null
     }
+  }
+
+  // by origin, so a changed path or query counts too
+  /** @param {Map<string, Issued> | undefined} issued @param {string} url @returns {boolean} */
+  function atIssuedOrigin (issued, url) {
+    if (!(issued instanceof Map) || issued.size === 0) return false
+    const origin = originOf(url)
+    if (origin === null) return false
+    for (const entry of issued.values()) {
+      if (entry && typeof entry === 'object' && originOf(entry.url) === origin) return true
+    }
+    return false
+  }
+
+  // the caller has already found that it is not that check
+  /** @param {KillswitchState} state @param {GateRequest} req @returns {boolean} */
+  function strayCheck (state, req) {
+    return ours(state, req) && atIssuedOrigin(state.issued, req.url)
+  }
+
+  const LOOK_RE = /^http:\/\/127\.0\.0\.1(:\d{1,5})?\/$/
+
+  // the gate judges whether the token is spent and whether a proxy is on the request
+  /** @param {KillswitchState} state @param {GateRequest} req @returns {boolean} */
+  function ownLook (state, req) {
+    const live = issuedFor(state.issued, req.url)
+    return live !== null && live.entry.kind === 'look' && live.exact && ours(state, req)
+      && LOOK_RE.test(live.entry.url) && isLoopbackUrl(req.url)
   }
 
   // Addresses that cannot leave this machine and cannot be redirected
@@ -141,8 +203,22 @@
    */
   function routedThrough (via, c, cookieStoreId) {
     return Boolean(via && via.type === 'socks' && via.proxyDNS === true
-      && via.connectionIsolationKey === cookieStoreId && probeTraversed(via, c))
+      && via.connectionIsolationKey === cookieStoreId && probeTraversed(via, c)
+      // Without the login every Tor container would be on one circuit. Firefox
+      // reports the name and never the password, so the circuit can't be told here.
+      && (via.username == null ? '' : via.username) === loginName(c))
   }
+
+  // as Firefox reports it back, the UTF-8 bytes as one character each
+  /** @param {ContainerConfig} c @returns {string} */
+  function loginName (c) {
+    if (c.provider === 'tor') return TOR_USERNAME
+    if (typeof c.username !== 'string' || c.username === '') return ''
+    return Array.from(new TextEncoder().encode(c.username), b => String.fromCharCode(b)).join('')
+  }
+
+  // the only shape of login name tor takes, and the password beside it picks the circuit
+  const TOR_USERNAME = '<torS0X>0'
 
   // Whether a stored assignment can actually be routed. Both listeners must
   // agree on this: a config the gate accepts but proxy.onRequest cannot turn
@@ -151,16 +227,26 @@
   /** @param {ContainerConfig | undefined} c @returns {boolean} */
   function usableProxy (c) {
     if (!c) return false
-    return typeof c.ip === 'string'
+    return typeof c.provider === 'string'
+      && Object.hasOwn(OPENS, c.provider)
+      // Tor is only ever the one on this computer
+      && (c.provider !== 'tor' || c.ip === TOR_HOST)
+      && typeof c.ip === 'string'
       && c.ip !== ''
+      // what the settings form refuses in a host, and Firefox in a proxy
+      && !/[\s/]/.test(c.ip)
       && Number.isInteger(c.port)
       && c.port >= 1
       && c.port <= 65535
+      && (c.username == null || typeof c.username === 'string')
+      && (c.password == null || typeof c.password === 'string')
   }
+
+  const TOR_HOST = '127.0.0.1'
 
   // an exit nothing can route
   /** @type {ContainerConfig} */
-  const REMOVED = Object.freeze({ ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' })
+  const REMOVED = Object.freeze({ provider: /** @type {Provider} */ (''), ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' })
 
   // A removed container's id still comes, on a request under way or from a
   // page another extension left open. Read as unmanaged those would leave
@@ -172,34 +258,143 @@
     return state.containers[id]
   }
 
+  // The one health value that opens an exit, by who vouches for it. Any other
+  // pairing blocks, so a verdict earned one way can't pass for another.
+  /** @type {Record<string, Record<string, Health>>} */
+  const OPENS = {
+    mullvad: { mullvad: 'up' },
+    tor: { local: 'unchecked', onion: 'reachable', reach: 'reachable', torproject: 'up', mullvad: 'up', wtfismyip: 'up', identme: 'up', ipify: 'up' },
+    custom: { off: 'unchecked', reach: 'reachable', torproject: 'up', mullvad: 'up', wtfismyip: 'up', identme: 'up', ipify: 'up', own: 'up' }
+  }
+
+  // both must be strings and own keys, so an inherited key or an array that
+  // reads as one word names nothing
+  /** @param {ContainerConfig | undefined} c @returns {Health | null} */
+  function opensWith (c) {
+    if (!c || typeof c.provider !== 'string' || typeof c.check !== 'string') return null
+    if (!Object.hasOwn(OPENS, c.provider) || !Object.hasOwn(OPENS[c.provider], c.check)) return null
+    if (c.check === 'own') {
+      // the user's own address opens on what its rule can prove
+      const rule = c.own && typeof c.own === 'object' ? c.own.rule : undefined
+      return rule === '2xx' ? 'reachable' : rule === 'ip' || rule === 'json' ? 'up' : null
+    }
+    return OPENS[c.provider][c.check]
+  }
+
+  // only an exit nobody is asked about starts open
+  /** @param {ContainerConfig | undefined} c @returns {Health} */
+  function startingHealth (c) {
+    return opensWith(c) === 'unchecked' ? 'unchecked' : 'unknown'
+  }
+
+  /** @type {Record<string, string>} */
+  const OPEN_REASON = { up: R.OK, reachable: R.REACHABLE, unchecked: R.UNCHECKED }
+  const OPEN_REASONS = new Set(Object.values(OPEN_REASON))
+
+  // an opening value that is not this config's reads as still waiting, and
+  // anything not listed as down
+  /** @type {Record<string, Record<string, string>>} */
+  const CLOSED_REASON = {
+    mullvad: { unknown: R.NOT_VERIFIED, misrouted: R.MISROUTED, taken: R.CHECK_TAKEN },
+    custom: { unknown: R.NOT_VERIFIED, misrouted: R.MISROUTED, taken: R.CHECK_TAKEN, checkfail: R.CHECK_FAILED, pagesfail: R.PAGES_FAILING },
+    tor: { unknown: R.TOR_CHECKING, misrouted: R.TOR_CHECK_FAILED, taken: R.CHECK_TAKEN, checkfail: R.TOR_CHECK_FAILED, nottor: R.TOR_NOT_EXIT, down: R.TOR_DOWN }
+  }
+
+  // the gate, the timers and every page read this one answer
+  /** @param {ContainerConfig | undefined} c @returns {{ open: boolean, reason: string }} */
+  function exitState (c) {
+    // Managed but misconfigured -- never fall through to direct.
+    if (!c || !usableProxy(c)) return { open: false, reason: R.NO_PROXY }
+    const opens = opensWith(c)
+    // no check anyone could run, so nobody is asked and nothing opens it
+    if (opens === null) return { open: false, reason: c.provider === 'custom' ? R.CHECK_FAILED : c.provider === 'tor' ? R.TOR_CHECK_FAILED : R.NO_PROXY }
+    // Anything other than this config's own opening value blocks, including
+    // 'unknown': a freshly started browser must not pass traffic over an
+    // unverified proxy.
+    if (c.health === opens) return { open: true, reason: OPEN_REASON[opens] }
+    if (typeof c.health !== 'string') return { open: false, reason: R.PROXY_DOWN }
+    const why = CLOSED_REASON[c.provider]
+    const health = Object.hasOwn(OPEN_REASON, c.health) ? 'unknown' : c.health
+    return { open: false, reason: Object.hasOwn(why, health) ? why[health] : R.PROXY_DOWN }
+  }
+
+  // WebRTC has to be held at proxy_only by this extension. Another extension
+  // or a policy holding it there can change it at any moment. The value is
+  // compared too, since after a pref changed by hand Firefox still names us
+  // the holder.
+  /** @param {unknown} setting @returns {boolean} */
+  function webrtcLocked (setting) {
+    const s = setting && typeof setting === 'object' ? /** @type {Record<string, unknown>} */ (setting) : {}
+    return s.value === 'proxy_only' && s.levelOfControl === 'controlled_by_this_extension'
+  }
+
+  // off is enough whoever holds it, since other extensions commonly do
+  /** @param {unknown} setting @returns {boolean} */
+  function prefetchOff (setting) {
+    const s = setting && typeof setting === 'object' ? /** @type {Record<string, unknown>} */ (setting) : {}
+    return s.value === false
+  }
+
+  // Tor carries no UDP, so with WebRTC free a call leaves beside it, and a
+  // prefetch lookup would ask the local resolver for a name a page links to.
+  // Only a plain true opens, so a setting nobody has read yet blocks.
+  /** @param {KillswitchState} state @param {ContainerConfig | undefined} c @returns {string} */
+  function torLock (state, c) {
+    if (!c || c.provider !== 'tor') return ''
+    const locks = state.locks
+    if (!locks || locks.webrtc !== true) return R.TOR_WEBRTC
+    if (locks.prefetch !== true) return R.TOR_PREFETCH
+    return ''
+  }
+
+  // the lock first, then the exit
+  /** @param {KillswitchState} state @param {ContainerConfig | undefined} c @returns {{ open: boolean, reason: string }} */
+  function gateState (state, c) {
+    const lock = torLock(state, c)
+    return lock ? { open: false, reason: lock } : exitState(c)
+  }
+
   /**
    * @param {KillswitchState} state
    * @param {GateRequest} req
    * @returns {Verdict}
    */
   function decide (state, req) {
-    // 0. The health probe must never be blocked by health; if it were, a
+    // 0. A health check must never be blocked by health; if it were, a
     //    container marked down could never be observed recovering and the
     //    killswitch would latch shut for good. Only a token this session
-    //    issued and still holds counts, and only towards the probe endpoint
-    //    -- the bare marker is forgeable by any web page, and a request
-    //    carrying an unrecognised token gets no special treatment anywhere,
-    //    so forging one cannot open the gate or dodge the proxy. Its route
-    //    is still checked against the container it is checking: a probe
-    //    another proxy took, or sent direct, would leak and vouch for
-    //    nothing.
-    const token = probeToken(req.url)
-    if (token && state.probeTokens.has(token) && isProbeUrl(req.url)) {
-      const target = req.probeFor
+    //    issued counts, once, behind the # of its own address, and only on
+    //    this page's own request. Neither is enough alone, since another
+    //    extension can read a token. A check off its container's route would
+    //    leak and vouch for nothing, and anything else carrying a live token
+    //    is stopped.
+    const live = issuedFor(state.issued, req.url)
+    if (live && live.entry.kind === 'check' && !live.entry.used) {
+      const target = live.entry.id
       const pc = typeof target === 'string' && Object.hasOwn(state.containers, target) ? state.containers[target] : undefined
-      if (!pc || !routedThrough(req.proxyInfo, pc, /** @type {string} */ (target))) return v(BLOCK, R.REROUTED)
+      if (!live.exact || !ours(state, req) || !pc || !routedThrough(req.proxyInfo, pc, /** @type {string} */ (target))) return v(BLOCK, R.REROUTED)
       return v(ALLOW, R.PROBE)
     }
 
     // 1. Until storage is hydrated every container would read as unmanaged
     //    and go direct -- a window that lands exactly on session restore,
     //    when a pile of tabs reloads at once. Fail closed through it.
-    if (!state.ready) return v(BLOCK, R.NOT_READY)
+    //    The same while the stored assignments cannot be read.
+    if (!state.ready) return v(BLOCK, state.damaged ? R.DAMAGED : R.NOT_READY)
+
+    //    A look belongs to No container, so with that on an exit that is down
+    //    the rules below would stop it, and Tor could never be seen coming
+    //    back. It passes once, from this page, to the address its token was
+    //    issued for, and only with no proxy on it. Nothing here opens the port
+    //    to a page.
+    if (live && live.entry.kind === 'look' && !live.entry.used) {
+      return ownLook(state, req) && req.proxyInfo == null ? v(ALLOW, R.LOOK) : v(BLOCK, R.REROUTED)
+    }
+
+    //    Our own request to the origin of a check in flight that is not that
+    //    check. If Firefox ever dropped the fragment, the check would otherwise
+    //    leave as an ordinary No container request.
+    if (strayCheck(state, req)) return v(BLOCK, R.REROUTED)
 
     const id = req.cookieStoreId
     const known = typeof id === 'string' && id !== ''
@@ -228,20 +423,10 @@
     //    branches, so relaxing strict can never re-open a container whose
     //    proxy is down; strict governs only the unattributable cases below.
     if (c) {
-      // Managed but misconfigured -- never fall through to direct.
-      if (!usableProxy(c)) return v(BLOCK, R.NO_PROXY)
+      const exit = gateState(state, c)
+      if (!exit.open) return v(BLOCK, exit.reason)
 
-      // Anything other than a confirmed-up proxy blocks, including
-      // 'unknown': a freshly started browser must not pass traffic over an
-      // unverified proxy.
-      if (c.health !== 'up') {
-        if (c.health === 'misrouted') return v(BLOCK, R.MISROUTED)
-        if (c.health === 'unknown') return v(BLOCK, R.NOT_VERIFIED)
-        if (c.health === 'taken') return v(BLOCK, R.CHECK_TAKEN)
-        return v(BLOCK, R.PROXY_DOWN)
-      }
-
-      // A verified exit says nothing about this request's route. Another
+      // An open exit says nothing about this request's route. Another
       // proxy extension registered after this one can swap in its own proxy,
       // or answer null and strip the proxy altogether -- a direct connection
       // from a container the popup calls protected. Probes never see it:
@@ -252,15 +437,16 @@
       // Firefox asks for no route for a load it will serve from cache alone,
       // and never hands loopback to a proxy; neither leaves the machine.
       //
-      // A request older than notes the router had to drop before their gates
-      // ran (sweepNotes in background.js) is neither, since what the router
-      // answered for it is no longer known.
+      // A bare request the router did see and gave no exit is neither. Its
+      // container was given this exit before the gate ran, so the request is
+      // on its way out direct. `unrouted` is also set for a request older than
+      // notes the router had to drop (sweepNotes in background.js).
       const via = req.proxyInfo
       if (via == null && req.unrouted === true && !neverProxied(req.url)) return v(BLOCK, R.NOT_READY)
       const offRoute = via == null
         ? req.routed === true && !neverProxied(req.url)
         : !routedThrough(via, c, /** @type {string} */ (id))
-      if (!offRoute) return v(ALLOW, R.OK)
+      if (!offRoute) return v(ALLOW, exit.reason)
       // Tracking protection reports a request it cancels before routing it,
       // and the router still runs afterwards, so a bare request stamped no
       // later than its route is not a strip. Pages are never cancelled that
@@ -303,14 +489,30 @@
     return !state.ready || refusesPreconnect(state, req)
   }
 
+  // A tab of a removed container loads nothing, but its page runs, and WebRTC
+  // goes by one setting for every tab. So what was held for its exit stays
+  // held while its id is on record. Anything not noted as another exit counts
+  // as Tor, since one removed before settings were read may have been.
+  /** @param {KillswitchState} state @returns {{ any: boolean, tor: boolean }} */
+  function removedHold (state) {
+    const had = state.removedOn instanceof Map ? [...state.removedOn.values()] : []
+    return { any: had.length > 0, tor: had.some(on => on !== 'exit') }
+  }
+
   // Whether WebRTC is kept to proxies. Firefox can only do that for every
-  // tab at once, so it takes an assignment and the switch left on. null
-  // while settings are unread, and the setting is left as it is.
+  // tab at once. null while settings are unread, and then the setting is left alone.
   /** @param {KillswitchState} state @returns {boolean | null} */
   function limitsWebRTC (state) {
     if (!state.ready) return null
+    const left = removedHold(state)
+    // Tor carries no UDP, so the switch has no say while a container is on
+    // Tor, usable or not.
+    for (const c of Object.values(state.containers)) {
+      if (c && typeof c === 'object' && c.provider === 'tor') return true
+    }
+    if (left.tor) return true
     if (state.limitWebRTC === false) return false
-    return Object.keys(state.containers).length > 0
+    return Object.keys(state.containers).length > 0 || left.any
   }
 
   // Link Preview fetches the linked page with no container and no tab on
@@ -323,7 +525,33 @@
     const marked = Array.isArray(req.requestHeaders)
       && req.requestHeaders.some(h => h && typeof h.name === 'string' && h.name.toLowerCase() === PREVIEW_HEADER)
     if (!marked) return false
-    return !state.ready || Object.keys(state.containers).length > 0
+    return !state.ready || Object.keys(state.containers).length > 0 || removedHold(state).any
+  }
+
+  // Firefox asks a certificate authority about a site's certificate with a
+  // request of its own (OCSP). It carries no tab and No container's label,
+  // whichever container the site was opened in. For a site opened on Tor that
+  // tells the authority which site, from the real or VPN address. No
+  // webRequest listener is shown it, so the router asks this.
+  //
+  // A site's worker can send the same content type, and a refusal would tell
+  // it that some container is on Tor. So only a request no page or worker can
+  // make is refused: no tab, type other, no origin, no document and nobody's
+  // third party, as 142, ESR 153 and 160 show their own.
+  const STATUS_TYPE = 'application/ocsp-request'
+  /** @param {unknown} url @returns {boolean} */
+  const unnamed = url => url === undefined || url === null || url === ''
+  /** @param {KillswitchState} state @param {{ tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean, requestHeaders?: { name: string, value?: string }[] }} req @returns {boolean} */
+  function refusesStatus (state, req) {
+    if (!req || typeof req !== 'object' || req.tabId !== -1 || req.method !== 'POST') return false
+    if (req.type !== 'other' || !unnamed(req.originUrl) || !unnamed(req.documentUrl) || req.thirdParty === true) return false
+    const marked = Array.isArray(req.requestHeaders) && req.requestHeaders.some(h => h && typeof h.name === 'string' && typeof h.value === 'string'
+      && h.name.toLowerCase() === 'content-type' && h.value.split(';')[0].trim().toLowerCase() === STATUS_TYPE)
+    if (!marked) return false
+    if (!state.ready) return true
+    if (!Object.values(state.containers).some(c => c && typeof c === 'object' && c.provider === 'tor')) return false
+    const id = req.cookieStoreId
+    return !usableProxy(typeof id === 'string' && id !== '' ? configOf(state, id) : undefined)
   }
 
   /** @param {RouteInfo | null | undefined} via @returns {boolean} */
@@ -336,7 +564,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, configOf, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, routedNowhere, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, PROBE_URL, ALLOW, BLOCK }
+  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesPreview, refusesStatus, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

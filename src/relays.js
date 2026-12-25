@@ -267,31 +267,31 @@
     return out
   }
 
+  // what a verdict writes on a config in memory, none of it ever stored
+  const VERDICT_FIELDS = /** @type {const} */ (['health', 'healthDetail', 'healthAt', 'exitIp'])
+
   /**
    * Rebuild the in-memory assignment map from storage while keeping the
-   * probed health of containers whose proxy config did not change.
-   * Re-hydrating must not knock a healthy container back to 'unknown' (which
-   * blocks) just because an unrelated one was edited.
+   * probed health of containers whose config did not change. Re-hydrating
+   * must not knock a healthy container back to its starting health just
+   * because an unrelated one was edited. A stored health is never read.
    * @param {Record<string, ContainerConfig>} prev
    * @param {Record<string, ContainerConfig>} next
+   * @param {(c: ContainerConfig) => Health} [starting]
    * @returns {{ containers: Record<string, ContainerConfig>, stale: string[] }}
    */
-  function mergeAssignments (prev, next) {
+  function mergeAssignments (prev, next, starting = () => 'unknown') {
     /** @type {Record<string, ContainerConfig>} */
     const containers = Object.create(null)
     /** @type {string[]} */
     const stale = []
-    for (const [id, n] of Object.entries(next)) {
-      if (!n || typeof n !== 'object') continue
+    for (const [id, raw] of Object.entries(next)) {
+      // an entry that is no config still names a container that was given an
+      // exit, so it stays as one nothing can route
+      const n = /** @type {ContainerConfig} */ ({ ...(raw && typeof raw === 'object' ? raw : {}) })
+      for (const left of VERDICT_FIELDS) delete n[left]
       const p = prev[id]
-      // Credentials count as config: a custom exit whose password changed
-      // must be re-proven, not trusted on the old verdict. So does the host
-      // -- a custom exit at 10.64.0.1:1080 and the Mullvad tunnel endpoint
-      // are the same address under different rules, and the reachability
-      // verdict one earns does not answer the question the other is asked.
-      if (p && p.ip === n.ip && p.port === n.port && p.socksHost === n.socksHost
-        && p.host === n.host && p.custom === n.custom
-        && p.username === n.username && p.password === n.password) {
+      if (p && configKey(p) === configKey(n)) {
         containers[id] = {
           ...n,
           health: p.health,
@@ -300,7 +300,7 @@
           exitIp: p.exitIp
         }
       } else {
-        containers[id] = { ...n, health: 'unknown' }
+        containers[id] = { ...n, health: starting(n) }
         stale.push(id)
       }
     }
@@ -334,12 +334,14 @@
    */
   function configKey (c) {
     // Never logged or persisted -- lives in in-memory maps only, so the
-    // credentials can safely be part of the identity. host and custom are
-    // part of it for the same reason mergeAssignments compares them: a
-    // custom exit at 10.64.0.1:1080 and the Mullvad tunnel endpoint are the
-    // same address judged by different rules, and a verdict for one must
-    // never be read as answering for the other.
-    return c ? `${c.ip}:${c.port}:${c.socksHost}:${c.host}:${c.custom === true}:${c.username || ''}:${c.password || ''}` : ''
+    // credentials can safely be part of the identity. A verdict answers for
+    // one exit judged one way, so provider and check are in it too. An array,
+    // since in a joined string a value holding the separator can pass for its
+    // neighbour.
+    if (!c) return ''
+    const own = c.own || undefined
+    return JSON.stringify([c.provider, c.check, own && own.url, own && own.rule, own && own.field,
+      c.ip, c.port, c.socksHost, c.host, c.custom === true, c.username || '', c.password || ''])
   }
 
   /**

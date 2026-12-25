@@ -54,8 +54,63 @@ footer {
 .exit-card .place { font-weight: 600; min-width: 60%; }
 .exit-card .host { color: var(--muted); }
 
-.picker { max-height: 400px; }
-.picker-list { max-height: 330px; }
+.exit-card .line { display: flex; gap: 8px; align-items: baseline; }
+.exit-card .line button { font-size: 12px; padding: 2px 9px; }
+.exit-card .host { overflow-wrap: anywhere; min-width: 0; }
+.exit-card .oneline { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.torrows .linkbtn { font-size: 12px; }
+.checksrow { display: block; }
+
+.pstub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 7px;
+  margin-bottom: -1px;
+  position: relative;
+  border: 1px solid var(--line);
+  border-top: 2px solid var(--accent-fill);
+  border-bottom-color: var(--panel);
+  border-radius: 6px 6px 0 0;
+  background: var(--panel);
+  font-size: 12px;
+  font-weight: 600;
+}
+.exit-wrap { display: flex; flex-direction: column; align-items: flex-start; }
+.exit-wrap .exit-card { align-self: stretch; }
+.exit-wrap .pstub + .exit-card { border-top-left-radius: 0; }
+
+.prows { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-s); overflow: hidden; }
+.prow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+  white-space: normal;
+}
+.prow + .prow { border-top: 1px solid var(--line); }
+.prow:focus-visible { outline-offset: -2px; }
+.prow-body { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.prow-name { font-weight: 600; }
+.prow-what { font-size: 12px; color: var(--muted); }
+.prow-state { font-size: 12px; font-weight: 600; }
+.prow-state.warn { color: var(--warn); }
+.prow-state.bad { color: var(--bad); }
+.prow-go { color: var(--muted); flex: none; }
+
+.banner > .mute { margin-top: 6px; }
+.asks { margin-top: 8px; gap: 6px; }
+.asks button { font-size: 12px; padding: 3px 10px; white-space: normal; text-align: left; }
+
+main > p { margin: 0; }
+
+/* Firefox caps a popup at 600px, so the footer gives way to the picker, to "Remove exit?" and to a view that would pass it */
+body.picking > main { padding-bottom: 8px; }
+body:is(.picking, .asking, .tight) > footer { display: none; }
 
 .backbar button { font-weight: 600; }
 

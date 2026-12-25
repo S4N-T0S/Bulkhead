@@ -195,7 +195,7 @@
     // A custom exit is the user's own SOCKS server, with no expected exit
     // name to compare a probe against. It is held to the same rule anyway:
     // unproven blocks.
-    const deadCx = await saveCustomExit({ label: 'e2e dead', host: '127.0.0.1', port: 1 })
+    const deadCx = await saveCustomExit({ label: 'e2e dead', host: '127.0.0.1', port: 1, check: 'mullvad' })
     const cxIdent = await browser.contextualIdentities.create({ name: 'bulkhead-custom', color: 'purple', icon: 'circle' })
     const cxId = cxIdent.cookieStoreId
     const cxAssign = await assign(cxId, `custom:${deadCx.id}`)
@@ -218,7 +218,7 @@
     // default context was using whenever the token sweep won the race --
     // about every other click. The runner's own SOCKS listener stands in as
     // the healthy exit, so this holds with or without a tunnel.
-    const localCx = await saveCustomExit({ label: 'e2e local', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    const localCx = await saveCustomExit({ label: 'e2e local', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'mullvad' })
     const defLocal = await assign('firefox-default', `custom:${localCx.id}`)
     if (!defLocal.ok) t(`FAIL local assign: ${defLocal.error}`)
     // The first probe can miss its 10s timeout and the retry then waits out
@@ -306,7 +306,7 @@
     }
     const takeIdent = await browser.contextualIdentities.create({ name: 'bulkhead-takeover', color: 'orange', icon: 'circle' })
     const takeId = takeIdent.cookieStoreId
-    const takeCx = await saveCustomExit({ label: 'e2e takeover', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    const takeCx = await saveCustomExit({ label: 'e2e takeover', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'mullvad' })
     await assign(takeId, `custom:${takeCx.id}`)
     if (!await waitFor(() => Boolean(state.containers[takeId] && state.containers[takeId].health === 'up'), 60000)) {
       t(`FAIL K exit never verified: ${JSON.stringify(state.containers[takeId])}`)
@@ -401,10 +401,16 @@
     const fallIdent = await browser.contextualIdentities.create({ name: 'bulkhead-fallback', color: 'yellow', icon: 'circle' })
     const fallId = fallIdent.cookieStoreId
     globalThis.testForeignFirst.add(fallId)
-    const fallCx = await saveCustomExit({ label: 'e2e fallback', host: '127.0.0.1', port: TEST_EXIT_PORT })
+    const fallCx = await saveCustomExit({ label: 'e2e fallback', host: '127.0.0.1', port: TEST_EXIT_PORT, check: 'mullvad' })
     await assign(fallId, `custom:${fallCx.id}`)
     if (!await waitFor(() => Boolean(state.containers[fallId] && state.containers[fallId].health === 'up'), 60000)) {
       t(`FAIL L exit never verified: ${JSON.stringify(state.containers[fallId])}`)
+    }
+    const laterIdent = await browser.contextualIdentities.create({ name: 'bulkhead-later', color: 'yellow', icon: 'circle' })
+    const laterId = laterIdent.cookieStoreId
+    await assign(laterId, `custom:${fallCx.id}`)
+    if (!await waitFor(() => Boolean(state.containers[laterId] && state.containers[laterId].health === 'up'), 60000)) {
+      t(`FAIL L later exit never verified: ${JSON.stringify(state.containers[laterId])}`)
     }
     await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/kill-exit`)
     const fallBefore = await carried()
@@ -419,11 +425,54 @@
     await unassign(fallId)
     await browser.contextualIdentities.remove(fallId).catch(() => null)
 
+    // Two listeners registered after Bulkhead's: one strips its answer, the
+    // next gives a list of its own, a copy of the exit and then direct. The
+    // exit is dead and still marked up, so Firefox moves on to the direct
+    // entry, and only the gate's answer for that hop stops it.
+    const ctrlIdent = await browser.contextualIdentities.create({ name: 'bulkhead-control', color: 'yellow', icon: 'circle' })
+    const ctrlId = ctrlIdent.cookieStoreId
+    /** @param {browser.proxy._OnRequestDetails} d */
+    const laterMine = d => d.url.includes('bulkhead-later') && (d.cookieStoreId === laterId || d.cookieStoreId === ctrlId)
+    /** @param {browser.proxy._OnRequestDetails} d */
+    const laterStrip = d => laterMine(d) ? null : undefined
+    /** @param {browser.proxy._OnRequestDetails} d */
+    const laterList = d => laterMine(d)
+      ? [{ type: 'socks', host: '127.0.0.1', port: TEST_EXIT_PORT, proxyDNS: true, failoverTimeout: 1, connectionIsolationKey: d.cookieStoreId }, { type: 'direct' }]
+      : undefined
+    /** @type {string[]} */
+    const laterHops = []
+    /** @param {{ url: string, cookieStoreId?: string, proxyInfo?: { type: string } | null }} d */
+    const laterSeen = (d) => {
+      if (d.cookieStoreId === laterId && d.url.includes('bulkhead-later')) laterHops.push(d.proxyInfo ? d.proxyInfo.type : 'none')
+    }
+    browser.webRequest.onBeforeRequest.addListener(laterSeen, { urls: ['<all_urls>'] })
+    browser.proxy.onRequest.addListener(laterStrip, { urls: ['<all_urls>'] })
+    browser.proxy.onRequest.addListener(laterList, { urls: ['<all_urls>'] })
+    const laterDirect = async () => (await (await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/preconnects`)).json()).direct
+    const ctrlHits = async () => (await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/later-hits`)).json()
+    const ctrlTab = await browser.tabs.create({ url: `http://control.preconnect.bulkhead.example:${TEST_CANARY_PORT}/?bulkhead-later-control`, cookieStoreId: ctrlId, active: false })
+    // a closed port takes seconds to refuse, and only then does Firefox move on
+    const ctrlArrived = await waitForAsync(async () => await ctrlHits() > 0, 12000)
+    if (ctrlTab.id !== undefined) await browser.tabs.remove(ctrlTab.id).catch(() => null)
+    await sleep(500)
+    const laterBefore = await laterDirect()
+    const laterTab = await browser.tabs.create({ url: `http://later.preconnect.bulkhead.example:${TEST_LEAK_PORT}/?bulkhead-later-page`, cookieStoreId: laterId, active: false })
+    await sleep(6000)
+    const laterHit = blockLog.find(b => b.container === laterId && b.url.includes('bulkhead-later-page'))
+    t(`L later control=${ctrlArrived} hops=${laterHops.slice(0, 2).join(',')} blocked=${laterHit ? laterHit.reason : 'NONE-LEAKED'} completed=${outcomeOf('bulkhead-later-page') === 'completed'} direct=${await laterDirect() - laterBefore} outcome=${outcomeOf('bulkhead-later-page')} all=${laterHops.join(',')}`)
+    browser.proxy.onRequest.removeListener(laterStrip)
+    browser.proxy.onRequest.removeListener(laterList)
+    browser.webRequest.onBeforeRequest.removeListener(laterSeen)
+    if (laterTab.id !== undefined) await browser.tabs.remove(laterTab.id).catch(() => null)
+    await unassign(laterId)
+    await browser.contextualIdentities.remove(laterId).catch(() => null)
+    await browser.contextualIdentities.remove(ctrlId).catch(() => null)
+
     // Firefox leaves the tab of a removed container where it is, so the page
     // goes on asking under the removed id. None of it may arrive.
     const goneIdent = await browser.contextualIdentities.create({ name: 'bulkhead-removed', color: 'red', icon: 'circle' })
     const goneId = goneIdent.cookieStoreId
-    const goneCx = await saveCustomExit({ label: 'e2e removed', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    const goneCx = await saveCustomExit({ label: 'e2e removed', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'mullvad' })
     await assign(goneId, `custom:${goneCx.id}`)
     if (!await waitFor(() => Boolean(state.containers[goneId] && state.containers[goneId].health === 'up'), 60000)) {
       t(`FAIL S exit never verified: ${JSON.stringify(state.containers[goneId])}`)
@@ -453,7 +502,7 @@
     // are third party to it.
     const trkIdent = await browser.contextualIdentities.create({ name: 'bulkhead-tracker', color: 'purple', icon: 'circle' })
     const trkId = trkIdent.cookieStoreId
-    const trkCx = await saveCustomExit({ label: 'e2e tracker', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    const trkCx = await saveCustomExit({ label: 'e2e tracker', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'mullvad' })
     await assign(trkId, `custom:${trkCx.id}`)
     if (!await waitFor(() => Boolean(state.containers[trkId] && state.containers[trkId].health === 'up'), 60000)) {
       t(`FAIL M exit never verified: ${JSON.stringify(state.containers[trkId])}`)
@@ -573,7 +622,7 @@
     // once the tail has moved; if the order changes, one of the two lines fails.
     const lastIdent = await browser.contextualIdentities.create({ name: 'bulkhead-tail', color: 'blue', icon: 'circle' })
     const lastId = lastIdent.cookieStoreId
-    const lastCx = await saveCustomExit({ label: 'e2e tail', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    const lastCx = await saveCustomExit({ label: 'e2e tail', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'mullvad' })
     await assign(lastId, `custom:${lastCx.id}`)
     if (!await waitFor(() => Boolean(state.containers[lastId] && state.containers[lastId].health === 'up'), 60000)) {
       t(`FAIL O exit never verified: ${JSON.stringify(state.containers[lastId])}`)
@@ -782,7 +831,7 @@
         return Boolean(c && c.host === relay.host)
       }, 10000)
       const resolved = state.containers[cxId]
-      const liveCx = await saveCustomExit({ label: 'e2e live', host: resolved ? resolved.ip : '', port: 1080 })
+      const liveCx = await saveCustomExit({ label: 'e2e live', host: resolved ? resolved.ip : '', port: 1080, check: 'mullvad' })
       await assign(cxId, `custom:${liveCx.id}`)
       await waitFor(() => {
         const c = state.containers[cxId]
@@ -832,7 +881,7 @@
     await sleep(1000)
 
     // status messages go through the exit when pinned, no cookies sent
-    const noticeCx = await saveCustomExit({ label: 'e2e notices', host: '127.0.0.1', port: TEST_FOREIGN_PORT })
+    const noticeCx = await saveCustomExit({ label: 'e2e notices', host: '127.0.0.1', port: TEST_FOREIGN_PORT, check: 'mullvad' })
     await assign('firefox-default', `custom:${noticeCx.id}`)
     if (!await waitFor(() => Boolean(state.containers['firefox-default'] && state.containers['firefox-default'].health === 'up'), 60000)) {
       t(`FAIL P exit never verified: ${JSON.stringify(state.containers['firefox-default'])}`)
@@ -988,8 +1037,10 @@
 
     await browser.contextualIdentities.remove(deadId).catch(() => null)
 
-    // The last server is gone, so the WebRTC setting goes back.
-    t(`Q webrtc released=${await waitForAsync(webrtcFree, 5000) && (await webrtc()).value === 'default'}`)
+    // the containers removed earlier in this run are still on record, so the
+    // WebRTC setting stays
+    const released = await waitForAsync(webrtcFree, 3000)
+    t(`Q webrtc kept=${!released && await webrtcHeld()} assigned=${Object.keys(state.containers).length} onrecord=${state.removedOn && state.removedOn.get(deadId)}`)
 
     // Only the once-per-event warnings may fire: a retired server (with a
     // tunnel, test-dead is one) and DoH. A verdict never does.

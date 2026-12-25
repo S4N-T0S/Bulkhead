@@ -12,9 +12,11 @@ const SELF = `${BASE}_generated_background_page.html`
 
 /**
  * @param {Record<string, unknown>} [storage]
+ * @param {{ id: number, incognito: boolean }[]} [windows]
+ * @param {(browser: any) => void} [rig]
  * @returns {any}
  */
-function world (storage = {}) {
+function world (storage = {}, windows = [], rig) {
   let now = 1_800_000_000_000
   /** @type {{ at: number, fn: Function }[]} */
   let timers = []
@@ -50,8 +52,10 @@ function world (storage = {}) {
     reads: 0,
     /** @type {{ id: number, cookieStoreId: string, url: string }[]} */
     tabs: [],
-    /** @type {{ id: number, incognito: boolean }[]} */
-    windows: [],
+    windows: windows.map(x => ({ ...x })),
+    // null for a Firefox that will not say
+    /** @type {string[] | null} */
+    identities: Array.from({ length: 20 }, (_, i) => `firefox-container-${i + 1}`),
     // { status, statusText, body } or { error, code }, or a promise of one
     answer: (/** @type {{ url: string, via: string }} */ req) => {
       void req
@@ -64,6 +68,7 @@ function world (storage = {}) {
     sent: [],
     // how far the scripts' clock reads behind the one the timers run on
     lag: 0,
+    loadError: '',
     get now () {
       return now
     }
@@ -138,7 +143,18 @@ function world (storage = {}) {
     },
     windows: { onRemoved: ev('windowRemoved'), onCreated: ev('windowCreated'), getAll: async () => w.windows.map(x => ({ ...x })) },
     alarms: { create () {}, onAlarm: ev('alarm') },
-    contextualIdentities: { get: async (/** @type {string} */ id) => ({ name: id }), onUpdated: ev('identityUpdated'), onRemoved: ev('identityRemoved') },
+    contextualIdentities: {
+      get: async (/** @type {string} */ id) => {
+        if (!w.identities || !w.identities.includes(id)) throw new Error(`Invalid contextual identity: ${id}`)
+        return { cookieStoreId: id, name: id }
+      },
+      query: async () => {
+        if (!w.identities) throw new Error('Contextual identities are currently disabled')
+        return w.identities.map(id => ({ cookieStoreId: id, name: id }))
+      },
+      onUpdated: ev('identityUpdated'),
+      onRemoved: ev('identityRemoved')
+    },
     runtime: { id: 'bulkhead@test', getManifest: () => ({ version: '0' }), getURL: (/** @type {string} */ p) => `${BASE}${p}`, onMessage: ev('message'), onInstalled: ev('installed'), openOptionsPage: async () => {
       w.opened++
     }, sendMessage: async (/** @type {unknown} */ msg) => {
@@ -189,11 +205,20 @@ function world (storage = {}) {
   const fire = (name, d) => {
     for (const fn of listeners[name] || []) fn(d)
   }
+  // one that answers nothing leaves the answer before it standing, as in Firefox
+  const routed = async (/** @type {object} */ d) => {
+    let answer
+    for (const fn of listeners.proxy) {
+      const a = await fn(d)
+      if (a !== undefined) answer = a
+    }
+    return answer
+  }
   // one counter for every request, as in Firefox
   let rid = 100
   ctx.fetch = async (/** @type {string} */ url) => {
     const d = { requestId: String(++rid), url: String(url), method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: 0, parentFrameId: -1, originUrl: SELF, documentUrl: SELF, cookieStoreId: 'firefox-default', incognito: false, timeStamp: now, frameAncestors: [] }
-    const a = await listeners.proxy[0](d)
+    const a = await routed(d)
     const info = Array.isArray(a) ? a[0] : a
     const via = info && info.type !== 'direct' ? { type: info.type, host: info.host, port: info.port, proxyDNS: info.proxyDNS, failoverTimeout: info.failoverTimeout, username: info.username ?? null, connectionIsolationKey: info.connectionIsolationKey ?? null } : null
     const rec = { url: d.url, via: via ? `${via.host}:${via.port}` : 'none', gate: 'allowed', password: info && info.password }
@@ -219,7 +244,15 @@ function world (storage = {}) {
   }
 
   const manifest = JSON.parse(fs.readFileSync(path.join(SRC, 'manifest.json'), 'utf8'))
-  for (const file of manifest.background.scripts) vm.runInContext(fs.readFileSync(path.join(SRC, file), 'utf8'), ctx, { filename: path.join(SRC, file) })
+  if (rig) rig(browser)
+  for (const file of manifest.background.scripts) {
+    try {
+      vm.runInContext(fs.readFileSync(path.join(SRC, file), 'utf8'), ctx, { filename: path.join(SRC, file) })
+    } catch (e) {
+      if (!rig) throw e
+      w.loadError = String(e)
+    }
+  }
 
   const flush = async () => {
     for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve))
@@ -242,6 +275,7 @@ function world (storage = {}) {
   w.ctx = ctx
   w.fire = fire
   w.route = (/** @type {object} */ d) => listeners.proxy[0](d)
+  w.routed = routed
   w.gate = (/** @type {object} */ d) => listeners.gate[0](d)
   w.message = (/** @type {object} */ msg, /** @type {object} */ sender = { id: 'bulkhead@test', url: `${BASE}options/options.html` }) => listeners.message[0](msg, sender)
   w.request = (/** @type {object} */ over = {}) => ({ requestId: String(++rid), url: 'https://example.com/', type: 'main_frame', method: 'GET', tabId: 4, frameId: 0, cookieStoreId: 'firefox-container-1', originUrl: undefined, documentUrl: undefined, frameAncestors: [], timeStamp: now, ...over })

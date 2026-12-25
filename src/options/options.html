@@ -5,6 +5,7 @@
 <title>Bulkhead settings</title>
 <link rel="stylesheet" href="../ui/base.css">
 <link rel="stylesheet" href="options.css">
+<script src="address.js"></script>
 </head>
 <body>
 <div class="page">
@@ -16,9 +17,11 @@
     </svg>
     <div>
       <h1>Bulkhead</h1>
-      <div class="sub">Every container gets its own exit, or nothing gets out</div>
+      <div class="sub">Give each container its own exit. If that exit fails, its pages are blocked.</div>
     </div>
   </header>
+
+  <div id="damaged-mount"></div>
 
   <section class="card" id="setup">
     <div class="row">
@@ -54,7 +57,7 @@
           Turns off DNS-over-HTTPS. That sounds backwards for a privacy tool, but with DoH on,
           every container resolves names through the same provider over your ordinary
           connection, which links your containers back together. With it off, each container's
-          own Mullvad server does its lookups.
+          own exit does its lookups.
         </p>
         <p class="sub">
           The trade-off: tabs that aren't going through Bulkhead will use whatever your computer
@@ -75,7 +78,7 @@
         <summary class="sub">What Bulkhead can't protect you from</summary>
         <ul class="sub">
           <li>Pages on addons.mozilla.org and other sites Firefox hides from extensions. Bulkhead
-            routes them through the container's server, but can't block them.</li>
+            routes them through the container's exit, but can't block them.</li>
           <li>All your containers sharing one DNS provider. That is what the second setting above is for.</li>
           <li>Bulkhead being switched off, crashed or uninstalled. Nothing protects you then.</li>
           <li>Anything that leaves Firefox entirely: other browsers, apps, your operating system.</li>
@@ -84,29 +87,36 @@
     </div>
   </section>
 
+  <div id="notices" role="status"></div>
+  <div id="mullvad-down" role="status"></div>
   <div id="offline-banner"></div>
 
-  <section class="card">
-    <div class="row">
+  <section class="card" id="overview-card">
+    <div class="row wrap">
       <h2>Containers</h2>
+      <span class="sub">which exit each one uses, and who checks it</span>
       <span class="grow"></span>
+      <span id="recheck-note" class="sub" role="status"></span>
       <button id="recheck-all">Re-check all</button>
     </div>
+    <p class="sub" id="exit-means">The exit is the server a container's traffic leaves through.</p>
     <div class="scroller">
       <table id="containers">
         <thead>
-          <tr><th>Container</th><th>Server</th><th>Status</th><th></th></tr>
+          <tr><th>Container</th><th>Exit</th><th>Checks</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr>
         </thead>
         <tbody id="container-rows"></tbody>
       </table>
     </div>
+    <div id="table-said" class="visually-hidden" role="status"></div>
+    <div id="overview-foot"></div>
     <div class="banner" id="no-containers" hidden>
       <strong>You don't have any containers yet.</strong>
       <p class="sub">
         Containers keep cookies and logins apart, so a work tab and a personal tab can be
-        signed in to the same site as two different people. Bulkhead pins each one to its own
-        Mullvad exit and blocks it whenever that exit is not confirmed working. The two rows
-        above cover everything outside a container.
+        signed in to the same site as two different people. Bulkhead gives each one an exit of
+        its own and blocks it if that exit stops working. The two rows above cover everything
+        outside a container.
       </p>
       <p class="sub">
         To make one: open a new tab and press and hold the <strong>+</strong> button, or install
@@ -115,22 +125,27 @@
     </div>
   </section>
 
+  <p class="sub" id="locked-why" hidden></p>
+  <fieldset class="lock" id="lock">
+  <div id="providers"></div>
+  <div id="cards-said" class="visually-hidden" role="status"></div>
+
   <section class="card">
     <h2>Protection</h2>
     <label class="row setting">
-      <span class="switch"><input type="checkbox" id="strict"></span>
+      <span class="switch"><input type="checkbox" id="strict" data-press="off"></span>
       <span class="grow">
         <strong>Strict mode</strong>
         <span class="sub block">
           Blocks requests when Firefox doesn't say which container they came from, and the
           connections Firefox makes to links before you click them.
           <strong>Turning this off lets those requests use your ordinary connection instead.</strong>
-          A container whose server is down stays blocked either way.
+          A container whose exit is down stays blocked either way.
         </span>
       </span>
     </label>
     <label class="row setting">
-      <span class="switch"><input type="checkbox" id="allow-local"></span>
+      <span class="switch"><input type="checkbox" id="allow-local" data-press="on"></span>
       <span class="grow">
         <strong>Allow loopback addresses</strong>
         <span class="sub block">
@@ -144,106 +159,75 @@
       </span>
     </label>
     <label class="row setting">
-      <span class="switch"><input type="checkbox" id="limit-webrtc" aria-labelledby="limit-webrtc-title" aria-describedby="webrtc-state limit-webrtc-text" checked disabled></span>
+      <span class="switch"><input type="checkbox" id="limit-webrtc" data-press="off" aria-labelledby="limit-webrtc-title" aria-describedby="webrtc-state limit-webrtc-text" checked disabled></span>
       <span class="grow">
         <strong id="limit-webrtc-title">Block WebRTC leaks</strong>
         <span class="sub block" id="limit-webrtc-text">
           Stops sites linking your containers through WebRTC.
           <strong>Video calls (Meet, Jitsi, Discord) stop working in every tab.</strong>
-          Applies once any server is assigned.
+          Applies once any container has an exit.
         </span>
       </span>
     </label>
+    <p id="webrtc-lock" class="sub lockline" hidden></p>
     <p id="webrtc-state" class="sub" role="status" hidden></p>
     <label class="row setting">
-      <span class="switch"><input type="checkbox" id="harden" aria-labelledby="harden-title" aria-describedby="harden-state harden-text"></span>
+      <span class="switch"><input type="checkbox" id="harden" data-press="off" aria-labelledby="harden-title" aria-describedby="harden-state harden-text"></span>
       <span class="grow">
         <strong id="harden-title">Block prefetching</strong>
         <span class="sub block" id="harden-text">
-          Stops Firefox connecting to links before you click them, server assigned or not.
+          Stops Firefox connecting to links before you click them, whether or not any container
+          has an exit.
         </span>
       </span>
     </label>
+    <p id="harden-lock" class="sub lockline" hidden></p>
     <p id="harden-state" class="sub" role="status" hidden></p>
   </section>
-
-  <section class="card">
-    <div class="row">
-      <img class="relay-icon" src="../icons/mullvad.svg" width="18" height="18" alt="">
-      <div class="grow row wrap relay-label">
-        <h2>Mullvad server list</h2>
-        <span id="relay-meta" class="sub"></span>
-      </div>
-      <button id="refresh-relays">Refresh</button>
-    </div>
-    <div id="relay-notices"></div>
-  </section>
-
-  <section class="card">
-    <div class="row">
-      <h2>Custom exits</h2>
-    </div>
-    <p class="sub">
-      Your own SOCKS5 servers, such as an SSH tunnel or a server you are trying out. They are
-      held to the same rule as every Mullvad exit: checked by fetching
-      <code>am.i.mullvad.net</code> through the server itself, blocked whenever that check
-      fails or does not travel through it. There is no expected exit to compare these
-      against, so “Protected” here only means the server answered.
-    </p>
-    <div id="custom-list"></div>
-    <form id="custom-form" class="row wrap">
-      <input id="cx-label" type="text" placeholder="Name" aria-label="Name" maxlength="60">
-      <input id="cx-host" type="text" placeholder="Host (127.0.0.1)" aria-label="Host" maxlength="255" required>
-      <input id="cx-port" type="number" min="1" max="65535" placeholder="Port" aria-label="Port" required>
-      <input id="cx-user" type="text" placeholder="Username" aria-label="Username" autocomplete="off" maxlength="255">
-      <input id="cx-pass" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password" maxlength="255">
-      <button id="cx-save" class="primary" type="submit">Add</button>
-      <button id="cx-cancel" class="quiet" type="button" hidden>Cancel</button>
-    </form>
-    <div id="custom-error" role="alert" aria-live="assertive"></div>
-    <p class="sub">
-      A hostname here is looked up by your system resolver on every connection, so use an IP
-      address where you can. Credentials are stored unencrypted in this Firefox profile. They
-      go only to the server itself, in the clear, because SOCKS5 offers nothing better.
-      When editing, an empty password box keeps the saved one; clear the username to drop both.
-    </p>
-  </section>
+  </fieldset>
 
   <section class="card">
     <div class="row">
       <h2>Recently blocked</h2>
       <span class="sub">kept in memory only · cleared when Firefox closes</span>
       <span class="grow"></span>
-      <button id="clear-log" class="quiet">Clear</button>
+      <button id="clear-log" class="quiet" data-press="takes">Clear</button>
     </div>
     <div id="block-log" class="sub">Nothing blocked yet.</div>
   </section>
 
-  <footer class="row sub">
+  <footer class="row wrap sub">
     <span id="version"></span>
     <span>·</span>
     <a href="https://github.com/S4N-T0S/Bulkhead" target="_blank" rel="noreferrer">source</a>
     <span>·</span>
     <span>GPL-3.0</span>
     <span>·</span>
-    <span>not affiliated with Mullvad VPN AB</span>
+    <span>not affiliated with Mullvad VPN AB or The Tor Project</span>
     <span class="grow"></span>
     <a href="https://s4nt0s.eu" target="_blank" rel="noreferrer">by S4N-T0S</a>
   </footer>
 </div>
 
 <dialog id="picker-dialog" aria-labelledby="picker-title">
-  <div class="row">
-    <strong id="picker-title" class="grow"></strong>
+  <div class="row pp-head">
+    <strong id="picker-title" class="title grow"></strong>
+    <span id="picker-now" class="sub now"></span>
     <button id="picker-close" class="iconbtn" aria-label="Close">✕</button>
   </div>
-  <div id="picker-error" role="alert" aria-live="assertive"></div>
   <div id="picker-mount"></div>
+  <p id="picker-said" class="visually-hidden" aria-live="polite"></p>
 </dialog>
 
 <script src="../relays.js"></script>
+<script src="../providers.js"></script>
 <script src="../ui/fmt.js"></script>
+<script src="../ui/parts.js"></script>
 <script src="../ui/picker.js"></script>
+<script src="../ui/provider-picker.js"></script>
+<script src="forms.js"></script>
+<script src="cards.js"></script>
+<script src="reset.js"></script>
 <script src="options.js"></script>
 </body>
 </html>

@@ -3,7 +3,25 @@
 // re-implement one; this file's job is state, I/O, health and what the user
 // sees. relays.js owns the relay-list logic.
 
-/* global decide, configOf, refusesRoute, limitsWebRTC, refusesPreview, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, PROBE_URL, relaylib, fmt */
+/* global decide, configOf, exitState, gateState, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
+
+// Any extension can open this page's address in a tab. That copy's router
+// would register after the real one and win, from state of its own. First
+// statement, since a listener added after the first turn misses requests.
+if (isCopy()) throw new Error('bulkhead: not the background page')
+
+// getBackgroundPage() can name a frame of the old document after a reload in
+// place. A failed lookup stops nothing, since a throw here leaves no gate.
+/** @returns {boolean} */
+function isCopy () {
+  if (window !== top || typeof browser === 'undefined') return true
+  try {
+    return /** @type {browser.extension.ViewType[]} */ (['tab', 'popup', 'sidebar']).some(type => browser.extension.getViews({ type }).includes(window))
+  } catch (e) {
+    log('[bulkhead] could not ask which view this is:', String(e))
+    return false
+  }
+}
 
 // How long Firefox ignores this proxy after it fails -- a blacklist
 // duration, not a grace period (nsIProtocolProxyService: "the length of time
@@ -13,7 +31,9 @@
 // immediately, so the gate, not the blacklist, decides what happens.
 const FAILOVER_SECONDS = 1
 
-const PROBE_TIMEOUT_MS = 10000
+const CHECK_MAX_BYTES = 8 * 1024
+// a failed check's error event can land after its fetch has settled
+const CHECK_ERROR_WAIT_MS = 250
 // A check that did not travel its own server, or came out at another, is
 // re-run once a moment later, past FAILOVER_SECONDS, before any verdict.
 // Only a mis-carry that repeats is evidence worth convicting on.
@@ -32,6 +52,9 @@ const NOTICES_URL = 'https://mullvad.net/en/__data.json'
 const NOTICES_MAX_BYTES = 64 * 1024
 const BLOCK_LOG_MAX = 200
 const BLOCK_LOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const BLOCK_LOG_URL_MAX = 2048
+const NAME_MAX = 253
+const VIA_MAX = NAME_MAX + 6
 
 const HARD_PROXY_ERRORS = new Set([
   'NS_ERROR_PROXY_CONNECTION_REFUSED',
@@ -60,29 +83,37 @@ const ERROR_PROBE_COOLDOWN_MS = 15000
 /** @type {Map<string, number>} */
 const lastErrorProbe = new Map()
 
+/** @type {{ webrtc?: boolean, prefetch?: boolean }} */
+const locks = {}
+// counted so a read answered after a change can't open what the change shut
+const lockEvents = { webrtc: 0, prefetch: 0 }
+
 // Read synchronously on every request, so it lives in memory. Never a
 // storage round-trip inside a listener: each async gap is a race.
 /** @type {KillswitchState} */
 const state = {
   ready: false,
   hydrateError: '',
+  damaged: '',
+  locks,
   dohActive: false,
   strict: true,
   allowLocal: false,
   limitWebRTC: true,
   containers: Object.create(null),
   removed: new Set(),
-  probeTokens: new Set()
+  removedOn: new Map(),
+  self: location.href,
+  issued: new Map()
 }
 
 const removed = /** @type {Set<string>} */ (state.removed)
+const removedOn = /** @type {Map<string, 'tor' | 'exit' | 'unread'>} */ (state.removedOn)
 // the two contexts that are no container never match, so neither can be taken for removed
 const CONTAINER_ID = /^firefox-container-\d{1,15}$/
 // past this many a removal is left alone and its assignment stays in force
 const REMOVED_MAX = 1000
 
-/** @type {Map<string, string>} */
-const probeTargets = new Map()
 // token -> the proxy the gate saw carrying that probe, or null for a request
 // that travelled direct. A probe answers "did this reach the network", and
 // only this says "through the server it was supposed to".
@@ -92,6 +123,39 @@ const probeRoute = new Map()
 // a taken check from a dead server
 /** @type {Set<string>} */
 const probeStopped = new Set()
+// request id -> token of the check it was taken for, kept until the request
+// ends so a late error still reads as the check's own
+/** @type {Map<string, string>} */
+const checkRequests = new Map()
+const CHECK_REQUESTS_CAP = 500
+/** @type {Map<string, string>} */
+const checkErrors = new Map()
+/** @type {Map<string, (code: string) => void>} */
+const checkErrorWaits = new Map()
+// cookieStoreId -> when its checker was last asked
+/** @type {Map<string, number>} */
+const lastAsked = new Map()
+/** @type {Map<string, { hosts: [string, number][] }>} */
+const pageFails = new Map()
+// tabId -> host of the page it shows, for requests that name no page
+/** @type {Map<number, string>} */
+const tabSite = new Map()
+// never stored, so a restart is new circuits everywhere
+const torLogins = providers.createTorLogins(randomToken, Date.now, tabSite)
+/** @type {TorPort[]} */
+let torPortList = providers.torPorts(undefined)
+// port -> true answers like Tor, false nothing listening, null can't tell
+/** @type {Map<number, { found: boolean | null, at: number }>} */
+const torSeen = new Map()
+/** @type {Map<number, { pressed: boolean, done: Promise<boolean | null | undefined> }>} */
+const looking = new Map()
+/** @type {Map<number, number>} */
+const lookedAt = new Map()
+/** @type {Map<number, number>} */
+const errorLookAt = new Map()
+// cookieStoreId -> the site the exit address on show was seen from, '' for the container's own circuit
+/** @type {Map<string, string>} */
+const seenFor = new Map()
 // cookieStoreId -> the config fingerprint being probed, so a result that
 // lands after the assignment changed can be recognised and discarded
 /** @type {Map<string, string>} */
@@ -105,10 +169,20 @@ const probesInFlight = new Map()
 const rechecked = new Map()
 /** @type {BlockEntry[]} */
 const blockLog = []
+// kept beside the list so no page is sent the mark
+/** @type {WeakSet<BlockEntry>} */
+const privateBlocks = new WeakSet()
+// declared above the gate, or a fault at load could leave the gate throwing
+// before its cancel
+/** @type {Set<number>} */
+const privateWindows = new Set()
+// until the open windows are counted nobody knows that none is private
+let windowsCounted = false
 // Set when blocked.html actually renders; how the e2e run proves the
 // redirect survives, not just the cancellation.
 /** @type {{ t: number, container: string, reason: string } | null} */
 let lastBlockedPage = null
+const SHOWN_MAX = 64
 /** @type {Set<string>} */
 const offlineNotified = new Set()
 // cookieStoreId -> the host the configured server appears to have been
@@ -152,17 +226,31 @@ function serialize (fn) {
 
 async function hydrate () {
   return serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'strict', 'allowLocal', 'limitWebRTC'])
-    state.strict = s.strict !== false
-    state.allowLocal = s.allowLocal === true
-    state.limitWebRTC = s.limitWebRTC !== false
-    // Health survives for containers whose proxy config did not change;
-    // everything else starts at 'unknown', which blocks until proven up.
-    // Health is never persisted: a restarted browser trusts nothing.
-    const { containers, stale } = relaylib.mergeAssignments(state.containers, s.containers || {})
+    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening'])
+    // Read as none, every container that had an exit would go direct. A list
+    // that reads again after damage was put there by something else.
+    const reads = lost(s.containers) ? undefined : providers.assignments(s.containers)
+    if (!reads || (state.damaged && !mended)) {
+      // once running, what is stored beside a damaged value may not loosen anything in force
+      if (!state.ready) readSettings(s)
+      if (!reads) damagedBy(s.containers)
+      throw new Error(fmt.DAMAGE.read)
+    }
+    readSettings(s)
+    // Health survives for containers whose config did not change. Everything
+    // else starts where startingHealth says. Health is never persisted, so a
+    // restarted browser trusts no earlier verdict.
+    const { containers, stale } = relaylib.mergeAssignments(state.containers, readContainers(s), startingHealth)
+    // only the first clean read says what a container removed before it had
+    const settle = () => {
+      if (state.ready || state.damaged) return
+      for (const [id, on] of removedOn) if (on === 'unread' && !(id in containers)) removedOn.delete(id)
+    }
+    settle()
     // a removed container's assignment can still be stored, and is not taken up again
     for (const id of removed) {
       if (!(id in containers)) continue
+      noteRemovedOn(id, containers[id])
       delete containers[id]
       if (stale.includes(id)) stale.splice(stale.indexOf(id), 1)
       unassign(id, true).catch(() => null)
@@ -187,15 +275,112 @@ async function hydrate () {
     for (const id of rechecked.keys()) {
       if (!(id in containers) || stale.includes(id)) rechecked.delete(id)
     }
+    for (const id of [...pageFails.keys(), ...lastAsked.keys()]) {
+      if (!(id in containers) || stale.includes(id)) {
+        pageFails.delete(id)
+        lastAsked.delete(id)
+      }
+    }
+    // a container that left Tor, or whose port or check changed, starts on unused circuits
+    for (const id of new Set([...torLogins.ids(), ...seenFor.keys()])) {
+      if (!(id in containers) || containers[id].provider !== 'tor' || stale.includes(id)) {
+        torLogins.forget(id)
+        seenFor.delete(id)
+      }
+    }
+    for (const id of stale) {
+      const c = containers[id]
+      const seen = c.provider === 'tor' && usableProxy(c) ? torSeen.get(c.port) : undefined
+      // nothing was listening there at the last look, so it does not start open
+      if (seen && seen.found === false) Object.assign(c, { health: 'down', healthDetail: NOTHING_LISTENING, healthAt: seen.at })
+    }
+    watchResponses(Object.values(containers).some(unasked))
+    // read before anything can pass, or Tor tabs restored at start would open
+    // on the blocked page
+    if (Object.values(containers).some(c => c.provider === 'tor')) await readLocks()
+    settle()
     state.ready = true
     state.hydrateError = ''
+    undamaged()
     log('[bulkhead] ready, managed:', Object.keys(containers))
-    for (const id of stale) probe(id)
+    for (const id of stale) probe(id, { asked: true })
     Promise.all(Object.keys(containers).map(containerName)).then(updateAllBadges)
     checkAssignedOffline()
     checkDoh()
+    for (const told of afterRead.splice(0)) told()
     syncWebRTC()
+    syncPrefetch()
   })
+}
+
+/** @type {(() => void)[]} */
+const afterRead = []
+
+/** @param {Record<string, any>} s */
+function readSettings (s) {
+  state.strict = s.strict !== false
+  state.allowLocal = s.allowLocal === true
+  state.limitWebRTC = s.limitWebRTC !== false
+  state.hardening = s.hardening === true
+  state.torEnabled = s.torEnabled !== false
+  state.torPerSite = s.torPerSite !== false
+  torPortList = providers.torPorts(s.torPorts)
+}
+
+// set for the read that follows a reset's or a save's own write
+let mended = false
+
+// Bulkhead never takes the key away, so nothing stored while a list is held
+// here is damage. Read as no assignments, every container would go direct.
+/** @param {unknown} raw @returns {boolean} */
+function lost (raw) {
+  return raw === undefined && state.ready && Object.keys(state.containers).length > 0
+}
+
+/** @param {unknown} raw */
+function damagedBy (raw) {
+  // an earlier reset or save does not cover damage seen now
+  mended = false
+  const kind = fmt.damageKind(raw)
+  if (state.damaged === kind) return
+  state.damaged = kind
+  log(`[bulkhead] the stored assignments cannot be read (${kind})`)
+  updateAllBadges()
+}
+
+function undamaged () {
+  if (!state.damaged) return
+  state.damaged = ''
+  updateAllBadges()
+}
+
+// one damaged value says the others may have been changed too
+/** @returns {{ ok: false, damaged: true, code: string, error: string }} */
+function refusedDamaged () {
+  return { ok: false, damaged: true, code: 'damaged', error: fmt.DAMAGE.refusal }
+}
+
+/** @type {ContainerConfig} */
+const NO_EXIT = Object.freeze({ provider: /** @type {Provider} */ (''), ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' })
+
+// The check comes from the exit's or port's own record. The copy on the
+// container never decides, so a stale one can't leave an exit unchecked.
+/** @param {Record<string, any>} s @returns {Record<string, ContainerConfig>} */
+function readContainers (s) {
+  const ports = providers.torPorts(s.torPorts)
+  /** @type {Record<string, ContainerConfig>} */
+  const out = Object.create(null)
+  for (const [id, raw] of Object.entries(providers.assignments(s.containers) || {})) {
+    // An entry that is no config still names a container that was given an
+    // exit, so it is kept as one nothing can route.
+    const c = providers.readContainer(raw) || NO_EXIT
+    const { check, own } = providers.resolveCheck(c, s.customExits, ports)
+    const copied = Object.hasOwn(c, 'check') || Object.hasOwn(c, 'own')
+    const full = { ...c, check, own }
+    if (copied && relaylib.configKey(c) !== relaylib.configKey(full)) log(`[bulkhead] ${id}: the check stored with it differs from its exit's, using the exit's`)
+    out[id] = full
+  }
+  return out
 }
 
 // The router holds requests until settings have been read once, or this
@@ -214,11 +399,14 @@ const firstRead = new Promise((resolve) => {
 })
 setTimeout(endFirstRead, FIRST_READ_MAX_MS)
 
+let hydrateRun = 0
+
 // Failing to read storage leaves the gate blocking everything, which is the
 // right direction but a dead end without a retry: nothing would ever clear
 // it and the popup would claim to be starting up forever.
 async function hydrateWithRetry () {
-  for (let attempt = 0; ; attempt++) {
+  const run = ++hydrateRun
+  for (let attempt = 0; run === hydrateRun; attempt++) {
     try {
       await hydrate()
       endFirstRead()
@@ -234,7 +422,8 @@ async function hydrateWithRetry () {
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return
-  if (changes.containers || changes.strict || changes.allowLocal || changes.limitWebRTC) hydrateWithRetry()
+  if (changes.containers || changes.customExits || changes.torPorts || changes.torEnabled || changes.torPerSite
+    || changes.strict || changes.allowLocal || changes.limitWebRTC || changes.hardening) hydrateWithRetry()
 })
 
 // proxy_only is the only policy that keeps the Mullvad app's exit address
@@ -248,19 +437,23 @@ const WEBRTC_POLICY = 'proxy_only'
 let webrtcQueue = Promise.resolve()
 // wanted and not in effect
 let webrtcUnmet = false
+// above 0 while a container is being put on Tor, so both settings are in
+// force before it is stored
+let torHold = 0
 // last call made while outranked, so it isn't repeated
 let webrtcShadow = ''
 
 function syncWebRTC () {
   const next = webrtcQueue.then(async () => {
-    const want = limitsWebRTC(state)
+    const want = torHold > 0 ? true : limitsWebRTC(state)
     if (want === null) return
     const policy = browser.privacy.network.webRTCIPHandlingPolicy
+    const heard = lockEvents.webrtc
     let now = await policy.get({})
     const ours = now.levelOfControl === 'controlled_by_this_extension'
     const outranked = !ours && now.levelOfControl !== 'controllable_by_this_extension'
     if (!outranked) webrtcShadow = ''
-    if (want && !(ours && now.value === WEBRTC_POLICY) && webrtcShadow !== 'set') {
+    if (want && !webrtcLocked(now) && webrtcShadow !== 'set') {
       // if outranked, Firefox applies it once the other lets go
       await policy.set({ value: WEBRTC_POLICY })
       now = await policy.get({})
@@ -276,13 +469,93 @@ function syncWebRTC () {
       if (ours) log('[bulkhead] WebRTC policy cleared')
     }
     webrtcUnmet = want && now.value !== WEBRTC_POLICY
+    if (heard === lockEvents.webrtc) locks.webrtc = webrtcLocked(now)
   })
   webrtcQueue = next.catch((e) => {
     // may not have applied, so warn
-    webrtcUnmet = limitsWebRTC(state) === true
+    webrtcUnmet = torHold > 0 || limitsWebRTC(state) === true
+    locks.webrtc = false
     log('[bulkhead] WebRTC policy failed:', String(e))
   })
   return webrtcQueue
+}
+
+// Held off while a container is on Tor or the user's switch is on, and
+// otherwise given back wherever it is still ours. That goes by what Firefox
+// reports, so a hold left by an earlier session is given back too.
+/** @type {Promise<unknown>} */
+let prefetchQueue = Promise.resolve()
+// made while outranked, so it isn't repeated
+let prefetchShadow = false
+
+/** @returns {boolean} */
+function torWanted () {
+  return torHold > 0 || Object.values(state.containers).some(c => c && c.provider === 'tor') || removedHold(state).tor
+}
+
+function syncPrefetch () {
+  const next = prefetchQueue.then(async () => {
+    const setting = browser.privacy.network.networkPredictionEnabled
+    const heard = lockEvents.prefetch
+    let now = await setting.get({})
+    const ours = now.levelOfControl === 'controlled_by_this_extension'
+    const outranked = !ours && now.levelOfControl !== 'controllable_by_this_extension'
+    if (!outranked) prefetchShadow = false
+    const tor = torWanted()
+    if (tor || (state.ready && state.hardening === true)) {
+      // Ours with another value in force is a pref changed by hand, and the same
+      // call puts it back. Outranked, it is made once.
+      if (!(ours && now.value === false) && !prefetchShadow) {
+        // a refusal leaves the read below to say what is in force
+        await setting.set({ value: false }).catch(e => log('[bulkhead] prefetching could not be set:', String(e)))
+        now = await setting.get({})
+        if (outranked) prefetchShadow = true
+        if (tor) log(prefetchOff(now) ? '[bulkhead] prefetching held off for Tor' : `[bulkhead] prefetching is held on elsewhere (${now.levelOfControl})`)
+      }
+    } else if (ours && state.ready && !state.damaged) {
+      await setting.clear({})
+      now = await setting.get({})
+      log('[bulkhead] prefetching given back')
+    }
+    if (heard === lockEvents.prefetch) locks.prefetch = prefetchOff(now)
+  })
+  prefetchQueue = next.catch((e) => {
+    locks.prefetch = false
+    log('[bulkhead] prefetch setting failed:', String(e))
+  })
+  return prefetchQueue
+}
+
+// only reads, so it can run where nothing may be changed yet
+async function readLocks () {
+  try {
+    const heard = { ...lockEvents }
+    const [webrtc, prefetch] = await Promise.all([
+      browser.privacy.network.webRTCIPHandlingPolicy.get({}),
+      browser.privacy.network.networkPredictionEnabled.get({})
+    ])
+    if (heard.webrtc === lockEvents.webrtc) locks.webrtc = webrtcLocked(webrtc)
+    if (heard.prefetch === lockEvents.prefetch) locks.prefetch = prefetchOff(prefetch)
+    return { webrtc, prefetch }
+  } catch (e) {
+    locks.webrtc = false
+    locks.prefetch = false
+    log('[bulkhead] Tor\'s settings could not be read:', String(e))
+    return null
+  }
+}
+
+// Another extension taking or leaving either setting is reported within
+// milliseconds. A pref changed by hand reports nothing, so each page load
+// in a Tor container has both read. That change is seen one load late. It
+// takes someone at this computer's own settings, so that is accepted.
+function watchLocks () {
+  readLocks().then((now) => {
+    if (!now) return
+    const mine = (/** @type {{ levelOfControl: string }} */ s) => s.levelOfControl === 'controlled_by_this_extension'
+    if (mine(now.webrtc) && !webrtcLocked(now.webrtc)) syncWebRTC()
+    if (mine(now.prefetch) && !prefetchOff(now.prefetch)) syncPrefetch()
+  })
 }
 
 // Router: picks the SOCKS exit for each request. Fires before webRequest,
@@ -292,47 +565,85 @@ function syncWebRTC () {
 function route (d, note = true) {
   // Firefox waits for the promise before it goes on to the gate
   if (!firstReadOver) return firstRead.then(() => route(d, note))
-  const token = probeToken(d.url)
-  if (token) {
-    const target = probeTargets.get(token)
-    if (target !== undefined && isProbeUrl(d.url)) {
-      const c = state.containers[target]
-      // Probes originate from this background page, not the container, so
+  const answer = exitFor(d, note)
+  // A request sent bare while its container had no exit could pass the gate
+  // later as a load from cache, so anything but an exit is noted too.
+  if (note && d.type !== 'speculative' && !(Array.isArray(answer) && answer[0] !== UNROUTABLE)) noteBare(d.requestId)
+  return answer
+}
+
+/** @param {browser.proxy._OnRequestDetails} d @param {boolean} note @returns {unknown} */
+function exitFor (d, note) {
+  // Firefox answers a throw in a proxy listener with no proxy at all, so
+  // whatever goes wrong below sends the request nowhere.
+  try {
+    const live = issuedFor(state.issued, d.url)
+    if (live && ours(state, d)) {
+      // Checks originate from this background page, not the container, so
       // they are routed here by token to travel the container's own proxy.
-      // If the target vanished mid-probe, send the request nowhere rather
-      // than direct: a probe that escapes to the real connection is the
-      // leak, and an unroutable proxy fails it closed instead.
-      return usableProxy(c) ? socksInfo(c, target) : [UNROUTABLE, null]
+      // A token on any other address goes nowhere, since a check that escapes
+      // to the real connection is the leak.
+      if (live.exact && live.entry.kind === 'check') {
+        const target = live.entry.id
+        const c = typeof target === 'string' && Object.hasOwn(state.containers, target) ? state.containers[target] : undefined
+        if (c && usableProxy(c)) return socksInfo(c, /** @type {string} */ (target), live.entry.site, live.entry.tab)
+      }
+      // A look must reach its port bare, and null strips any proxy an earlier
+      // listener set. The gate asks the same again.
+      if (state.ready && ownLook(state, d)) return null
+      return [UNROUTABLE, null]
     }
-    // Unrecognised token: treat the request like any other. Giving it any
-    // shortcut would let a web page opt out of the proxy by pasting the
-    // marker into a URL.
+    // A token on anyone else's request gets it no route of its own, or a page
+    // could opt out of the proxy by pasting one into a URL. Our own request to
+    // a check's origin that is not that check goes nowhere, as at the gate.
+    if (strayCheck(state, d)) return [UNROUTABLE, null]
+    if (refusesRoute(state, d)) return [UNROUTABLE, null]
+    // Mirrors the gate's loopback opt-in. Under default prefs Firefox refuses
+    // to proxy loopback anyway (network.proxy.allow_hijacking_localhost), so
+    // this mostly states intent -- but on a profile that flipped that pref, a
+    // 127.0.0.1 request would otherwise be handed to a SOCKS server and told
+    // "connect to yourself". In a managed container, null rather than
+    // direct: direct keeps an earlier listener's proxy, and a sign-in
+    // callback carries a code. Anywhere else another proxy on loopback is not
+    // Bulkhead's call.
+    const id = d.cookieStoreId
+    const c = id ? configOf(state, id) : undefined
+    if (state.allowLocal && isLoopbackUrl(d.url)) return c ? null : { type: 'direct' }
+    if (!id || !c) return { type: 'direct' }
+    // Same validity test the gate uses. If these two ever disagree, a config
+    // the gate allows can produce an invalid ProxyInfo, and Firefox answers
+    // that with a direct connection. Sent nowhere, since reader view, the PDF
+    // viewer and Firefox's own requests never reach the gate.
+    if (!usableProxy(c)) return [UNROUTABLE, null]
+    // A websocket is routed twice, on admission and for its channel, with the
+    // classifier in between. Only the second call can come before a strip.
+    if (note) noteRouted(d.requestId, d.type === 'websocket' && !routedAt.has(d.requestId) ? Infinity : d.timeStamp)
+    // after the note, so a failure here can't leave a bare request looking
+    // like one the router never saw
+    const tor = c.provider === 'tor'
+    const site = tor ? providers.siteOf(d, tabSite, state.torPerSite === true) : ''
+    return socksInfo(c, id, site, d.tabId, tor && !site && providers.alone(d, state.torPerSite === true))
+  } catch (e) {
+    log('[bulkhead] route threw:', String(e))
+    return [UNROUTABLE, null]
   }
-  if (refusesRoute(state, d)) return [UNROUTABLE, null]
-  // Mirrors the gate's loopback opt-in. Under default prefs Firefox refuses
-  // to proxy loopback anyway (network.proxy.allow_hijacking_localhost), so
-  // this mostly states intent -- but on a profile that flipped that pref, a
-  // 127.0.0.1 request would otherwise be handed to a SOCKS server and told
-  // "connect to yourself". In a managed container, null rather than
-  // direct: direct keeps an earlier listener's proxy, and a sign-in
-  // callback carries a code. Anywhere else another proxy on loopback is not
-  // Bulkhead's call.
-  const id = d.cookieStoreId
-  const c = id ? configOf(state, id) : undefined
-  if (state.allowLocal && isLoopbackUrl(d.url)) return c ? null : { type: 'direct' }
-  // direct would be the leak here, and reader view, the PDF viewer and
-  // Firefox's own requests never reach the gate
-  if (id && removed.has(id)) return [UNROUTABLE, null]
-  // Same validity test the gate uses. If these two ever disagree, a config
-  // the gate allows can produce an invalid ProxyInfo, and Firefox answers
-  // that with a direct connection.
-  if (!id || !usableProxy(c)) return { type: 'direct' }
-  // A websocket is routed twice, on admission and for its channel, with the
-  // classifier in between. Only the second call can come before a strip.
-  if (note) noteRouted(d.requestId, d.type === 'websocket' && !routedAt.has(d.requestId) ? Infinity : d.timeStamp)
-  return socksInfo(/** @type {ContainerConfig} */ (c), id)
 }
 browser.proxy.onRequest.addListener(d => route(d), { urls: ['<all_urls>'] })
+
+// Certificate status requests, see refusesStatus. Added after the router so
+// that its answer stands, and only for requests with no tab, since the mark
+// is a header. A fault in the rule leaves the router's answer as it is.
+browser.proxy.onRequest.addListener((d) => {
+  let refuse = false
+  try {
+    refuse = refusesStatus(state, d)
+  } catch (e) {
+    log('[bulkhead] refusesStatus threw:', String(e))
+  }
+  if (!refuse) return undefined
+  log(`[bulkhead] certificate status request sent nowhere ${String(d.url).slice(0, 100)}`)
+  return [UNROUTABLE, null]
+}, { urls: ['<all_urls>'], tabId: -1 }, ['requestHeaders'])
 
 // Firefox asks proxy listeners in the order they registered and the last answer
 // stands, so an extension registered later can strip a route. The gate stops what
@@ -425,6 +736,9 @@ function moveTail () {
 // later proxy listener can hold a request, so its gate can come any time.
 /** @type {Map<string, { at: number, gated: boolean }>} */
 const routedAt = new Map()
+// requests the router answered with no exit, gone once the gate has read them
+/** @type {Map<string, true>} */
+const bareAt = new Map()
 
 // Many requests are routed and never reach the gate or end, so waiting
 // notes are dropped. A dropped note must not read as "the router was not
@@ -446,19 +760,27 @@ function idNumber (requestId) {
 
 /** @param {string} requestId @param {number} at */
 function noteRouted (requestId, at) {
+  bareAt.delete(requestId)
   routedAt.delete(requestId)
   routedAt.set(requestId, { at, gated: false })
   if (routedAt.size > NOTES_MAX) sweepNotes(routedAt)
+}
+
+/** @param {string} requestId */
+function noteBare (requestId) {
+  bareAt.delete(requestId)
+  bareAt.set(requestId, true)
+  if (bareAt.size > NOTES_MAX) sweepNotes(bareAt)
 }
 
 // Notes whose gate has run go first and raise nothing, or the number would
 // sit at the newest requests and stop loads from cache that must pass.
 // Then the lowest ids go, by id and not by age, since a redirect notes an
 // old id anew. An id that is no number sets it to Infinity.
-/** @param {Map<string, { gated: boolean }>} notes */
+/** @param {Map<string, true | { gated: boolean }>} notes */
 function sweepNotes (notes) {
   for (const [id, n] of notes) {
-    if (n.gated) notes.delete(id)
+    if (n !== true && n.gated) notes.delete(id)
   }
   const over = notes.size - NOTES_KEEP
   if (over <= 0) return
@@ -473,7 +795,11 @@ function sweepNotes (notes) {
   }
 }
 
-browser.webRequest.onCompleted.addListener(d => routedAt.delete(d.requestId), { urls: ['<all_urls>'] })
+browser.webRequest.onCompleted.addListener((d) => {
+  routedAt.delete(d.requestId)
+  bareAt.delete(d.requestId)
+  checkRequests.delete(d.requestId)
+}, { urls: ['<all_urls>'] })
 
 // A syntactically valid SOCKS proxy that cannot resolve, so a request routed
 // here fails hard instead of falling through.
@@ -487,8 +813,15 @@ const UNROUTABLE = { type: 'socks', host: UNROUTABLE_HOST, port: 1, proxyDNS: tr
 // the error onErrorOccurred trips health on. A real proxy as the tail
 // turns that into NS_ERROR_ABORT.
 
-/** @param {ContainerConfig} c @param {string} cookieStoreId @returns {[Record<string, unknown>, null]} */
-function socksInfo (c, cookieStoreId) {
+/**
+ * @param {ContainerConfig} c
+ * @param {string} cookieStoreId
+ * @param {string} [site]
+ * @param {number} [tabId]
+ * @param {boolean} [alone]
+ * @returns {[Record<string, unknown>, null]}
+ */
+function socksInfo (c, cookieStoreId, site, tabId, alone) {
   /** @type {Record<string, unknown>} */
   const info = {
     type: 'socks', // SOCKS5 in ProxyInfo vocabulary
@@ -505,7 +838,14 @@ function socksInfo (c, cookieStoreId) {
   // SOCKS credentials ride in ProxyInfo itself. proxyAuthorizationHeader is
   // for CONNECT proxies only, and its mere presence on a socks entry breaks
   // the request in a way nothing downstream can recover from.
-  if (c.username) {
+  if (c.provider === 'tor') {
+    // tor puts connections with no login on one circuit they all share, so a
+    // Tor route is never built without one. The throw sends the request nowhere.
+    const password = alone ? torLogins.single(cookieStoreId) : torLogins.password(cookieStoreId, site, tabId)
+    if (typeof password !== 'string' || password === '') throw new Error('no Tor login')
+    info.username = TOR_USERNAME
+    info.password = password
+  } else if (c.username) {
     info.username = c.username
     info.password = c.password || ''
   }
@@ -514,29 +854,34 @@ function socksInfo (c, cookieStoreId) {
 
 // Gate: the killswitch. Blocking listener, normally fires after the router,
 // and its cancel wins -- this is the sole authority on what passes.
+const BLOCKED_PAGE = browser.runtime.getURL('blocked/blocked.html')
+
 browser.webRequest.onBeforeRequest.addListener((d) => {
-  const token = probeToken(d.url)
-  const probing = Boolean(token && probeTargets.has(token) && isProbeUrl(d.url))
-  // Route bookkeeping runs on every attempt at the probe endpoint, allowed
-  // or not; should Firefox retry one, the last route seen wins. Firefox
+  const live = issuedFor(state.issued, d.url)
+  // only this page's own request with an unspent token is a check or a look,
+  // so a lookalike can't change a verdict
+  const mine = live !== null && !live.entry.used && (live.entry.kind === 'check' || live.entry.kind === 'look') && ours(state, d)
+  const probing = live !== null && mine && live.entry.kind === 'check'
+  // Route bookkeeping runs on every such attempt, allowed or not. Firefox
   // attaches proxyInfo only to a proxied request, so its absence means
   // direct. Not in the type definitions; the API is Gecko-only.
-  if (probing) {
+  if (live && probing) {
     const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
-    probeRoute.set(/** @type {string} */ (token), via && via.type !== 'direct' ? { host: via.host, port: via.port } : null)
+    probeRoute.set(live.token, via && via.type !== 'direct' ? { host: via.host, port: via.port } : null)
   }
+  if (live && mine) noteCheckRequest(d.requestId, live.token)
   const hop = routedAt.get(d.requestId)
+  const bare = bareAt.has(d.requestId)
   // No note, and notes up to this id were dropped before their gates. Written
   // so that an id that is no number is never above the number.
-  const forgotten = hop === undefined && notesFloor > 0 && !(idNumber(d.requestId) > notesFloor)
+  const forgotten = hop === undefined && !bare && notesFloor > 0 && !(idNumber(d.requestId) > notesFloor)
   let out
   try {
     out = decide(state, {
       ...d,
       routed: hop !== undefined,
       routedAt: hop && hop.at,
-      unrouted: forgotten,
-      probeFor: probing ? probeTargets.get(/** @type {string} */ (token)) : undefined
+      unrouted: bare || forgotten
     })
   } catch (e) {
     // A bug in the decision path must fail closed, not open.
@@ -549,17 +894,20 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
     hop.at = Infinity
     hop.gated = true
   }
+  // read once, a later hop is routed anew or comes from cache
+  bareAt.delete(d.requestId)
+  const on = d.cookieStoreId ? state.containers[d.cookieStoreId] : undefined
+  if (d.type === 'main_frame' && on && on.provider === 'tor') watchLocks()
   if (out.verdict === 'allow') {
     // A page's preconnects follow its response, so this goes ahead of them.
-    if (d.type === 'main_frame' && out.reason === R.OK && Date.now() - tailMovedAt >= TAIL_OVERLAP_MS) moveTail()
-    // Burn the token on use: proxy.onRequest has already taken its copy from
-    // probeTargets, so the round trip is unaffected. What this closes is
-    // replay of an observed token by anything else.
-    if (out.reason === R.PROBE && token) state.probeTokens.delete(token)
+    if (d.type === 'main_frame' && OPEN_REASONS.has(out.reason) && Date.now() - tailMovedAt >= TAIL_OVERLAP_MS) moveTail()
+    // Spent on use, so an observed token cannot be replayed. The entry stays
+    // until the check ends, so a second request to its origin is still stopped.
+    if ((out.reason === R.PROBE || out.reason === R.LOOK) && live) live.entry.used = true
     // a page that went out on its own exit: whatever took this tab's route
     // over has let go of it
     const routed = /** @type {{ proxyInfo?: RouteInfo | null }} */ (d).proxyInfo
-    if (out.reason === R.OK && d.type === 'main_frame' && routed && rerouted.delete(d.tabId)) {
+    if (OPEN_REASONS.has(out.reason) && d.type === 'main_frame' && routed && rerouted.delete(d.tabId)) {
       log(`[bulkhead] ${d.cookieStoreId}: tab ${d.tabId} back on its own exit`)
       updateAllBadges()
     }
@@ -571,9 +919,10 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   if (out.reason === R.PRE_ROUTE) return { cancel: true }
   // a taken check already shows on its container, and one every 30 s would
   // push real blocks out of the list
-  if (!probing) recordBlock(d, out.reason)
-  else if (out.reason === R.REROUTED) probeStopped.add(/** @type {string} */ (token))
+  if (!live || !mine) recordBlock(d, out.reason)
+  else if (probing && out.reason === R.REROUTED) probeStopped.add(live.token)
   if (out.reason === R.REROUTED) noteReroute(d)
+  if (out.reason === R.TOR_DOWN && d.type === 'main_frame' && d.tabId >= 0) lookAfterBlock(d.cookieStoreId)
 
   // A bare cancel renders a blank network-error page, which teaches people
   // to ignore failures. Drive top-level documents to the explainer page
@@ -585,12 +934,11 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
       container: d.cookieStoreId || '',
       url: d.url
     })
-    const page = browser.runtime.getURL('blocked/blocked.html')
     // Sent from a blocked page -- its retry, or one that continued on its
     // own -- and blocked again: replace that page rather than stack another
     // on top, or Back lands on the old one and it tries again.
-    const again = String(d.originUrl || '').startsWith(page)
-    browser.tabs.update(d.tabId, { url: `${page}?${q.toString()}`, loadReplace: again }).catch(() => null)
+    const again = String(d.originUrl || '').startsWith(BLOCKED_PAGE)
+    browser.tabs.update(d.tabId, { url: `${BLOCKED_PAGE}?${q.toString()}`, loadReplace: again }).catch(() => null)
   }
   return { cancel: true }
 }, { urls: ['<all_urls>'] }, ['blocking'])
@@ -625,7 +973,7 @@ function noteReroute (d) {
   // a speculative connection's route says little; never raise the alarm on one
   if (!id || d.tabId < 0 || d.type === 'speculative') return
   const p = d.proxyInfo
-  const via = p && p.type !== 'direct' ? `${p.host}:${p.port}` : ''
+  const via = p && p.type !== 'direct' ? providers.clip(`${p.host}:${p.port}`, VIA_MAX) : ''
   const prev = rerouted.get(d.tabId)
   rerouted.set(d.tabId, { id, via, at: Date.now(), main: d.type === 'main_frame' })
   if (!prev || prev.id !== id || prev.via !== via) {
@@ -658,13 +1006,22 @@ function clearReroutes (id) {
 }
 
 browser.tabs.onRemoved.addListener((tabId) => {
+  tabSite.delete(tabId)
   if (rerouted.delete(tabId)) updateAllBadges()
 })
 
-/** @param {{ url: string, type: string, cookieStoreId?: string }} d @param {string} reason */
+/** @param {{ url: string, type: string, cookieStoreId?: string, incognito?: boolean }} d @param {string} reason */
 function recordBlock (d, reason) {
   const now = Date.now()
-  blockLog.unshift({ t: now, url: d.url, type: d.type, container: d.cookieStoreId || '', reason })
+  /** @type {BlockEntry} */
+  const entry = { t: now, url: String(d.url).slice(0, BLOCK_LOG_URL_MAX), type: d.type, container: d.cookieStoreId || '', reason }
+  if (d.incognito === true || d.cookieStoreId === 'firefox-private') {
+    // a private window's request stopped after the last one closed would stay
+    // listed until the next private session
+    if (windowsCounted && privateWindows.size === 0) return
+    privateBlocks.add(entry)
+  }
+  blockLog.unshift(entry)
   if (blockLog.length > BLOCK_LOG_MAX) blockLog.length = BLOCK_LOG_MAX
   // holds URLs, so it is never persisted; age it out too, for the machines
   // that stay awake for weeks
@@ -674,31 +1031,52 @@ function recordBlock (d, reason) {
 
 browser.webRequest.onErrorOccurred.addListener((d) => {
   routedAt.delete(d.requestId)
-  // A probe travels the proxy of the container it is checking, but it is
-  // issued by this page, so it arrives here labelled firefox-default.
-  // probe() draws its own conclusion from the failure; charging it here as
-  // well would take down whichever exit the default context happens to be
-  // using, for a fault that is not its own.
-  const token = probeToken(d.url)
-  if (token && probeTargets.has(token)) return
+  bareAt.delete(d.requestId)
+  // A check is issued by this page, so its failure arrives labelled
+  // firefox-default, and so does a look's. Charged here it would take down
+  // whichever exit the default context uses. The code is kept, since it is how
+  // probe() tells a dead exit from a silent service and look() a closed port.
+  const noted = checkRequests.get(d.requestId)
+  const live = issuedFor(state.issued, d.url)
+  if (noted !== undefined || live) {
+    checkRequests.delete(d.requestId)
+    const token = noted !== undefined ? noted : live && ours(state, d) ? live.token : undefined
+    if (token !== undefined && state.issued.has(token)) {
+      checkErrors.set(token, d.error)
+      const tell = checkErrorWaits.get(token)
+      if (tell) tell(d.error)
+    }
+    return
+  }
 
   const c = d.cookieStoreId ? state.containers[d.cookieStoreId] : undefined
   if (!c || !d.cookieStoreId) return
 
+  const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
+  const own = probeTraversed(via && via.type !== 'direct' ? { host: via.host, port: via.port } : null, c)
+
+  // pages failing are all that can show an exit nobody checks is dead
+  if (unasked(c)) {
+    pageFailed(d.cookieStoreId, c, d, own)
+    return
+  }
+  // A site failing through Tor is common and a page can cause it at will, so
+  // no page convicts a Tor port. Only a hard error from the port itself
+  // starts a look.
+  if (c.provider === 'tor') {
+    if (own && HARD_PROXY_ERRORS.has(d.error)) lookAfterError(c.port)
+    return
+  }
+
   if (HARD_PROXY_ERRORS.has(d.error)) {
     // A hard error names a broken proxy, but not whose. The label on this
     // event is the request's container, and the request may have been
-    // carried by a different exit entirely: a probe for another container
-    // whose token was already swept up by the time the event landed (the
-    // fetch settles first when the race falls that way). Blaming this
-    // container's exit for that took a healthy exit down for a refusal it
-    // never issued.
-    // proxyInfo names the proxy that actually failed, so the instant
-    // verdict is reserved for a failure of this container's own exit;
-    // anything else gets the check instead, which rides that exit and
+    // carried by a different exit entirely. Blaming this container's exit
+    // for that took a healthy exit down for a refusal it never issued. So
+    // the instant verdict is reserved for a failure of this container's own
+    // exit; anything else gets the check instead, which rides that exit and
     // settles it either way.
-    const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
-    if (probeTraversed(via && via.type !== 'direct' ? { host: via.host, port: via.port } : null, c)) {
+    if (own) {
       markHealth(d.cookieStoreId, 'down', d.error)
     } else {
       errorProbe(d.cookieStoreId)
@@ -708,6 +1086,63 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
   }
 }, { urls: ['<all_urls>'] })
 
+/** @param {string} requestId @param {string} token */
+function noteCheckRequest (requestId, token) {
+  checkRequests.set(requestId, token)
+  if (checkRequests.size <= CHECK_REQUESTS_CAP) return
+  for (const id of checkRequests.keys()) {
+    if (checkRequests.size <= CHECK_REQUESTS_CAP / 2) break
+    checkRequests.delete(id)
+  }
+}
+
+/** @param {ContainerConfig | undefined} c @returns {boolean} */
+function unasked (c) {
+  return Boolean(c) && /** @type {ContainerConfig} */ (c).provider === 'custom' && opensWith(c) === 'unchecked'
+}
+
+/**
+ * @param {string} id
+ * @param {ContainerConfig} c
+ * @param {{ url: string, type: string, tabId: number, error: string }} d
+ * @param {boolean} own
+ */
+function pageFailed (id, c, d, own) {
+  // already stopped, and only Try again opens it
+  if (!exitState(c).open) return
+  let host = ''
+  try {
+    host = new URL(d.url).hostname
+  } catch {}
+  const refused = own && HARD_PROXY_ERRORS.has(d.error)
+  const out = providers.pageFailures(pageFails.get(id), refused
+    ? { kind: 'refused' }
+    : { kind: 'error', type: d.type, tabId: d.tabId, onRoute: own, error: d.error, host, at: Date.now() })
+  pageFails.set(id, out.record)
+  if (out.convict) markHealth(id, 'pagesfail', d.error)
+}
+
+// only a response that came through the exit says pages load on it again
+/** @param {browser.webRequest._OnResponseStartedDetails} d */
+function exitAnswered (d) {
+  const id = d.cookieStoreId
+  const rec = id ? pageFails.get(id) : undefined
+  const c = id ? state.containers[id] : undefined
+  if (!id || !rec || !rec.hosts.length || !c) return
+  const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
+  const own = probeTraversed(via && via.type !== 'direct' ? { host: via.host, port: via.port } : null, c)
+  pageFails.set(id, providers.pageFailures(rec, { kind: 'response', onRoute: own, fromCache: d.fromCache }).record)
+}
+
+// one more event for every request in the browser, so only while an exit needs it
+/** @param {boolean} on */
+function watchResponses (on) {
+  const ev = browser.webRequest.onResponseStarted
+  if (on === ev.hasListener(exitAnswered)) return
+  if (on) ev.addListener(exitAnswered, { urls: ['<all_urls>'] })
+  else ev.removeListener(exitAnswered)
+}
+
 // A page can produce probe-worthy failures at will -- a subresource aimed at
 // a host that resets every connection is enough. Without a floor here it
 // could drive one check per failure for as long as its tab is open, which is
@@ -715,93 +1150,348 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
 // the one endpoint this design has to trust.
 /** @param {string} id */
 function errorProbe (id) {
-  const last = lastErrorProbe.get(id) || 0
-  if (Date.now() - last < ERROR_PROBE_COOLDOWN_MS) return
+  const c = state.containers[id]
+  if (!c || !providers.errorProbeDue(c.check, Date.now(), lastErrorProbe.get(id), lastAsked.get(id), ERROR_PROBE_COOLDOWN_MS)) return
   lastErrorProbe.set(id, Date.now())
   probe(id)
 }
 
-/** @param {string} id @param {{ second?: object }} [opts] */
-async function probe (id, opts) {
-  const second = opts && opts.second
-  const c = state.containers[id]
-  if (!usableProxy(c)) return
-  // The fingerprint of what is being probed. Re-probing the same config
-  // while one is in flight is pointless; a different config must not be
-  // suppressed, because that is how a freshly assigned relay ends up
-  // inheriting the previous one's verdict.
-  const key = relaylib.configKey(c)
-  if (probesInFlight.get(id) === key) return
-  probesInFlight.set(id, key)
-
+/** @param {Issued} what @returns {string} */
+function issueCheck (what) {
   const token = randomToken()
-  probeTargets.set(token, id)
-  state.probeTokens.add(token)
-  // When this probe began, which is what recheck() judges a repeat by: the
-  // connection is made at the start of the fetch, so only the start says
-  // whether it began inside the recheck window.
-  const startedAt = Date.now()
+  state.issued.set(token, { ...what })
+  return token
+}
 
+/** @param {string} token */
+function releaseCheck (token) {
+  state.issued.delete(token)
+  probeRoute.delete(token)
+  probeStopped.delete(token)
+  checkErrors.delete(token)
+  checkErrorWaits.delete(token)
+}
+
+/** @param {string} token @returns {Promise<string>} */
+function checkError (token) {
+  const seen = checkErrors.get(token)
+  if (seen !== undefined) return Promise.resolve(seen)
+  return new Promise((resolve) => {
+    checkErrorWaits.set(token, resolve)
+    setTimeout(() => resolve(''), CHECK_ERROR_WAIT_MS)
+  })
+}
+
+const NOTHING_LISTENING = 'nothing listening'
+
+// Each look leaves a line in tor's log, so nothing calls this on a timer, at
+// start or to draw a page. None is made while "Offer Tor" is off.
+/**
+ * @param {number} port
+ * @param {boolean} [pressed]
+ * @returns {Promise<boolean | null | undefined>} true answers like Tor, false nothing listening, null cannot tell, undefined not asked
+ */
+function look (port, pressed = false) {
+  if (!state.ready || state.torEnabled !== true) return Promise.resolve(undefined)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(undefined)
+  const running = looking.get(port)
+  if (running) {
+    if (pressed) running.pressed = true
+    return running.done
+  }
+  /** @type {{ pressed: boolean, done: Promise<boolean | null | undefined> }} */
+  const job = { pressed, done: Promise.resolve(undefined) }
+  looking.set(port, job)
+  lookedAt.set(port, Date.now())
+  job.done = (async () => {
+    /** @type {boolean | null} */
+    let found = null
+    try {
+      found = await askPort(port)
+    } catch (e) {
+      log('[bulkhead] look failed:', String(e))
+    }
+    looking.delete(port)
+    torSeen.set(port, { found, at: Date.now() })
+    log(`[bulkhead] port ${port}: ${found === true ? 'answers like Tor' : found === false ? NOTHING_LISTENING : 'cannot tell'}`)
+    try {
+      lookFound(port, found, job.pressed)
+    } catch (e) {
+      log('[bulkhead] look result not applied:', String(e))
+    }
+    return found
+  })()
+  return job.done
+}
+
+/** @param {number} port @returns {Promise<boolean | null>} */
+async function askPort (port) {
+  // as Firefox will report it, and for port 80 that is without the number
+  const url = new URL(`http://127.0.0.1:${port}/`).href
+  const token = issueCheck({ kind: 'look', url })
+  const stop = new AbortController()
+  const timer = setTimeout(() => stop.abort(), providers.TIMING.lookTimeoutMs)
   try {
-    const res = await fetch(`${PROBE_URL}?${PROBE_MARKER}=${token}`, {
+    const res = await fetch(`${url}#${PROBE_MARKER}=${token}`, {
       cache: 'no-store',
       credentials: 'omit',
       referrer: 'no-referrer',
+      referrerPolicy: 'no-referrer',
       redirect: 'error',
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      signal: stop.signal
     })
-    // The assignment may have been replaced during the round trip. A verdict
-    // computed against the old config says nothing about the new one.
-    if (relaylib.configKey(state.containers[id]) !== key) return
+    // a SOCKS server that is not tor answers 200 with a body that never ends
+    return providers.looksLikeTor(res.status, res.statusText) ? true : null
+  } catch {
+    // only the port refusing says nothing is there
+    return await checkError(token) === 'NS_ERROR_CONNECTION_REFUSED' ? false : null
+  } finally {
+    clearTimeout(timer)
+    stop.abort()
+    releaseCheck(token)
+  }
+}
 
+// A port with a chosen check is only checked again when someone pressed,
+// since that check must not run on a page's errors.
+/** @param {number} port @param {boolean | null} found @param {boolean} pressed */
+function lookFound (port, found, pressed) {
+  for (const [id, c] of Object.entries(state.containers)) {
+    if (c.provider !== 'tor' || c.port !== port || !usableProxy(c)) continue
+    // Whatever holds the port while tor is away is handed every login routed
+    // there, so they go when the port is found dead and before one reopens.
+    if (found === false || c.health === 'down') {
+      torLogins.forget(id)
+      seenFor.delete(id)
+    }
+    if (found === false) {
+      if (c.health !== 'down') markHealth(id, 'down', NOTHING_LISTENING)
+      else updateBadgesFor(id)
+    } else if (c.health === 'down') {
+      if (opensWith(c) === 'unchecked') markHealth(id, 'unchecked', '')
+      else if (pressed) probe(id, { asked: true })
+      else updateBadgesFor(id)
+    }
+  }
+}
+
+// a page cannot cause a proxy error from a Tor port
+/** @param {number} port */
+function lookAfterError (port) {
+  const now = Date.now()
+  if (now - (errorLookAt.get(port) || 0) < providers.TIMING.errorLookMs) return
+  errorLookAt.set(port, now)
+  look(port)
+}
+
+// asked again so the container comes back by itself once Tor is started.
+// A closed port writes nothing to tor's log.
+/** @param {string | undefined} id */
+function lookAfterBlock (id) {
+  // called from the gate, so it must not throw
+  try {
+    const c = id ? state.containers[id] : undefined
+    if (!c || c.provider !== 'tor' || opensWith(c) !== 'unchecked' || !usableProxy(c)) return
+    const seen = torSeen.get(c.port)
+    if (!seen || seen.found !== false) return
+    if (Date.now() - (lookedAt.get(c.port) || 0) < providers.TIMING.blockedLookMs) return
+    look(c.port)
+  } catch (e) {
+    log('[bulkhead] look after a block failed:', String(e))
+  }
+}
+
+/** @param {unknown} ports @param {boolean} pressed @returns {Promise<{ ok: boolean }>} */
+async function lookForTor (ports, pressed) {
+  // only ports on offer, so a page cannot have any other port of this computer asked
+  const wanted = torPortList.filter(p => !Array.isArray(ports) || ports.includes(p.port))
+  await Promise.all(wanted.map(p => look(p.port, pressed)))
+  return { ok: true }
+}
+
+/**
+ * @param {ContainerConfig} c
+ * @param {string} id
+ * @param {string} address
+ * @param {boolean} wantCode
+ * @param {string} [site]
+ * @param {number} [tab]
+ * @returns {Promise<{ kind: 'answer', status: number, text: string } | { kind: 'offroute', via: { host: string, port: number } | null } | { kind: 'stopped' } | { kind: 'silent', error: string, code: string, answered: boolean }>}
+ */
+async function askChecker (c, id, address, wantCode, site, tab) {
+  const token = issueCheck(site ? { kind: 'check', id, url: address, site, tab } : { kind: 'check', id, url: address })
+  lastAsked.set(id, Date.now())
+  // any answer from an onion service passes
+  const any = c.check === 'onion'
+  let answered = false
+  try {
+    // The token rides behind the #, which Firefox never sends, so no service
+    // is told who is asking. credentials: 'omit' keeps the default context's
+    // cookies for the service from going along.
+    const res = await fetch(`${address}#${PROBE_MARKER}=${token}`, {
+      cache: 'no-store',
+      credentials: 'omit',
+      referrer: 'no-referrer',
+      referrerPolicy: 'no-referrer',
+      redirect: any ? 'manual' : 'error',
+      signal: AbortSignal.timeout(providers.timeoutFor(c))
+    })
+    answered = true
     // Which proxy carried this, before anything is read out of the answer.
     // socksInfo leaves no failover list, but a check carried anywhere else,
     // down to a direct connection, answers with a 200 all the same. Taking
     // that as proof the server is alive would leave a dead exit certified
     // healthy and every request in the container leaving bare.
-    // A Mullvad exit has another line of defence in the hostname compare
-    // below; a custom exit has none, so this check is what stands in for it.
+    // Only a Mullvad exit has the hostname compare behind this.
     const via = probeRoute.get(token)
-    if (!probeTraversed(via, c)) {
-      // Behind the gate, which already stops a check off its route. A check
-      // carried by something else, or by nothing at all, is a misroute in
-      // the plainest sense, so it gets the state whose label and advice
-      // already fit: wrong exit, pick another. First time through it gets the
-      // recheck instead, and 'unknown' blocks while the retry settles it.
-      if (recheck(id, key, startedAt, 'The last check bypassed this server. Checking again.', second)) return
-      delete renamed[id]
-      markHealth(id, via ? 'misrouted' : 'down', via
-        ? 'A different server carried the check.'
-        : 'The check bypassed this server entirely, so it is not carrying traffic.')
-      return
+    if (!probeTraversed(via, c)) return { kind: 'offroute', via: via || null }
+    if (any || !res.ok) {
+      if (res.body) res.body.cancel().catch(() => null)
+      // an unfollowed redirect reads as status 0 but is still a response
+      return { kind: 'answer', status: res.type === 'opaqueredirect' ? 302 : res.status, text: '' }
     }
+    return { kind: 'answer', status: res.status, text: await (await readCapped(res, CHECK_MAX_BYTES, 'The answer to the check was too long.')).text() }
+  } catch (e) {
+    if (probeStopped.has(token)) return { kind: 'stopped' }
+    return { kind: 'silent', error: e instanceof Error ? e.message : String(e), code: wantCode ? await checkError(token) : '', answered }
+  } finally {
+    releaseCheck(token)
+  }
+}
 
+const checkLanes = providers.createLanes({
+  wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+  random: Math.random
+})
+
+/** @type {Map<string, Promise<void>>} */
+const probeJobs = new Map()
+
+/**
+ * @param {string} id
+ * @param {{ asked?: boolean, site?: string, tab?: number, second?: object }} [opts]
+ * @returns {Promise<void>}
+ */
+function probe (id, opts) {
+  const c = state.containers[id]
+  if (!usableProxy(c)) return Promise.resolve()
+  // a Tor port's chosen check never runs from a timer or a page's errors, so
+  // it is refused unless the caller says it was asked for
+  if (c.provider === 'tor' && !(opts && opts.asked === true)) return Promise.resolve()
+  if (c.check === 'local' || c.check === 'off') return Promise.resolve()
+  const address = providers.checkAddress(c)
+  if (address === null || opensWith(c) === null) return Promise.resolve()
+  // The fingerprint of what is being probed. Re-probing the same config
+  // while one is in flight is pointless; a different config must not be
+  // suppressed, because that is how a freshly assigned relay ends up
+  // inheriting the previous one's verdict.
+  const key = relaylib.configKey(c)
+  if (probesInFlight.get(id) === key) return probeJobs.get(id) || Promise.resolve()
+  probesInFlight.set(id, key)
+  const site = c.provider === 'tor' && opts && typeof opts.site === 'string' ? opts.site : ''
+  const tab = site && opts && typeof opts.tab === 'number' ? opts.tab : undefined
+  const second = opts && opts.second
+
+  /** @type {Promise<void>} */
+  const job = (async () => {
+    const lanes = providers.lanesOf(c)
+    if (lanes.length) await checkLanes.run(lanes, () => check(id, c, key, address, site, tab, second))
+    else await check(id, c, key, address, site, tab, second)
+  })().finally(() => {
+    // its own entry only, since the exit can have been set to another and back
+    if (probeJobs.get(id) === job) {
+      probesInFlight.delete(id)
+      probeJobs.delete(id)
+    }
+    const now = state.containers[id]
+    if (now) scheduleProbe(id)
+    else nextProbeAt.delete(id)
+  })
+  probeJobs.set(id, job)
+  return job
+}
+
+/** @param {string} id @param {ContainerConfig} c @param {string} key @param {string} address @param {string} site @param {number} [tab] @param {object} [second] */
+async function check (id, c, key, address, site, tab, second) {
+  // it may have waited its turn, and the assignment changed meanwhile
+  if (relaylib.configKey(state.containers[id]) !== key) return
+  const mullvad = c.provider === 'mullvad'
+  // When this probe began, which is what recheck() judges a repeat by: the
+  // connection is made at the start of the fetch, so only the start says
+  // whether it began inside the recheck window.
+  const startedAt = Date.now()
+  // Checked on a login nothing has seen. Whatever answers on the port while
+  // tor is away is handed every login sent there.
+  if (c.provider === 'tor' && !exitState(state.containers[id]).open) {
+    torLogins.renew(id)
+    seenFor.delete(id)
+  }
+  let a = await askChecker(c, id, address, !mullvad, site, tab)
+  // tor can hold a request while it builds a circuit, and one circuit in a
+  // few dozen is bad, so a check that got no answer at all is asked once more
+  if (c.provider === 'tor' && a.kind === 'silent' && !a.answered && a.code !== 'NS_ERROR_PROXY_CONNECTION_REFUSED') {
+    await new Promise(resolve => setTimeout(resolve, providers.TIMING.torRetryMs))
+    const now = state.containers[id]
+    if (relaylib.configKey(now) !== key) return
+    if (!exitState(now).open) torLogins.renew(id)
+    a = await askChecker(c, id, address, true, site, tab)
+  }
+  // The assignment may have been replaced during the round trip. A verdict
+  // computed against the old config says nothing about the new one.
+  if (relaylib.configKey(state.containers[id]) !== key) return
+
+  // A check the gate stopped says nothing about the server, and the fix is
+  // in the other extension.
+  if (a.kind === 'stopped') {
+    markHealth(id, 'taken', 'Turn off any proxy another extension sets for all of Firefox or for requests outside containers. It took the check meant for this exit.')
+    return
+  }
+  if (a.kind === 'offroute' && c.provider !== 'tor') {
+    // A check carried by something else, or by nothing, is a misroute. Where
+    // Mullvad answers, the first one gets the recheck. Another service would be
+    // asked twice inside its floor, so there the first one convicts.
+    if (c.check === 'mullvad' && recheck(id, key, startedAt, 'The last check bypassed this exit. Checking again.', second)) return
+    delete renamed[id]
+    markHealth(id, a.via ? 'misrouted' : 'down', a.via
+      ? 'A different server carried the check.'
+      : 'The check bypassed this exit entirely, so it is not carrying traffic.')
+    return
+  }
+  // settings read since hand out a new object each time, and only the one in
+  // state holds the verdict
+  const live = state.containers[id]
+  if (mullvad) judgeMullvad(id, live, key, startedAt, a, second)
+  else judgeAnswer(id, live, a)
+  if (c.provider !== 'tor') return
+  const after = state.containers[id]
+  if (!after || !after.exitIp) seenFor.delete(id)
+  else if ((after.healthAt || 0) >= startedAt) seenFor.set(id, site)
+}
+
+/**
+ * @param {string} id
+ * @param {ContainerConfig} c
+ * @param {string} key
+ * @param {number} startedAt
+ * @param {{ kind: 'answer', status: number, text: string } | { kind: 'offroute' } | { kind: 'silent', error: string }} a
+ * @param {object} [second]
+ */
+function judgeMullvad (id, c, key, startedAt, a, second) {
+  try {
+    if (a.kind !== 'answer') throw new Error(a.kind === 'silent' ? a.error : 'no answer')
     // A rate limit or an error page is not evidence about the proxy -- and
-    // the check above has already proved the exit carried the request, so
+    // the route check has already proved the exit carried the request, so
     // there is no reason to doubt it. Leave the previous verdict and its
     // timestamp alone, so the UI keeps saying how long ago the last real
     // answer was, and let the reschedule try again.
-    if (!res.ok) {
-      log(`[bulkhead] ${id}: check inconclusive, am.i.mullvad.net answered HTTP ${res.status}`)
-      if (c.custom) markHealth(id, 'up', 'reachable', c.exitIp || '')
+    if (a.status < 200 || a.status > 299) {
+      log(`[bulkhead] ${id}: check inconclusive, am.i.mullvad.net answered HTTP ${a.status}`)
       return
     }
-    const j = await res.json()
-    // Reading the body is an async gap like the fetch itself: the same
-    // reassignment the guard above catches can also land here.
-    if (relaylib.configKey(state.containers[id]) !== key) return
-
-    if (c.custom) {
-      // Reachability is all a foreign exit can prove: the round trip went
-      // through the proxy, so it is passing traffic. Where that traffic
-      // surfaces is whatever the user signed up for -- there is no "right"
-      // exit to compare against, so no misroute state from the exit's own
-      // answer. The check above still catches a check that took another
-      // route entirely.
-      delete renamed[id]
-      const seen = typeof j.mullvad_exit_ip_hostname === 'string' ? j.mullvad_exit_ip_hostname : ''
-      markHealth(id, 'up', seen || 'reachable', typeof j.ip === 'string' ? j.ip : '')
-    } else if (!j.mullvad_exit_ip) {
+    const j = JSON.parse(a.text)
+    // kept for show only, and the compare below reads the answer itself
+    const name = providers.clip(j.mullvad_exit_ip_hostname, NAME_MAX)
+    if (!j.mullvad_exit_ip) {
       // Honest evidence -- this probe travelled its own proxy -- so it also
       // ends whatever episode the recheck marker was holding open.
       rechecked.delete(id)
@@ -811,37 +1501,55 @@ async function probe (id, opts) {
       // repeats. A rename is worth reporting differently from traffic going
       // astray.
       if (recheck(id, key, startedAt, 'The last check came out at a different server. Checking again.', second)) return
-      const became = relaylib.renamedTo(c, j.mullvad_exit_ip_hostname, relayMemo.relays)
+      const became = relaylib.renamedTo(c, name, relayMemo.relays)
       renamed[id] = became ? became.host : ''
-      markHealth(id, 'misrouted', `expected ${c.socksHost}, got ${j.mullvad_exit_ip_hostname}`)
+      markHealth(id, 'misrouted', `expected ${c.socksHost}, got ${name}`)
     } else {
       delete renamed[id]
-      markHealth(id, 'up', j.mullvad_exit_ip_hostname, typeof j.ip === 'string' ? j.ip : '')
+      markHealth(id, 'up', name, providers.isIp(j.ip) ? j.ip : '')
     }
   } catch (e) {
-    if (relaylib.configKey(state.containers[id]) !== key) return
-    // A check the gate stopped says nothing about the server, and the fix is
-    // in the other extension.
-    if (probeStopped.has(token)) {
-      markHealth(id, 'taken', 'Turn off any proxy another extension sets for all of Firefox or for requests outside containers. It took the check meant for this server.')
-      return
-    }
     // The marker means "this mis-carry had its look", and a server that has
     // since failed outright makes the next mis-carry a new event, not a
     // repeat. Left standing through the outage, the marker would convict a
     // transient months after the episode it belongs to.
     rechecked.delete(id)
     markHealth(id, 'down', e instanceof Error ? e.message : String(e))
-  } finally {
-    probeTargets.delete(token)
-    probeRoute.delete(token)
-    probeStopped.delete(token)
-    state.probeTokens.delete(token)
-    if (probesInFlight.get(id) === key) probesInFlight.delete(id)
-    const now = state.containers[id]
-    if (now) scheduleProbe(id, now.health)
-    else nextProbeAt.delete(id)
   }
+}
+
+// There is no "right" exit to compare against, so nothing here reads as a
+// misroute. Nothing but an address is kept from an answer.
+/**
+ * @param {string} id
+ * @param {ContainerConfig} c
+ * @param {{ kind: 'answer', status: number, text: string } | { kind: 'offroute' } | { kind: 'silent', error: string, code: string }} a
+ */
+function judgeAnswer (id, c, a) {
+  const tor = c.provider === 'tor'
+  // any verdict here ends the episode a recheck was holding open
+  rechecked.delete(id)
+  delete renamed[id]
+  if (a.kind === 'offroute') {
+    markHealth(id, 'checkfail', 'The check did not go through this port.')
+    return
+  }
+  if (a.kind === 'silent') {
+    // only the exit refusing in so many words says it is dead and not the
+    // service, and for a Tor port only a closed one does
+    const dead = tor ? a.code === 'NS_ERROR_PROXY_CONNECTION_REFUSED' : HARD_PROXY_ERRORS.has(a.code)
+    markHealth(id, dead ? 'down' : 'checkfail', dead ? a.code : a.error)
+    return
+  }
+  const out = providers.readAnswer(c.check, c.own, a.status, a.text, tor)
+  if (out.health === null) {
+    // A rate limit or an error page is not evidence about the proxy, so a
+    // verdict earned in this session stays. It is never an exit's first pass.
+    log(`[bulkhead] ${id}: check inconclusive, HTTP ${a.status}`)
+    if (providers.keptHealth(c.health) !== c.health) markHealth(id, 'checkfail', `HTTP ${a.status}`)
+    return
+  }
+  markHealth(id, out.health, out.health === 'checkfail' ? 'The answer was not one this check passes on.' : String(c.check), out.ip)
 }
 
 // The second look a mis-carried check gets, and the only one. True means
@@ -883,9 +1591,14 @@ function recheck (id, key, startedAt, detail, second) {
 // it is visible to whoever answers for the ordinary connection. That is the
 // cost of the only detection the platform offers, which is why it runs on a
 // slow alarm rather than per request.
+//
+// Not an address from the checker table, so the local resolver hears no
+// name but Mullvad's.
+const DOH_CHECK_HOST = 'am.i.mullvad.net'
+
 async function checkDoh () {
   try {
-    const rec = await browser.dns.resolve(new URL(PROBE_URL).hostname, ['bypass_cache'])
+    const rec = await browser.dns.resolve(DOH_CHECK_HOST, ['bypass_cache'])
     // the dns schema declares isTRR a string while the runtime returns a
     // boolean; accept both, so a correction either way does not quietly
     // turn this check off
@@ -920,22 +1633,25 @@ async function checkDoh () {
   })
 }
 
-// A verdict against the exit. 'unknown' blocks as well, but is not one.
-/** @param {Health | undefined} health @returns {boolean} */
-function convicted (health) {
-  return health === 'down' || health === 'misrouted'
+// reasons for a closed exit that are no verdict on it
+const NO_VERDICT = new Set([R.NOT_VERIFIED, R.TOR_CHECKING, R.CHECK_TAKEN, R.NO_PROXY])
+
+/** @param {ContainerConfig | undefined} c @returns {boolean} */
+function convicted (c) {
+  const exit = exitState(c)
+  return !exit.open && !NO_VERDICT.has(exit.reason)
 }
 
 // A verdict, or a check another proxy took: either way the container is
 // blocked for a reason other tabs should hear about.
-/** @param {Health | undefined} health @returns {boolean} */
-function failing (health) {
-  return convicted(health) || health === 'taken'
+/** @param {ContainerConfig | undefined} c @returns {boolean} */
+function failing (c) {
+  return convicted(c) || exitState(c).reason === R.CHECK_TAKEN
 }
 
 /** @returns {boolean} */
 function relayStillDown () {
-  return Object.values(state.containers).some(o => Boolean(o.socksHost) && convicted(o.health))
+  return Object.values(state.containers).some(o => Boolean(o.socksHost) && convicted(o))
 }
 
 /** @param {string} id @param {Health} health @param {string} detail @param {string} [exitIp] */
@@ -943,31 +1659,33 @@ function markHealth (id, health, detail, exitIp) {
   const c = state.containers[id]
   if (!c) return
   const prev = c.health
+  const was = { open: exitState(c).open, convicted: convicted(c), failing: failing(c) }
   c.health = health
   c.healthDetail = detail
   c.healthAt = Date.now()
-  c.exitIp = health === 'up' ? (exitIp || '') : ''
+  const open = exitState(c).open
+  c.exitIp = open || health === 'nottor' ? (exitIp || '') : ''
   // Deliberately no notification on a verdict: relays drop on every reconnect
   // and wake, a tunnel going down takes every container with it, and the
   // badge and blocked page already say so.
   if (prev !== health) {
     log(`[bulkhead] ${id}: ${prev} -> ${health} (${detail})`)
-    if (health === 'up') rechecked.delete(id)
+    if (open) rechecked.delete(id)
     // A takeover flag means something only while the exit checks out. Kept
     // past it, a blocked page that has since promised to load would meet it
     // on recovery and stop; the gate decides again on arrival anyway.
-    if (prev === 'up') clearReroutes(id)
+    if (was.open) clearReroutes(id)
     // A request can fail an exit between checks, and the next one is still on
     // the slow schedule.
-    if (prev === 'up') scheduleProbe(id, health)
+    if (was.open) scheduleProbe(id)
     // A relay failing, or one recovering while another still fails: the two
     // moments a retired server would show.
-    if (c.socksHost && convicted(health) && !convicted(prev)) refreshRelaysOnFailure(false)
-    else if (c.socksHost && health === 'up' && relayStillDown()) refreshRelaysOnFailure(true)
+    if (c.socksHost && convicted(c) && !was.convicted) refreshRelaysOnFailure(false)
+    else if (c.socksHost && open && relayStillDown()) refreshRelaysOnFailure(true)
   }
   // A verdict or a taken check changes the hint on every other tab; a new
   // detail for the same state only changes this container's own title.
-  if (failing(prev) !== failing(health)) updateAllBadges()
+  if (was.failing !== failing(c)) updateAllBadges()
   else updateBadgesFor(id)
 }
 
@@ -989,10 +1707,15 @@ const PROBE_SPREAD_MS = 20 * 1000
 /** @type {Map<string, number>} */
 const nextProbeAt = new Map()
 
-/** @param {string} id @param {Health | undefined} health */
-function scheduleProbe (id, health) {
-  const base = health === 'up' ? PROBE_INTERVAL_UP_MS : PROBE_INTERVAL_DOWN_MS
-  nextProbeAt.set(id, Date.now() + Math.round(base * (0.7 + Math.random() * 0.6)))
+/** @param {string} id */
+function scheduleProbe (id) {
+  const c = state.containers[id]
+  if (!providers.polls(c)) {
+    nextProbeAt.delete(id)
+    return
+  }
+  const base = exitState(c).open ? PROBE_INTERVAL_UP_MS : PROBE_INTERVAL_DOWN_MS
+  nextProbeAt.set(id, Date.now() + providers.dueIn(c.check, base, Math.random()))
 }
 
 // Everything below the two listeners is optional to the killswitch, and a
@@ -1022,14 +1745,16 @@ browser.alarms.onAlarm.addListener((a) => {
     checkDoh()
     // onChange doesn't fire for a pref changed by hand
     syncWebRTC()
+    syncPrefetch()
   }
   if (a.name !== 'tick') return
 
   const now = Date.now()
   for (const id of Object.keys(state.containers)) {
     const due = nextProbeAt.get(id)
-    if (due === undefined) {
-      scheduleProbe(id, state.containers[id].health)
+    // also drops a due time left from before the exit's check was changed
+    if (due === undefined || !providers.polls(state.containers[id])) {
+      scheduleProbe(id)
       continue
     }
     if (due > now) continue
@@ -1042,6 +1767,9 @@ browser.alarms.onAlarm.addListener((a) => {
   }
   for (const id of lastErrorProbe.keys()) {
     if (!(id in state.containers)) lastErrorProbe.delete(id)
+  }
+  for (const id of lastAsked.keys()) {
+    if (!(id in state.containers)) lastAsked.delete(id)
   }
   for (const id of rechecked.keys()) {
     if (!(id in state.containers)) rechecked.delete(id)
@@ -1074,57 +1802,63 @@ function badgeTab (tab) {
   let color = '#5b6674'
   let title = 'Bulkhead'
 
+  // A tab can close between the query that found it and these three calls,
+  // and each would reject with "Invalid tab ID" -- noise that would bury a
+  // real error in a console this page keeps for weeks.
+  const gone = () => null
+  const show = () => {
+    browser.browserAction.setBadgeText({ text, tabId: tab.id }).catch(gone)
+    browser.browserAction.setBadgeBackgroundColor({ color, tabId: tab.id }).catch(gone)
+    browser.browserAction.setTitle({ title, tabId: tab.id }).catch(gone)
+  }
+  if (state.damaged && !state.ready) {
+    text = '!'
+    color = '#c50042'
+    title = fmt.DAMAGE.badge
+    show()
+    return
+  }
+
+  const gate = gateState(state, c)
   const own = rerouted.get(tab.id)
-  const reroute = c && c.health === 'up' && own && own.id === tab.cookieStoreId ? own : undefined
-  if (reroute) {
-    text = '!'
-    color = '#c50042'
-    title = `Blocked: ${fmt.rerouteText(reroute.via)}`
-  } else if (c && c.health === 'up') {
-    // the check can be ten minutes old, so say when it was
-    const where = c.custom
-      ? fmt.exitName(c)
-      : c.host === MULLVAD_DIRECT.host ? 'Mullvad tunnel exit' : `${c.host}, ${c.city}`
-    const ago = fmt.timeAgo(c.healthAt, Date.now())
-    title = `Protected: ${where}${ago ? ` · checked ${ago}` : ''}`
-  } else if (c && c.health === 'unknown') {
-    text = '?'
-    color = '#8f6400'
-    title = 'Blocked: checking this exit. Nothing is being sent direct.'
-  } else if (c) {
-    text = '!'
-    color = '#c50042'
-    const why = fmt.explainDetail(c.healthDetail, c.custom)
-    title = `Blocked: ${c.health === 'misrouted' ? 'wrong exit' : c.health === 'taken' ? 'another proxy' : 'server down'}. ${why}`.trim()
+  const reroute = c && gate.open && own && own.id === tab.cookieStoreId ? own : undefined
+  // the same words the pill has, so the two can't disagree
+  const tor = c && c.provider === 'tor' ? c : undefined
+  const site = tor && state.torPerSite === true ? providers.pageSite(tab.url, BLOCKED_PAGE) : ''
+  const st = fmt.status(c && { ...c, gate }, {
+    now: Date.now(),
+    takeover: reroute,
+    port: tor && portView(tor),
+    perSite: state.torPerSite === true,
+    forSite: site !== '' && seenFor.get(/** @type {string} */ (tab.cookieStoreId)) === site
+  })
+  if (c) {
+    text = st.badge.text
+    title = st.badge.title
+    if (text) color = st.warn ? '#8f6400' : '#c50042'
   } else if (managing) {
     // managed elsewhere, but not here -- say so rather than look identical
     // to a verified tab
     text = '·'
-    title = 'Not protected: no server set here'
+    title = st.badge.title
   }
 
   // The badge is per tab, so a container whose only tab is in the background
   // would fail without a trace. Every other tab names it instead.
   const elsewhere = Object.keys(state.containers).filter((id) => {
-    const h = state.containers[id].health
-    return id !== tab.cookieStoreId && (failing(h) || (h === 'up' && reroutedIn(id) !== undefined))
+    const o = state.containers[id]
+    return id !== tab.cookieStoreId && (failing(o) || (exitState(o).open && reroutedIn(id) !== undefined))
   })
-  if (elsewhere.length && !(c && (failing(c.health) || reroute))) {
+  if (elsewhere.length && !(c && (failing(c) || reroute))) {
     title += ` · blocked elsewhere: ${elsewhere.map(id => names.get(id) || id).join(', ')}`
     if (text === '·') color = '#c50042'
   }
 
-  // A tab can close between the query that found it and these three calls,
-  // and each would reject with "Invalid tab ID" -- noise that would bury a
-  // real error in a console this page keeps for weeks.
-  const gone = () => null
-  browser.browserAction.setBadgeText({ text, tabId: tab.id }).catch(gone)
-  browser.browserAction.setBadgeBackgroundColor({ color, tabId: tab.id }).catch(gone)
-  browser.browserAction.setTitle({ title, tabId: tab.id }).catch(gone)
+  show()
 }
 
 browser.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (Object.keys(state.containers).length || removed.size) badgeTab(tab)
+  if (Object.keys(state.containers).length || removed.size || state.damaged) badgeTab(tab)
 })
 
 /** @param {string} id @returns {Promise<string>} */
@@ -1155,8 +1889,8 @@ browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
 
 // in the same turn Firefox reports it, since a request can come in before
 // the read that follows
-/** @param {string} id @returns {boolean} false when there is no room */
-function markRemoved (id) {
+/** @param {string} id @param {ContainerConfig} [had] @returns {boolean} false when there is no room */
+function markRemoved (id, had) {
   if (!removed.has(id)) {
     if (removed.size >= REMOVED_MAX) {
       log(`[bulkhead] ${id} was removed, and too many were before it: its exit stays`)
@@ -1165,9 +1899,20 @@ function markRemoved (id) {
     removed.add(id)
     log(`[bulkhead] ${id} was removed, blocked from here on`)
   }
+  noteRemovedOn(id, had || state.containers[id])
   delete state.containers[id]
+  torLogins.forget(id)
+  seenFor.delete(id)
   updateAllBadges()
   return true
+}
+
+// Tor is never taken back, and unread only stands until something is read
+/** @param {string} id @param {ContainerConfig | undefined} had */
+function noteRemovedOn (id, had) {
+  const was = removedOn.get(id)
+  if (was === 'tor' || (!had && was)) return
+  removedOn.set(id, !had ? 'unread' : had.provider === 'tor' ? 'tor' : 'exit')
 }
 
 browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
@@ -1190,6 +1935,12 @@ async function fetchJson (url, timeoutMs, maxBytes) {
     signal: AbortSignal.timeout(timeoutMs)
   })
   if (!res.ok || !res.body) throw new Error(`${url}: HTTP ${res.status}`)
+  return (await readCapped(res, maxBytes, `${url}: over ${maxBytes} bytes`)).json()
+}
+
+/** @param {Response} res @param {number} maxBytes @param {string} tooLong @returns {Promise<Response>} */
+async function readCapped (res, maxBytes, tooLong) {
+  if (!res.body) return new Response('')
   // decoded size, so a gzip bomb stops here too
   const reader = res.body.getReader()
   const chunks = []
@@ -1200,11 +1951,11 @@ async function fetchJson (url, timeoutMs, maxBytes) {
     bytes += value.byteLength
     if (bytes > maxBytes) {
       reader.cancel().catch(() => null)
-      throw new Error(`${url}: over ${maxBytes} bytes`)
+      throw new Error(tooLong)
     }
     chunks.push(value)
   }
-  return new Response(new Blob(chunks)).json()
+  return new Response(new Blob(chunks))
 }
 
 /** @param {boolean} force @param {boolean} [wait] wait for the status messages too @returns {Promise<typeof relayMemo>} */
@@ -1234,7 +1985,8 @@ async function refreshRelays (force, wait = false) {
   // refresh, and reporting it as one sends the user to check a tunnel that
   // is working.
   try {
-    await browser.storage.local.set({ relayCache: { ts: relayMemo.ts, relays } })
+    // nothing is stored while the assignments cannot be read, a cache included
+    if (!state.damaged) await browser.storage.local.set({ relayCache: { ts: relayMemo.ts, relays } })
   } catch (e) {
     log('[bulkhead] could not cache the relay list:', e instanceof Error ? e.message : String(e))
   }
@@ -1249,7 +2001,7 @@ async function refreshRelays (force, wait = false) {
 async function refreshNotices () {
   // would only get blocked, next try can ask again
   const def = state.containers['firefox-default']
-  if (!state.ready || (def && def.health !== 'up')) return
+  if (!state.ready || (def && !exitState(def).open)) return
   noticesAsked = true
   try {
     relayNotices = relaylib.adaptNotices(await fetchJson(NOTICES_URL, 8000, NOTICES_MAX_BYTES))
@@ -1330,8 +2082,8 @@ async function checkAssignedOffline () {
       type: 'basic',
       title: o.listed ? `${o.host} is out of service` : `${o.host} has left Mullvad's server list`,
       message: o.listed
-        ? `The server assigned to "${name}" is out of service. Pick another in Bulkhead's settings.`
-        : `The server assigned to "${name}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`
+        ? `The server set for "${name}" is out of service. Pick another in Bulkhead's settings.`
+        : `The server set for "${name}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`
     })
   }
 }
@@ -1349,16 +2101,30 @@ function assignable (id) {
     || id.startsWith('firefox-container-')
 }
 
-/** @param {string} cookieStoreId @param {string} host @returns {Promise<{ ok: boolean, error?: string }>} */
+// An exit given to a container Firefox does not list would hold WebRTC and
+// prefetching for one that is gone. Where Firefox won't say, the id is taken.
+/** @param {string} id @returns {Promise<boolean>} */
+async function listed (id) {
+  if (id === 'firefox-default' || id === 'firefox-private') return true
+  try {
+    return (await browser.contextualIdentities.query({})).some(i => i.cookieStoreId === id)
+  } catch {
+    return true
+  }
+}
+
+/** @param {string} cookieStoreId @param {string} host @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
 async function assign (cookieStoreId, host) {
-  if (!assignable(cookieStoreId) || typeof host !== 'string') {
-    return { ok: false, error: 'bad assignment' }
+  if (!assignable(cookieStoreId) || typeof host !== 'string' || !(await listed(cookieStoreId))) {
+    const gone = typeof cookieStoreId === 'string' && cookieStoreId.startsWith('firefox-container-') && typeof host === 'string'
+    return gone ? { ok: false, error: 'bad assignment', code: 'gone' } : { ok: false, error: 'bad assignment' }
   }
 
   /** @type {ContainerConfig} */
   let config
   if (host === MULLVAD_DIRECT.host) {
     config = {
+      provider: 'mullvad',
       ip: MULLVAD_DIRECT.ip,
       port: MULLVAD_DIRECT.port,
       host: MULLVAD_DIRECT.host,
@@ -1367,10 +2133,11 @@ async function assign (cookieStoreId, host) {
       country: '',
       cc: ''
     }
+  } else if (host.startsWith('tor:')) {
+    return assignTor(cookieStoreId, host)
   } else if (host.startsWith('custom:')) {
     const s = await browser.storage.local.get('customExits')
-    const exits = Array.isArray(s.customExits) ? s.customExits : []
-    const exit = exits.find(e => `custom:${e.id}` === host)
+    const exit = storedExits(s.customExits).find(e => `custom:${e.id}` === host)
     if (!exit) return { ok: false, error: 'That custom exit no longer exists.' }
     config = customConfig(exit)
   } else {
@@ -1378,7 +2145,7 @@ async function assign (cookieStoreId, host) {
     try {
       memo = await refreshRelays(false)
     } catch (e) {
-      return { ok: false, error: `Could not load the server list: ${e instanceof Error ? e.message : String(e)}` }
+      return { ok: false, error: `Could not load the server list: ${(e instanceof Error ? e.message : String(e)).replace(/\.+$/, '')}.` }
     }
     const relay = relaylib.findRelay(memo.relays, host)
     if (!relay) return { ok: false, error: `Unknown server ${host}.` }
@@ -1389,10 +2156,12 @@ async function assign (cookieStoreId, host) {
     // disable_trr keeps that one lookup off DoH, which would otherwise send
     // the chosen exit's name to a third-party resolver over the main
     // connection, before any of this extension's checks can run.
-    let rec
+    /** @type {string[]} */
+    let answered = []
     try {
-      rec = await browser.dns.resolve(relay.socksName, ['disable_trr', 'bypass_cache'])
-    } catch {
+      answered = (await browser.dns.resolve(relay.socksName, ['disable_trr', 'bypass_cache'])).addresses || []
+    } catch {}
+    if (!answered.length) {
       // With network.trr.mode at 3 this fails with NS_ERROR_UNKNOWN_HOST
       // whatever flags are passed: strict DoH refuses the native resolver
       // and these names only answer inside the tunnel. Measured on 154.
@@ -1405,7 +2174,7 @@ async function assign (cookieStoreId, host) {
           : `Could not look up ${relay.socksName}. Check the Mullvad app is connected. These names only exist inside the tunnel.`
       }
     }
-    const ip = (rec.addresses || []).find(a => relaylib.isTunnelAddress(a))
+    const ip = answered.find(a => relaylib.isTunnelAddress(a))
     if (!ip) {
       // An answer outside the tunnel's own range means the query escaped it;
       // routing there would be the exact leak this extension exists to stop.
@@ -1413,12 +2182,13 @@ async function assign (cookieStoreId, host) {
       return {
         ok: false,
         error: state.dohActive
-          ? `${relay.socksName} was answered from outside the tunnel, so it was refused. DNS-over-HTTPS is on. Set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
-          : `${relay.socksName} was answered from outside the tunnel, so it was refused. Check the Mullvad app is connected.`
+          ? `The lookup for ${relay.socksName} was answered from outside the tunnel, so this server was refused. DNS-over-HTTPS is on. Set network.trr.mode to 5 (the setup card in Settings walks through it), then try again.`
+          : `The lookup for ${relay.socksName} was answered from outside the tunnel, so this server was refused. Check the Mullvad app is connected.`
       }
     }
 
     config = {
+      provider: 'mullvad',
       ip,
       port: relay.socksPort,
       host: relay.host,
@@ -1431,23 +2201,213 @@ async function assign (cookieStoreId, host) {
 
   if (!usableProxy(config)) return { ok: false, error: 'Refused an unroutable proxy configuration.' }
 
-  return serialize(async () => {
+  const out = await serialize(async () => {
     const s = await browser.storage.local.get(['containers', 'recents'])
-    const containers = s.containers || {}
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
     containers[cookieStoreId] = config
-    /** @type {string[]} */
-    const recents = s.recents || []
+    const recents = providers.strings(s.recents)
     // Quick picks are drawn from the relay list, so anything that is not a
     // relay would be recorded and then silently dropped at render -- costing
     // a real server its place in a list of six.
-    const listed = config.host !== MULLVAD_DIRECT.host && !config.host.startsWith('custom:')
+    const listed = config.provider === 'mullvad' && config.host !== MULLVAD_DIRECT.host
     await browser.storage.local.set({
       containers,
       recents: listed ? [config.host, ...recents.filter(h => h !== config.host)].slice(0, 6) : recents
     })
     return { ok: true }
   })
+  return out.ok ? inForce(out, cookieStoreId) : out
 }
+
+// A page asks how things stand as soon as its change is answered, so the
+// answer waits for the read. Outside the queue, since hydrate waits in it.
+/** @returns {Promise<boolean>} */
+function readBack () {
+  return hydrate().then(() => true, () => false)
+}
+
+// a change the read found damaged is in force nowhere, and the page is told so
+/**
+ * @template {{ ok: boolean }} T
+ * @param {T} out
+ * @param {string} [given]
+ * @returns {Promise<T | ReturnType<typeof refusedDamaged>>}
+ */
+async function inForce (out, given) {
+  const read = await readBack()
+  if (state.damaged) return refusedDamaged()
+  if (!read && given !== undefined) holdShut(given)
+  return out
+}
+
+// A container given its first exit is in nobody's list until that is read,
+// and would go on direct after its page was told it has one.
+/** @param {string} id */
+function holdShut (id) {
+  if (Object.hasOwn(state.containers, id) || removed.has(id)) return
+  state.containers[id] = { ...NO_EXIT }
+  log(`[bulkhead] ${id}: its exit is stored and not read yet, blocked until it is`)
+  updateBadgesFor(id)
+}
+
+const TOR_OFF = 'Tor is switched off in Settings.'
+const PORT_GONE = 'That port is no longer in the list. It may have been removed in another tab.'
+const WEBRTC_HELD = 'Another extension or a policy controls WebRTC here, so Bulkhead cannot block calls for Tor. Switch that off first.'
+const PREFETCH_HELD = 'Another extension or a policy keeps prefetching on here, so Bulkhead cannot switch it off for Tor. Switch that off first.'
+
+// Tor carries no UDP, so a call from such a container would leave beside it.
+// The WebRTC policy has to be in force before the container routes anything,
+// and where something else holds it the container is not put on Tor.
+/** @param {string} cookieStoreId @param {string} host @returns {Promise<{ ok: boolean, error?: string }>} */
+async function assignTor (cookieStoreId, host) {
+  /** @type {Promise<boolean> | undefined} */
+  let read
+  // read inside the queue, so "Offer Tor" going off in another page can't race this
+  const out = await serialize(async () => {
+    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled'])
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    if (s.torEnabled === false) return { ok: false, error: TOR_OFF }
+    const port = providers.torPorts(s.torPorts).find(p => `tor:${p.id}` === host)
+    if (!port) return { ok: false, error: PORT_GONE }
+    const config = providers.torConfig(port)
+    if (!usableProxy(config)) return { ok: false, error: 'Refused an unroutable proxy configuration.' }
+
+    let stored = false
+    torHold++
+    try {
+      await Promise.all([syncWebRTC(), syncPrefetch()])
+      // read again after both, as the gate will
+      const now = await readLocks()
+      if (!now || locks.webrtc !== true) return { ok: false, error: WEBRTC_HELD }
+      if (locks.prefetch !== true) return { ok: false, error: PREFETCH_HELD }
+      containers[cookieStoreId] = config
+      await browser.storage.local.set({ containers, limitWebRTC: true, torNoticeDone: true })
+      stored = true
+      return { ok: true }
+    } finally {
+      const release = () => {
+        torHold--
+        syncWebRTC()
+        syncPrefetch()
+      }
+      if (stored) {
+        read = hydrate().then(() => {
+          release()
+          return true
+        }, () => {
+          afterRead.push(release)
+          return false
+        })
+      } else {
+        release()
+      }
+    }
+  })
+  const took = await read
+  if (out.ok && state.damaged) return refusedDamaged()
+  if (out.ok && took === false) holdShut(cookieStoreId)
+  return out
+}
+
+// An empty map written over what could not be read would turn "everything
+// blocked" into "everything direct", so a writer that gets nothing here
+// writes nothing.
+/** @param {unknown} raw @returns {Record<string, any> | undefined} */
+function storedAssignments (raw) {
+  const map = lost(raw) ? undefined : providers.assignments(raw)
+  if (!map) damagedBy(raw)
+  return state.damaged ? undefined : map
+}
+
+/** @param {unknown} raw @returns {CustomExit[]} */
+function storedExits (raw) {
+  return /** @type {CustomExit[]} */ (/** @type {unknown} */ (providers.records(raw)))
+}
+
+// A stored list that is no list reads as empty, so whatever was on it is
+// blocked. Only what the user adds starts the list again.
+/** @param {unknown} raw @param {'custom exits' | 'Tor ports'} what @returns {{ ok: false, error: string } | null} */
+function unreadList (raw, what) {
+  if (raw === undefined || Array.isArray(raw)) return null
+  return { ok: false, error: `Nothing was changed. Bulkhead cannot read its saved list of ${what}, and a change would replace the whole list.` }
+}
+
+/** @param {Record<string, any>} containers @param {string} host @returns {string[]} */
+function onHost (containers, host) {
+  return Object.keys(containers).filter(cid => containers[cid] && containers[cid].host === host)
+}
+
+/** @param {unknown} stored @returns {string[]} */
+function onTor (stored) {
+  const r = stored && typeof stored === 'object' ? /** @type {Record<string, unknown>} */ (stored) : {}
+  return Object.keys(r).filter((id) => {
+    const c = providers.readContainer(r[id])
+    return Boolean(c) && /** @type {ContainerConfig} */ (c).provider === 'tor'
+  })
+}
+
+/** @param {string[]} ids @param {string} one @param {string} many @returns {Promise<string>} */
+async function refusal (ids, one, many) {
+  const called = await Promise.all(ids.map(containerName))
+  return `${fmt.nameList(called)} ${called.length === 1 ? one : many}`
+}
+
+/** @param {unknown} rawPort @param {unknown} rawLabel @param {unknown} rawCheck @returns {Promise<{ ok: boolean, error?: string, id?: string }>} */
+async function addTorPort (rawPort, rawLabel, rawCheck) {
+  const port = typeof rawPort === 'number' ? rawPort : NaN
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Enter a port between 1 and 65535.' }
+  // no default, the form says who checks the port
+  const check = rawCheck
+  if (!providers.offers('tor', check)) return { ok: false, error: 'bad check' }
+  const label = (typeof rawLabel === 'string' && rawLabel.trim().slice(0, 60)) || `port ${port}`
+  const out = await serialize(async () => {
+    const s = await browser.storage.local.get('torPorts')
+    const ports = providers.torPorts(s.torPorts)
+    if (ports.some(p => p.port === port)) return { ok: false, error: `Port ${port} is already in the list.` }
+    const id = randomToken().slice(0, 12)
+    const next = providers.torPorts([...providers.storedTorPorts(ports), { id, port, label, check }])
+    if (!next.some(p => p.id === id && p.port === port && p.check === check)) return { ok: false, error: 'bad port' }
+    await browser.storage.local.set({ torPorts: providers.storedTorPorts(next) })
+    return { ok: true, id }
+  })
+  return out.ok ? inForce(out) : out
+}
+
+/** @param {unknown} id @returns {Promise<{ ok: boolean, error?: string }>} */
+async function removeTorPort (id) {
+  return serialize(async () => {
+    const s = await browser.storage.local.get(['torPorts', 'containers'])
+    const ports = providers.torPorts(s.torPorts)
+    const port = ports.find(p => p.id === id)
+    // the two built-in ports stay
+    if (!port || !port.user) return (!port && unreadList(s.torPorts, 'Tor ports')) || { ok: false, error: port ? 'bad port' : PORT_GONE }
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    const using = onHost(containers, `tor:${port.id}`)
+    if (using.length) return { ok: false, error: await refusal(using, 'uses this Tor. Move it to another exit first.', 'use this Tor. Move them to another exit first.') }
+    await browser.storage.local.set({ torPorts: providers.storedTorPorts(ports.filter(p => p !== port)) })
+    return { ok: true }
+  })
+}
+
+/** @param {boolean} on @returns {Promise<{ ok: boolean, error?: string }>} */
+async function setTorEnabled (on) {
+  const out = await serialize(async () => {
+    if (!on) {
+      const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
+      if (!containers) return refusedDamaged()
+      const held = onTor(containers)
+      if (held.length) return { ok: false, error: await refusal(held, 'is on Tor. Move it to another exit first.', 'are on Tor. Move them to another exit first.') }
+    }
+    await browser.storage.local.set({ torEnabled: on })
+    return { ok: true }
+  })
+  return out.ok ? inForce(out) : out
+}
+
+const FLAGS = ['torNoticeDone', 'torAboutFolded', 'cookieNoteOff']
 
 // No tunnel-range gate here on purpose: that rule is a property of Mullvad's
 // SOCKS names, which only answer inside the tunnel. A custom exit lives
@@ -1457,6 +2417,7 @@ async function assign (cookieStoreId, host) {
 function customConfig (e) {
   /** @type {ContainerConfig} */
   const c = {
+    provider: 'custom',
     ip: e.host,
     port: e.port,
     host: `custom:${e.id}`,
@@ -1471,10 +2432,59 @@ function customConfig (e) {
     c.username = e.username
     c.password = e.password || ''
   }
-  return c
+  // a copy, hydrate goes by the exit's own record
+  return Object.assign(c, customConfigCheck(e))
 }
 
-/** @param {Record<string, unknown>} raw @returns {Promise<{ ok: boolean, error?: string, id?: string }>} */
+/** @param {CustomExit} e @returns {{ check: CheckId | undefined, own?: OwnCheck }} */
+function customConfigCheck (e) {
+  const { check, own } = providers.resolveCheck({ provider: 'custom', ip: '', port: 0, host: `custom:${e.id}`, socksHost: '', city: '', country: '', cc: '', check: e.check }, [e], undefined)
+  return own ? { check, own } : { check }
+}
+
+const REFUSED_ADDRESS = {
+  scheme: 'Use an address that starts with https:// and has no username in it.',
+  local: 'Use an address that is not on this computer. A check there would not go through the exit.',
+  long: 'Use an address of at most 300 characters.'
+}
+
+/** @param {unknown} raw @returns {{ own: OwnCheck, error?: undefined } | { own?: undefined, error: string, field?: string, code?: string }} */
+function readOwnCheck (raw) {
+  const r = raw && typeof raw === 'object' ? /** @type {Record<string, unknown>} */ (raw) : {}
+  const parsed = providers.parseCheckUrl(r.url)
+  if (parsed.error) return { error: REFUSED_ADDRESS[parsed.error], field: 'url', code: parsed.error }
+  const field = typeof r.field === 'string' ? r.field.trim() : ''
+  if (r.rule === 'json' && !field) return { error: 'Enter the field name.', field: 'field' }
+  // read as a stored one is, so nothing is saved that would not be used
+  const own = providers.readOwn({ url: parsed.url, rule: r.rule, field })
+  return own ? { own } : { error: 'bad check' }
+}
+
+/** @param {{ error: string, field?: string, code?: string }} out @returns {{ ok: false, error: string, field?: string, code?: string }} */
+function refusedOwn (out) {
+  /** @type {{ ok: false, error: string, field?: string, code?: string }} */
+  const reply = { ok: false, error: out.error }
+  if (out.field) reply.field = out.field
+  if (out.code) reply.code = out.code
+  return reply
+}
+
+const LOGIN_MAX_BYTES = 255
+const HALF_PAIR = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+const LOGIN_REFUSED = {
+  long: 'is too long. SOCKS takes at most 255 bytes, and a letter outside the basic alphabet counts for two or more.',
+  broken: 'has a character that is not complete, such as half of an emoji. Type it again.'
+}
+
+// SOCKS5 carries at most 255 bytes of each, and Firefox sends nothing at
+// all for a longer login. Half a surrogate pair is sent as another character.
+/** @param {string} text @returns {'' | 'long' | 'broken'} */
+function loginProblem (text) {
+  if (HALF_PAIR.test(text)) return 'broken'
+  return new TextEncoder().encode(text).length > LOGIN_MAX_BYTES ? 'long' : ''
+}
+
+/** @param {Record<string, unknown>} raw @returns {Promise<{ ok: boolean, error?: string, field?: string, code?: string, id?: string }>} */
 async function saveCustomExit (raw) {
   // Only this extension's own pages can reach the RPC, so these are a shape
   // guarantee rather than a boundary -- but the label rides every getState
@@ -1482,17 +2492,27 @@ async function saveCustomExit (raw) {
   const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, 60) : ''
   const host = typeof raw.host === 'string' ? raw.host.trim().slice(0, 255) : ''
   const port = typeof raw.port === 'number' ? raw.port : NaN
-  const username = typeof raw.username === 'string' ? raw.username.slice(0, 255) : ''
-  const password = typeof raw.password === 'string' ? raw.password.slice(0, 255) : ''
-  if (!host || /[\s/]/.test(host)) return { ok: false, error: 'A custom exit needs a host: an IP address or a name, nothing else.' }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port must be a number from 1 to 65535.' }
+  // never cut, a cut login is another login
+  const username = typeof raw.username === 'string' ? raw.username : ''
+  const password = typeof raw.password === 'string' ? raw.password : ''
+  if (!host || /[\s/]/.test(host)) return { ok: false, error: 'A custom exit needs a host: an IP address or a name, nothing else.', field: 'host' }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port must be a number from 1 to 65535.', field: 'port' }
   // SOCKS5 has no password-only mode, so storing one would be a setting that
   // silently does nothing -- and a server that wanted it would refuse.
-  if (password && !username) return { ok: false, error: 'A password needs a username too.' }
+  if (password && !username) return { ok: false, error: 'A password needs a username too.', field: 'user' }
+  for (const [text, field, what] of [[username, 'user', 'username'], [password, 'pass', 'password']]) {
+    const code = loginProblem(text)
+    if (code) return { ok: false, error: `The ${what} ${LOGIN_REFUSED[code]}`, field, code }
+  }
 
   return serialize(async () => {
     const s = await browser.storage.local.get(['customExits', 'containers'])
-    const exits = Array.isArray(s.customExits) ? s.customExits : []
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    // an edit has no entry to change in a list that cannot be read
+    const unread = typeof raw.id === 'string' && raw.id ? unreadList(s.customExits, 'custom exits') : null
+    if (unread) return unread
+    const exits = storedExits(s.customExits)
     const prev = typeof raw.id === 'string' ? exits.find(e => e.id === raw.id) : undefined
     // Editing something that has since been deleted -- a second options tab,
     // most likely. Saving it as a new entry would look like the edit worked
@@ -1507,56 +2527,213 @@ async function saveCustomExit (raw) {
     // must not silently inherit the old password, which is a login the user
     // never typed and cannot see to correct.
     if (prev && !password && username && username !== prev.username) {
-      return { ok: false, error: 'The username changed, so the password has to be entered again.' }
+      return { ok: false, error: 'The username changed, so the password has to be entered again.', field: 'pass' }
     }
     const kept = prev && !password && username ? prev.password : password
     /** @type {CustomExit} */
-    const exit = { id, label: label || `${host}:${port}`, host, port, username, password: username ? kept : '' }
+    const exit = { id, label: label || host, host, port, username, password: username ? kept : '' }
+    if (prev) {
+      // The edit form has no say in who checks an exit, so an edit keeps what it
+      // has. One saved before there was a choice has none and reads as Mullvad.
+      if (Object.hasOwn(prev, 'check')) exit.check = prev.check
+      if (prev.own) exit.own = prev.own
+    } else {
+      if (!providers.offers('custom', raw.check)) return { ok: false, error: 'Choose who checks this exit. "No checks" is one of the choices.', field: 'check' }
+      exit.check = /** @type {CheckId} */ (raw.check)
+      if (exit.check === 'own') {
+        const out = readOwnCheck(raw.own)
+        if (!out.own) return refusedOwn(out)
+        exit.own = out.own
+      }
+    }
     const next = prev ? exits.map(e => e.id === id ? exit : e) : [...exits, exit]
 
     // Assignments freeze the exit's address at assign time, the same way
     // relay assignments do -- so an edit has to be pushed into every
     // container pointing at this exit. hydrate() then re-probes the ones
     // whose address or credentials actually changed.
-    const containers = s.containers || {}
-    for (const cid of Object.keys(containers)) {
-      if (containers[cid] && containers[cid].host === `custom:${id}`) containers[cid] = customConfig(exit)
-    }
+    for (const cid of onHost(containers, `custom:${id}`)) containers[cid] = customConfig(exit)
     await browser.storage.local.set({ customExits: next, containers })
     return { ok: true, id }
   })
+}
+
+// written to the record and to every container on it in one go, so the two
+// never disagree on disk
+/** @param {unknown} target @param {unknown} check @param {unknown} rawOwn @returns {Promise<{ ok: boolean, error?: string, field?: string, code?: string }>} */
+async function setCheck (target, check, rawOwn) {
+  if (typeof target !== 'string') return { ok: false, error: 'bad check' }
+  const provider = target.startsWith('custom:') ? 'custom' : target.startsWith('tor:') ? 'tor' : ''
+  if (!providers.offers(provider, check)) return { ok: false, error: 'bad check' }
+  const chosen = /** @type {CheckId} */ (check)
+  /** @type {OwnCheck | undefined} */
+  let own
+  if (chosen === 'own') {
+    const out = readOwnCheck(rawOwn)
+    if (!out.own) return refusedOwn(out)
+    own = out.own
+  }
+
+  return serialize(async () => {
+    const s = await browser.storage.local.get(['customExits', 'torPorts', 'containers'])
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    const on = onHost(containers, target)
+    if (provider === 'custom') {
+      const unread = unreadList(s.customExits, 'custom exits')
+      if (unread) return unread
+      const exits = storedExits(s.customExits)
+      const prev = exits.find(e => `custom:${e.id}` === target)
+      if (!prev) return { ok: false, error: 'That exit no longer exists. It may have been deleted in another tab.' }
+      /** @type {CustomExit} */
+      const exit = { ...prev, check: chosen }
+      if (own) exit.own = own
+      else delete exit.own
+      for (const cid of on) containers[cid] = customConfig(exit)
+      await browser.storage.local.set({ customExits: exits.map(e => e === prev ? exit : e), containers })
+      return { ok: true }
+    }
+    const ports = providers.torPorts(s.torPorts)
+    // of a list that cannot be read only the two built-in ports are left to name
+    if (!ports.some(p => `tor:${p.id}` === target)) return unreadList(s.torPorts, 'Tor ports') || { ok: false, error: PORT_GONE }
+    const torPorts = providers.storedTorPorts(ports.map(p => `tor:${p.id}` === target ? { ...p, check: chosen } : p))
+    for (const cid of on) {
+      if (containers[cid].provider === 'tor') containers[cid] = { ...containers[cid], check: chosen }
+    }
+    await browser.storage.local.set({ torPorts, containers })
+    return { ok: true }
+  })
+}
+
+/** @param {unknown} id @param {unknown} [tabId] @returns {Promise<void>} */
+async function checkNow (id, tabId) {
+  if (typeof id !== 'string' || !Object.hasOwn(state.containers, id)) return
+  const c = state.containers[id]
+  if (unasked(c)) {
+    // nobody to ask, so Try again sets it back to unchecked
+    pageFails.delete(id)
+    if (c.health === 'pagesfail') markHealth(id, 'unchecked', '')
+    return
+  }
+  if (c.provider !== 'tor') {
+    await probe(id, { asked: true })
+    return
+  }
+  if (!usableProxy(c)) return
+  // the port first, since nothing listening is the answer by itself
+  const key = relaylib.configKey(c)
+  const found = await look(c.port, true)
+  const now = state.containers[id]
+  if (found === undefined || found === false || relaylib.configKey(now) !== key) return
+  await probe(id, { asked: true, site: await siteOfTab(tabId, id), tab: /** @type {number} */ (tabId) })
+}
+
+/** @param {unknown} tabId @param {string} id @returns {Promise<string>} */
+async function siteOfTab (tabId, id) {
+  if (state.torPerSite !== true || typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) return ''
+  try {
+    const tab = await browser.tabs.get(tabId)
+    if (tab.cookieStoreId !== id) return ''
+    return providers.pageSite(tab.url, BLOCKED_PAGE)
+  } catch {
+    return ''
+  }
+}
+
+// a verdict is about the port and who checks it, so a new circuit does not undo one
+/** @param {unknown} id @param {unknown} [tabId] @returns {Promise<{ ok: boolean, error?: string }>} */
+async function newCircuit (id, tabId) {
+  if (typeof id !== 'string' || !Object.hasOwn(state.containers, id) || state.containers[id].provider !== 'tor') return { ok: false, error: 'bad assignment' }
+  const key = relaylib.configKey(state.containers[id])
+  const site = await siteOfTab(tabId, id)
+  const c = state.containers[id]
+  if (relaylib.configKey(c) !== key) return { ok: false, error: 'bad assignment' }
+  if (site) torLogins.renew(id, site)
+  else torLogins.renew(id)
+  if (exitState(c).open) {
+    c.exitIp = ''
+    seenFor.delete(id)
+    updateBadgesFor(id)
+  } else if (c.health === 'nottor' || c.health === 'checkfail' || c.health === 'unknown') {
+    probe(id, { asked: true, site, tab: /** @type {number} */ (tabId) })
+  }
+  return { ok: true }
+}
+
+// one exit after another, so no service is asked about two at once, and in
+// the background so two settings tabs can't run two
+/** @type {{ i: number, n: number, id: string, done: Promise<void> } | null} */
+let recheckJob = null
+
+/** @returns {Promise<void>} */
+function recheckAll () {
+  if (recheckJob) return recheckJob.done
+  // an exit nobody checks is left out, unless Try again has something to clear
+  const ids = Object.keys(state.containers).filter(id => !unasked(state.containers[id]) || state.containers[id].health === 'pagesfail')
+  const job = { i: 0, n: ids.length, id: '', done: Promise.resolve() }
+  recheckJob = job
+  job.done = (async () => {
+    for (const id of ids) {
+      job.i++
+      job.id = id
+      await checkNow(id).catch(e => log('[bulkhead] re-check failed:', String(e)))
+    }
+  })().finally(() => {
+    recheckJob = null
+  })
+  return job.done
 }
 
 /** @param {string} id @returns {Promise<{ ok: boolean, error?: string }>} */
 async function deleteCustomExit (id) {
   return serialize(async () => {
     const s = await browser.storage.local.get(['customExits', 'containers'])
-    const exits = Array.isArray(s.customExits) ? s.customExits : []
-    const containers = s.containers || {}
+    const exits = storedExits(s.customExits)
     // Deleting an exit that containers still point at would leave them
     // routed to a proxy that no longer exists on any page of the UI.
     // Refusing is less code than orphan-handling and easier to explain.
-    if (Object.keys(containers).some(cid => containers[cid] && containers[cid].host === `custom:${id}`)) {
-      return { ok: false, error: 'This exit is still in use. Move its containers to another server first.' }
-    }
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    const using = onHost(containers, `custom:${id}`)
+    if (using.length) return { ok: false, error: await refusal(using, 'uses this exit. Move it to another exit first.', 'use this exit. Move them to another exit first.') }
+    const unread = unreadList(s.customExits, 'custom exits')
+    if (unread) return unread
     await browser.storage.local.set({ customExits: exits.filter(e => e.id !== id) })
     return { ok: true }
   })
 }
 
-/** @param {string} cookieStoreId @param {boolean} [gone] @returns {Promise<{ ok: boolean }>} */
+/** @param {string} cookieStoreId @param {boolean} [gone] @returns {Promise<{ ok: boolean, error?: string }>} */
 async function unassign (cookieStoreId, gone = false) {
-  return serialize(async () => {
+  let wrote = false
+  const out = await serialize(async () => {
     const s = await browser.storage.local.get('containers')
-    const containers = s.containers || {}
-    if (cookieStoreId in containers) {
+    const containers = storedAssignments(s.containers)
+    if (!containers) return refusedDamaged()
+    if (Object.hasOwn(containers, cookieStoreId)) {
       // its id goes on record first, or the assignment stays
-      if (gone && !markRemoved(cookieStoreId)) return { ok: false }
+      if (gone && !markRemoved(cookieStoreId, providers.readContainer(containers[cookieStoreId]) || NO_EXIT)) return { ok: false }
       delete containers[cookieStoreId]
       await browser.storage.local.set({ containers })
+      wrote = true
     }
     return { ok: true }
   })
+  return wrote ? inForce(out) : out
+}
+
+/** @param {unknown} assignments @returns {Promise<string[]>} */
+async function torHolders (assignments) {
+  const called = await Promise.all(onTor(assignments).map(containerName))
+  return removedHold(state).tor ? [...called, fmt.GONE.name] : called
+}
+
+/** @param {unknown} assignments @returns {Promise<{ names: string[], stored: boolean, gone: boolean }>} */
+async function torHeldBy (assignments) {
+  const ids = onTor(assignments)
+  const here = await Promise.all(ids.map(listed))
+  const live = ids.filter((_, i) => here[i])
+  return { names: await Promise.all(live.map(containerName)), stored: live.length < ids.length, gone: removedHold(state).tor }
 }
 
 async function getHardening () {
@@ -1566,60 +2743,124 @@ async function getHardening () {
     browser.storage.local.get('hardening')
   ])
   // wait out a sync started meanwhile, or the page gets a stale value
-  let queue = webrtcQueue
-  await queue
+  let queues = [webrtcQueue, prefetchQueue]
+  await Promise.all(queues)
   let [webrtc, prediction, stored] = await read()
-  for (let i = 0; i < 2 && queue !== webrtcQueue; i++) {
-    queue = webrtcQueue
-    await queue
+  for (let i = 0; i < 2 && (queues[0] !== webrtcQueue || queues[1] !== prefetchQueue); i++) {
+    queues = [webrtcQueue, prefetchQueue]
+    await Promise.all(queues)
     ;[webrtc, prediction, stored] = await read()
   }
+  const lockedBy = await torHolders(state.containers)
   return {
     ready: state.ready,
     enabled: stored.hardening === true,
+    heldBy: await torHeldBy(state.containers),
     webRTC: {
       value: webrtc.value,
       ok: webrtc.value === WEBRTC_POLICY,
       levelOfControl: webrtc.levelOfControl,
-      on: state.limitWebRTC !== false,
-      assigned: Object.keys(state.containers).length > 0
+      on: state.limitWebRTC !== false || lockedBy.length > 0,
+      assigned: Object.keys(state.containers).length > 0 || removedHold(state).any,
+      lockedBy,
+      locked: webrtcLocked(webrtc)
     },
     prediction: {
       value: prediction.value,
       ok: prediction.value === false,
-      levelOfControl: prediction.levelOfControl
+      levelOfControl: prediction.levelOfControl,
+      lockedBy,
+      locked: prefetchOff(prediction)
     }
   }
 }
 
-// another extension taking the setting or letting go of it
+// Two private sessions must not share circuits, and the private context
+// keeps its name across them. Its logins go when the last private window
+// closes and again when the next one opens, since a request of the closed
+// window can be routed after it has gone.
+function endPrivateSession () {
+  torLogins.forget('firefox-private')
+  seenFor.delete('firefox-private')
+  for (let i = blockLog.length - 1; i >= 0; i--) {
+    if (privateBlocks.has(blockLog[i])) blockLog.splice(i, 1)
+  }
+}
+
 try {
-  browser.privacy.network.webRTCIPHandlingPolicy.onChange.addListener(() => {
+  browser.windows.onCreated.addListener((w) => {
+    if (!w.incognito || w.id === undefined) return
+    if (privateWindows.size === 0) endPrivateSession()
+    privateWindows.add(w.id)
+  })
+  browser.windows.onRemoved.addListener((id) => {
+    privateWindows.delete(id)
+    if (privateWindows.size === 0) endPrivateSession()
+  })
+  browser.windows.getAll().then((open) => {
+    for (const w of open) if (w.incognito && w.id !== undefined) privateWindows.add(w.id)
+    windowsCounted = true
+    if (privateWindows.size === 0) endPrivateSession()
+  }, () => null)
+} catch (e) {
+  log('[bulkhead] windows are not reported:', String(e))
+}
+
+// taken at once, so a container on Tor is shut in this same turn
+try {
+  browser.privacy.network.webRTCIPHandlingPolicy.onChange.addListener((now) => {
+    lockEvents.webrtc++
+    locks.webrtc = webrtcLocked(now)
     syncWebRTC()
+    updateAllBadges()
   })
 } catch (e) {
   log('[bulkhead] WebRTC policy changes are not reported:', String(e))
+}
+try {
+  browser.privacy.network.networkPredictionEnabled.onChange.addListener((now) => {
+    lockEvents.prefetch++
+    locks.prefetch = prefetchOff(now)
+    syncPrefetch()
+    updateAllBadges()
+  })
+} catch (e) {
+  log('[bulkhead] prefetch setting changes are not reported:', String(e))
 }
 
 // A global browser setting, not per-container, which is why the toggle is
 // opt-in and clear() restores whatever the user had. networkPredictionEnabled
 // covers DNS prefetch, prerender and preemptive TCP/TLS in one switch.
+// syncPrefetch alone makes or gives back the setting, in its queue, so a
+// sync for a Tor container leaving in the same moment can't undo the switch.
 /** @param {boolean} on */
 async function applyHardening (on) {
-  if (on) await browser.privacy.network.networkPredictionEnabled.set({ value: false })
-  else await browser.privacy.network.networkPredictionEnabled.clear({})
   await browser.storage.local.set({ hardening: on })
-  log(`[bulkhead] hardening ${on ? 'applied' : 'cleared'}`)
+  state.hardening = on
+  log(`[bulkhead] hardening ${on ? 'on' : 'off'}`)
+  await syncPrefetch()
   return getHardening()
 }
 
 /** @param {boolean} on */
 async function setLimitWebRTC (on) {
-  await browser.storage.local.set({ limitWebRTC: on })
+  const refused = await serialize(async () => {
+    if (!on) {
+      const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
+      if (!containers) return refusedDamaged()
+      const held = await torHolders(containers)
+      if (held.length) return { ok: false, error: fmt.lockWords('webrtc', await torHeldBy(containers)).join('') }
+    }
+    await browser.storage.local.set({ limitWebRTC: on })
+    return null
+  })
   // the page redraws from the reply
-  await hydrate()
-  await syncWebRTC()
-  return getHardening()
+  if (!refused || !('damaged' in refused)) {
+    await hydrate()
+    await syncWebRTC()
+  }
+  const h = await getHardening()
+  return refused ? { ...h, ...refused } : h
 }
 
 // getManifest() hands back a fresh deep copy of the whole manifest, and the
@@ -1632,8 +2873,30 @@ function activeRelayCount () {
   return n
 }
 
-async function getState () {
-  const s = await browser.storage.local.get(['prefsAck', 'recents', 'favorites', 'customExits'])
+/** @param {ContainerConfig} c @returns {TorPortView} */
+function portView (c) {
+  // a container whose port entry is gone is drawn from what it holds itself
+  const port = torPortList.find(p => `tor:${p.id}` === c.host && p.port === c.port)
+    || { id: '', port: c.port, label: '', check: /** @type {CheckId} */ (c.check || '') }
+  const seen = torSeen.get(port.port)
+  return seen ? { ...port, found: seen.found, askedAt: seen.at } : { ...port }
+}
+
+/** @param {unknown} [tabId] */
+async function getState (tabId) {
+  const s = await browser.storage.local.get(['prefsAck', 'recents', 'favorites', 'customExits', 'torNoticeDone', 'torAboutFolded', 'cookieNoteOff'])
+  // only these leave this page, never a site's name or a login
+  /** @type {{ forSite: boolean, since?: number } | undefined} */
+  let tab
+  let gone = false
+  if (typeof tabId === 'number') {
+    try {
+      const id = (await browser.tabs.get(tabId)).cookieStoreId
+      gone = Boolean(id) && removed.has(/** @type {string} */ (id))
+      const site = id ? await siteOfTab(tabId, id) : ''
+      if (id && site) tab = { forSite: seenFor.get(id) === site, since: torLogins.since(id, site) }
+    } catch {}
+  }
   // Private windows are only reachable if the user ticked "Run in Private
   // Windows"; without it the listeners never fire there at all, so an
   // assignment would be a promise the extension cannot keep.
@@ -1641,6 +2904,10 @@ async function getState () {
   return {
     ready: state.ready,
     hydrateError: state.hydrateError || '',
+    damaged: state.damaged || '',
+    damagedSince: !state.damaged ? '' : state.ready ? 'running' : 'start',
+    wasReset,
+    locks: { webrtc: locks.webrtc ?? null, prefetch: locks.prefetch ?? null },
     dohActive: state.dohActive === true,
     strict: state.strict,
     allowLocal: state.allowLocal === true,
@@ -1650,7 +2917,7 @@ async function getState () {
     // and blocked.html asks for this snapshot from inside a container.
     containers: Object.fromEntries(Object.entries(state.containers)
       .filter(([, c]) => c && typeof c === 'object')
-      .map(([id, c]) => [id, { ...c, password: undefined }])),
+      .map(([id, c]) => [id, { ...c, password: undefined, gate: gateState(state, c) }])),
     blockLog: blockLog.slice(0, 50),
     relays: {
       ts: relayMemo.ts,
@@ -1668,15 +2935,129 @@ async function getState () {
     reroutedTabs: Object.fromEntries([...rerouted].map(([tabId, r]) => [tabId, { id: r.id, via: r.via, at: r.at, main: r.main }])),
     names: Object.fromEntries(names),
     prefsAck: s.prefsAck === true,
-    recents: Array.isArray(s.recents) ? s.recents : [],
-    favorites: Array.isArray(s.favorites) ? s.favorites : [],
+    recents: providers.strings(s.recents),
+    favorites: providers.strings(s.favorites),
     // same rule as the containers above: no password leaves this page
-    customExits: (Array.isArray(s.customExits) ? s.customExits : [])
-      .filter((/** @type {unknown} */ e) => e && typeof e === 'object')
-      .map((/** @type {CustomExit} */ e) => ({ id: e.id, label: e.label, host: e.host, port: e.port, username: e.username })),
+    customExits: storedExits(s.customExits)
+      .map(e => ({ id: e.id, label: e.label, host: e.host, port: e.port, username: e.username, ...customConfigCheck(e) })),
+    recheckAll: recheckJob ? { i: recheckJob.i, n: recheckJob.n, id: recheckJob.id } : null,
+    torEnabled: state.torEnabled !== false,
+    torPerSite: state.torPerSite !== false,
+    torPorts: torPortList.map((p) => {
+      const seen = torSeen.get(p.port)
+      return seen ? { ...p, found: seen.found, askedAt: seen.at } : { ...p }
+    }),
+    circuits: Object.fromEntries(onTor(state.containers).map(id => [id, torLogins.since(id)]).filter(([, since]) => since !== undefined)),
+    tab,
+    removed: gone,
+    torNoticeDone: s.torNoticeDone === true,
+    torAboutFolded: s.torAboutFolded === true,
+    cookieNoteOff: s.cookieNoteOff === true,
     version: VERSION
   }
 }
+
+const OPTIONS_PAGE = browser.runtime.getURL('options/options.html')
+const POPUP_PAGE = browser.runtime.getURL('popup/popup.html')
+const SETTINGS_PLACES = ['tor-add', 'custom', 'damaged']
+const SETTINGS_PLACE_MAX = 64
+const SETTINGS_PLACE_MS = 30 * 1000
+// memory only, and never read from an address
+/** @type {{ at: string, t: number } | null} */
+let settingsTarget = null
+
+/** @param {unknown} at @returns {Promise<string>} */
+async function settingsPlace (at) {
+  if (typeof at !== 'string' || at.length > SETTINGS_PLACE_MAX) return ''
+  if (SETTINGS_PLACES.includes(at)) return at
+  if (torPortList.some(p => at === `checks:tor:${p.id}`)) return at
+  const exits = storedExits((await browser.storage.local.get('customExits')).customExits)
+  return exits.some(e => typeof e.id === 'string' && at === `checks:custom:${e.id}`) ? at : ''
+}
+
+/** @param {unknown} at @returns {Promise<{ ok: boolean, error?: string }>} */
+async function openSettings (at) {
+  const place = await settingsPlace(at)
+  if (!place) return { ok: false, error: 'bad place' }
+  settingsTarget = { at: place, t: Date.now() }
+  await browser.runtime.openOptionsPage()
+  // a settings page that is already open does not load again, so it is told to ask
+  browser.runtime.sendMessage({ cmd: 'settingsTarget' }).catch(() => null)
+  return { ok: true }
+}
+
+/** @param {string} from @returns {{ at: string }} */
+function takeSettingsTarget (from) {
+  if (from !== OPTIONS_PAGE) return { at: '' }
+  const target = settingsTarget
+  settingsTarget = null
+  // a target no page took must not steer a later visit
+  return { at: target && Date.now() - target.t < SETTINGS_PLACE_MS ? target.at : '' }
+}
+
+// after a reset no container has an exit, and the blocked pages of this
+// session must not take that for leave to load
+let wasReset = false
+
+/** @returns {Promise<{ ok: boolean, already?: boolean, error?: string }>} */
+async function resetAssignments () {
+  const before = wasReset
+  const out = await serialize(async () => {
+    const s = await browser.storage.local.get('containers')
+    // A list that reads is never wiped, unless damage is on record and it came
+    // from outside. One a save or reset of ours has just stored stays.
+    if ((!state.damaged || mended) && providers.assignments(s.containers)) return { ok: true, already: true }
+    wasReset = true
+    mended = true
+    try {
+      await browser.storage.local.set({ containers: {} })
+    } catch (e) {
+      wasReset = before
+      mended = false
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+    return { ok: true }
+  })
+  // outside the queue, since hydrate waits in it
+  if (out.ok) await hydrate().catch(() => null)
+  return out
+}
+
+/** @returns {Promise<{ ok: boolean, already?: boolean, error?: string }>} */
+async function saveAssignments () {
+  const out = await serialize(async () => {
+    const s = await browser.storage.local.get('containers')
+    if (storedAssignments(s.containers)) return { ok: true, already: true }
+    // from a start there is no list to save, and only the reset writes an empty one
+    if (!state.ready) return { ok: false, error: fmt.DAMAGE.notHeld }
+    /** @type {Record<string, Record<string, unknown>>} */
+    const containers = {}
+    for (const [id, c] of Object.entries(state.containers)) {
+      containers[id] = { ...c }
+      // a verdict is never stored
+      for (const left of ['health', 'healthDetail', 'healthAt', 'exitIp']) delete containers[id][left]
+    }
+    mended = true
+    try {
+      await browser.storage.local.set({ containers })
+    } catch (e) {
+      mended = false
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+    return { ok: true }
+  })
+  if (out.ok) await hydrate().catch(() => null)
+  return out
+}
+
+// what a page that is neither the popup nor Settings may send, each still
+// held to the container of its own tab
+const OTHER_PAGES = new Set(['getState', 'probe', 'blockedShown', 'openSettings', 'newCircuit'])
+
+// A list of what is allowed, so a command added later is refused until
+// someone decides otherwise. None of these writes to storage.
+const WHILE_DAMAGED = new Set(['getState', 'getRelays', 'getHardening', 'settingsOpened', 'openSettings', 'takeSettingsTarget', 'blockedShown',
+  'resetAssignments', 'saveAssignments', 'probe', 'probeAll', 'newCircuit', 'lookForTor', 'clearBlockLog'])
 
 browser.runtime.onMessage.addListener(async (msg, sender) => {
   // Only this extension's own pages may drive the RPC. There are no content
@@ -1688,9 +3069,26 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     return { ok: false, error: 'refused' }
   }
   if (!msg || typeof msg.cmd !== 'string') return { ok: false, error: 'bad message' }
+  // Only the popup and the Settings page may name any container, and they
+  // are known by their exact address. The blocked page can be opened by
+  // another extension in any tab, under any spelling Firefox will serve, so
+  // every other page speaks for the container and tab it is in.
+  const page = sender.url.split(/[?#]/, 1)[0]
+  const named = page === POPUP_PAGE || page === OPTIONS_PAGE
+  if (!named) {
+    if (!OTHER_PAGES.has(msg.cmd)) return { ok: false, error: 'refused' }
+    const about = msg.cmd === 'blockedShown' ? msg.container : msg.cookieStoreId
+    if (about !== undefined && about !== '' && !(sender.tab && sender.tab.cookieStoreId === about)) return { ok: false, error: 'refused' }
+  }
+  const tabId = named || (sender.tab && sender.tab.id === msg.tabId) ? msg.tabId : undefined
+  if (state.damaged && !WHILE_DAMAGED.has(msg.cmd)) return refusedDamaged()
   switch (msg.cmd) {
     case 'getState':
-      return getState()
+      return getState(tabId)
+    case 'resetAssignments':
+      return page === OPTIONS_PAGE ? resetAssignments() : { ok: false, error: 'refused' }
+    case 'saveAssignments':
+      return page === OPTIONS_PAGE ? saveAssignments() : { ok: false, error: 'refused' }
     case 'settingsOpened':
       await settingsOpened()
       return { ok: true }
@@ -1705,10 +3103,34 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     // A passing check leaves the takeover flags alone: it carries no tab, so
     // it cannot see a takeover. A page loading on the exit clears them.
     case 'probe':
-      await probe(msg.cookieStoreId)
+      await checkNow(msg.cookieStoreId, tabId)
       return { ok: true }
     case 'probeAll':
-      await Promise.all(Object.keys(state.containers).map(id => probe(id)))
+      await recheckAll()
+      return { ok: true }
+    case 'setCheck':
+      return setCheck(msg.target, msg.check, msg.own)
+    case 'openSettings':
+      return openSettings(msg.at)
+    case 'takeSettingsTarget':
+      return takeSettingsTarget(page)
+    case 'newCircuit':
+      return newCircuit(msg.cookieStoreId, tabId)
+    case 'lookForTor':
+      return lookForTor(msg.ports, msg.pressed === true)
+    case 'addTorPort':
+      return addTorPort(msg.port, msg.label, msg.check)
+    case 'removeTorPort':
+      return removeTorPort(msg.id)
+    // anything but an explicit off keeps Tor on offer
+    case 'setTorEnabled':
+      return setTorEnabled(msg.on !== false)
+    case 'setTorPerSite':
+      await browser.storage.local.set({ torPerSite: msg.on !== false })
+      return inForce({ ok: true })
+    case 'setFlag':
+      if (!FLAGS.includes(msg.name)) return { ok: false, error: 'bad flag' }
+      await browser.storage.local.set({ [msg.name]: msg.on === true })
       return { ok: true }
     case 'getHardening':
       return getHardening()
@@ -1716,10 +3138,10 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       return applyHardening(msg.on === true)
     case 'setStrict':
       await browser.storage.local.set({ strict: msg.on === true })
-      return { ok: true }
+      return inForce({ ok: true })
     case 'setAllowLocal':
       await browser.storage.local.set({ allowLocal: msg.on === true })
-      return { ok: true }
+      return inForce({ ok: true })
     // anything but an explicit off keeps the limit
     case 'setLimitWebRTC':
       return setLimitWebRTC(msg.on !== false)
@@ -1732,8 +3154,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       return { ok: true }
     case 'favorite':
       return serialize(async () => {
-        const s = /** @type {{ favorites?: string[] }} */ (await browser.storage.local.get('favorites'))
-        const favorites = s.favorites || []
+        const favorites = providers.strings((await browser.storage.local.get('favorites')).favorites)
         const next = msg.on === true
           ? [...new Set([...favorites, String(msg.host)])]
           : favorites.filter(h => h !== msg.host)
@@ -1741,7 +3162,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
         return { ok: true }
       })
     case 'blockedShown':
-      lastBlockedPage = { t: Date.now(), container: String(msg.container || ''), reason: String(msg.reason || '') }
+      lastBlockedPage = { t: Date.now(), container: providers.clip(msg.container, SHOWN_MAX), reason: providers.clip(msg.reason, SHOWN_MAX) }
       log(`[bulkhead] blocked page shown (${lastBlockedPage.reason}) in ${lastBlockedPage.container}`)
       return { ok: true }
     case 'clearBlockLog':

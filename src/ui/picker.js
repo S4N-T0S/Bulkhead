@@ -1,5 +1,5 @@
 'use strict'
-// The server switcher, shared by the popup and the options page. Pure DOM,
+// The list of Mullvad servers, the Mullvad tab of the provider picker. Pure DOM,
 // no framework; the list rebuilds on every keystroke, which for ~600 rows is
 // cheaper than being clever.
 
@@ -13,7 +13,13 @@
 
     const search = document.createElement('input')
     search.type = 'search'
-    search.placeholder = 'Search country, city or server'
+    search.placeholder = 'Country, city or server'
+    search.setAttribute('aria-label', 'Search Mullvad servers')
+
+    const also = document.createElement('div')
+    also.className = 'elsewhere'
+    also.setAttribute('role', 'status')
+    also.hidden = true
 
     const chips = document.createElement('div')
     chips.className = 'picker-chips'
@@ -24,7 +30,6 @@
     /** @type {{ ownedOnly: boolean }} */
     const filters = { ownedOnly: false }
     const favorites = new Set(opts.favorites)
-    const customs = Array.isArray(opts.customExits) ? opts.customExits : []
     const assigned = opts.assigned || {}
 
     // The open "share it?" block. Any re-render drops it rather than putting
@@ -89,12 +94,6 @@
       return host === opts.currentHost ? undefined : inUse(host)
     }
 
-    /** @param {string} host @returns {string} */
-    function displayName (host) {
-      const cx = customs.find(e => `custom:${e.id}` === host)
-      return cx ? cx.label : host
-    }
-
     /** @param {HTMLButtonElement} b @param {string} host */
     function markInUse (b, host) {
       const names = inUse(host)
@@ -113,7 +112,7 @@
     // held back.
     /** @param {MouseEvent} e @returns {boolean} */
     function bounce (e) {
-      return e.detail > 0 && pending !== null && performance.now() - pending.openedAt < 400
+      return pending !== null && fmt.bounced(e.detail, pending.openedAt, performance.now())
     }
 
     /** @param {HTMLButtonElement} b @param {string} host @param {MouseEvent} e */
@@ -134,7 +133,7 @@
       block.className = 'picker-confirm'
       block.id = 'picker-confirm'
       block.setAttribute('role', 'group')
-      block.setAttribute('aria-label', `Share ${displayName(host)}?`)
+      block.setAttribute('aria-label', `Share ${host}?`)
       const why = document.createElement('p')
       why.id = 'picker-confirm-why'
       why.textContent = `Already used by ${fmt.nameList(names)}. Share it and ${names.length > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.`
@@ -144,11 +143,12 @@
       keep.setAttribute('aria-describedby', why.id)
       keep.addEventListener('click', () => {
         closeConfirm()
-        ;(origin === 'search' ? search : row).focus()
+        ;(origin === 'search' ? search : row).focus({ preventScroll: true })
       })
       const share = document.createElement('button')
       share.className = 'quiet'
       share.textContent = 'Share anyway'
+      share.dataset.press = 'takes'
       share.setAttribute('aria-describedby', why.id)
       share.addEventListener('click', (e) => {
         if (!bounce(e)) opts.onPick(host)
@@ -188,6 +188,7 @@
       const b = document.createElement('button')
       b.className = 'picker-row'
       b.dataset.host = r.host
+      b.dataset.press = 'acts'
       if (r.host === opts.currentHost) b.setAttribute('aria-current', 'true')
 
       const name = document.createElement('span')
@@ -232,45 +233,34 @@
       return wrap
     }
 
-    // Same shape as a relay row, minus the star: favourites order the relay
-    // list, while custom exits already sit in their own pinned group.
-    /** @param {Omit<CustomExit, 'password'>} e @returns {HTMLElement} */
-    function customRow (e) {
-      const wrap = document.createElement('div')
-      wrap.className = 'picker-rowwrap'
-      const host = `custom:${e.id}`
-      const b = document.createElement('button')
-      b.className = 'picker-row'
-      b.dataset.host = host
-      if (opts.currentHost === host) b.setAttribute('aria-current', 'true')
-      const name = document.createElement('span')
-      name.textContent = e.label
-      const sub = document.createElement('span')
-      sub.className = 'sub'
-      sub.textContent = `${e.host}:${e.port}`
-      b.append(name, sub)
-      markInUse(b, host)
-      b.addEventListener('click', e => pick(b, host, e))
-      wrap.append(b)
-      return wrap
+    let alsoShown = ''
+    function renderAlso () {
+      const found = opts.onQuery ? opts.onQuery(search.value) : []
+      // a live region, so it isn't rewritten with the same links on every keystroke
+      const shown = found.map(n => n.textContent).join('\n')
+      if (shown === alsoShown) return
+      alsoShown = shown
+      also.textContent = ''
+      also.hidden = !found.length
+      if (!found.length) return
+      const lead = document.createElement('span')
+      lead.className = 'sub'
+      lead.textContent = 'Also:'
+      also.append(lead, ...found)
     }
 
     function renderList () {
       closeConfirm()
+      renderAlso()
       const q = search.value
       const matches = relaylib.searchRelays(opts.relays, q, filters)
-      const needle = q.trim().toLowerCase()
-      const customMatches = filters.ownedOnly
-        ? []
-        : customs.filter(e => !needle
-          || String(e.label || '').toLowerCase().includes(needle)
-          || String(e.host || '').toLowerCase().includes(needle))
       list.textContent = ''
 
-      if (!matches.length && !customMatches.length) {
+      // the tunnel exit needs no list, so an empty one still has it to offer
+      if (!matches.length && q.trim()) {
         const empty = document.createElement('div')
         empty.className = 'picker-empty'
-        empty.textContent = 'No servers match.'
+        empty.textContent = 'No Mullvad servers match.'
         list.append(empty)
         return
       }
@@ -283,6 +273,7 @@
         const md = document.createElement('button')
         md.className = 'picker-row picker-tunnel'
         md.dataset.host = 'mullvad-direct'
+        md.dataset.press = 'acts'
         if (opts.currentHost === 'mullvad-direct') md.setAttribute('aria-current', 'true')
         const name = document.createElement('span')
         name.textContent = 'Mullvad tunnel exit'
@@ -305,14 +296,6 @@
           frag.append(head)
           for (const r of quick) frag.append(row(/** @type {Relay} */ (r)))
         }
-      }
-
-      if (customMatches.length) {
-        const head = document.createElement('div')
-        head.className = 'picker-city'
-        head.textContent = 'Custom exits'
-        frag.append(head)
-        for (const e of customMatches) frag.append(customRow(e))
       }
 
       for (const g of relaylib.groupByLocation(matches)) {
@@ -350,10 +333,18 @@
       }
       // Only commit to a search result. With an empty box the first row is
       // the pinned tunnel entry, and Enter would silently reassign to it.
-      if (e.key === 'Enter' && search.value.trim()) {
+      // not while the key is held, since the first press may have drawn another list
+      if (e.key === 'Enter' && !e.repeat && search.value.trim()) {
         // Consumed here, or Gecko hands this Enter's keypress to whichever
         // button gets focus below.
         e.preventDefault()
+        // while the words also match another tab Enter goes there and assigns
+        // nothing, so "tor" never means a server in Toronto
+        if (!also.hidden) {
+          const link = also.querySelector('button')
+          if (link instanceof HTMLElement) link.focus()
+          return
+        }
         const first = list.querySelector('.picker-row:not(.picker-tunnel)')
         if (!(first instanceof HTMLButtonElement) || !first.dataset.host) return
         const host = first.dataset.host
@@ -387,7 +378,7 @@
 
     renderChips()
     renderList()
-    el.append(search, chips, list)
+    el.append(search, chips, also, list)
     return { el, focus: () => search.focus() }
   }
 

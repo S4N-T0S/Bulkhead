@@ -135,6 +135,25 @@ button.iconbtn {
   color: var(--muted);
 }
 button.iconbtn:hover:not(:disabled) { color: var(--text); background: var(--well); }
+/* busy and still focusable, since a disabled button drops its focus to the page */
+button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.linkbtn {
+  border: 0;
+  padding: 0 2px;
+  min-height: 24px;
+  min-width: 24px;
+  background: transparent;
+  color: var(--accent);
+  font-size: inherit;
+  border-radius: 3px;
+  white-space: normal;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.linkbtn:hover:not(:disabled) { background: transparent; text-decoration-thickness: 2px; }
+/* the accent falls under 4.5:1 on a tinted banner */
+.banner .linkbtn { color: var(--text); }
 
 input[type="text"], input[type="search"], input[type="number"], input[type="password"] {
   font: inherit;
@@ -149,6 +168,27 @@ input[type="text"], input[type="search"], input[type="number"], input[type="pass
 :is(button, input, .switch, a, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+select.bk {
+  font: inherit;
+  color: inherit;
+  background: var(--well);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  padding: 4px 8px;
+  width: 100%;
+  max-width: 100%;
+  min-height: 28px;
+}
+select.bk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Firefox paints an open list from an option's color and background-color
+   and nothing else. Both stay over 4.5:1. */
+select.bk optgroup { color: var(--muted); font-style: normal; font-weight: 600; }
+select.bk optgroup.lesser > option {
+  background-color: color-mix(in srgb, var(--text) 9%, var(--well));
+  color: color-mix(in srgb, var(--text) 74%, var(--well));
+  font-weight: 400;
 }
 
 /* health */
@@ -167,6 +207,13 @@ input[type="text"], input[type="search"], input[type="number"], input[type="pass
 .pill.down, .pill.misrouted, .pill.taken, .pill.error { color: var(--bad); background: var(--bad-bg); }
 .pill.unknown { color: var(--warn); background: var(--warn-bg); }
 .pill.off { color: var(--muted); background: var(--well); }
+/* An outline, never a fill, so it cannot pass for "Protected". The dot's
+   shape says which state, and shapes survive forced colours. */
+.pill.neutral { color: var(--text); background: transparent; border: 1px solid var(--line-strong); padding: 0 8px; }
+.pill.neutral::before { background: transparent; border: 1.5px solid currentColor; width: 5px; height: 5px; }
+.pill.neutral.tor::before { border-radius: 1px; transform: rotate(45deg); }
+.pill.neutral.tor.seen::before { background: currentColor; }
+.warnword { color: var(--warn); font-weight: 600; }
 
 .dot {
   width: 9px;
@@ -389,5 +436,283 @@ tr:last-child td { border-bottom: none; }
 .star[aria-pressed="true"] { color: var(--warn); }
 
 .hatch { flex: none; }
+
+.pmark {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  line-height: 1;
+}
+.pmark img { width: 100%; height: 100%; display: block; }
+.pmark.word {
+  background: var(--well);
+  color: var(--text);
+  font: 700 8px/1 var(--font);
+  letter-spacing: -0.01em;
+}
+.pmark.custom { background: var(--well); border: 1px solid var(--line-strong); color: var(--muted); }
+.pmark.custom .glyph { width: 12px; height: 12px; }
+.pmark.lg { width: 22px; height: 22px; }
+.pmark.lg.word { font-size: 9.5px; }
+
+/* a mask over the text colour, since in an img it would stay black in the dark theme */
+.glyph {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  background-color: currentColor;
+  mask-position: center;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+}
+.glyph-custom { mask-image: url("../icons/custom.svg"); }
+.glyph-down { mask-image: url("../icons/arrow-down.svg"); }
+.glyph-up { mask-image: url("../icons/arrow-up.svg"); }
+.glyph-out { mask-image: url("../icons/arrow-out.svg"); }
+@media (forced-colors: active) {
+  /* a forced background would paint the whole box and hide the shape */
+  .glyph { forced-color-adjust: none; background-color: CanvasText; }
+}
+
+.ptabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--line-strong);
+}
+.ptab {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 2px 4px;
+  margin-bottom: -1px;
+  border: 1px solid transparent;
+  border-top-width: 2px;
+  border-bottom: 1px solid var(--line-strong);
+  border-radius: 6px 6px 0 0;
+  background: var(--well);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+.ptab .ptab-top { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
+.ptab:hover:not(:disabled) { background: color-mix(in srgb, var(--well) 60%, var(--panel)); }
+.ptab .ptab-name { font-weight: 600; color: var(--text); }
+.ptab .ptab-cap {
+  font-size: 10.5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ptab .ptab-cap .cur { color: var(--accent); font-weight: 700; }
+.ptab.warn .ptab-cap { color: var(--warn); font-weight: 600; }
+.ptab.bad .ptab-cap { color: var(--bad); font-weight: 600; }
+.ptab[aria-selected="true"],
+.ptab[aria-selected="true"]:hover {
+  background: var(--panel);
+  border-color: var(--line-strong);
+  border-top-color: var(--accent-fill);
+  border-bottom-color: var(--panel);
+}
+.ptab[aria-selected="true"] .ptab-name { color: var(--accent); }
+.ptab:focus-visible { outline-offset: -2px; }
+.ptabs.roomy .ptab { padding: 7px 8px 6px; font-size: 13px; }
+.ptabs.roomy .ptab-top { gap: 7px; }
+.ptabs.roomy .ptab-cap { font-size: 11.5px; }
+@media (forced-colors: active) {
+  .ptab[aria-selected="true"] { border-top-width: 4px; }
+  .ptab[aria-selected="true"] .ptab-name { text-decoration: underline; text-decoration-thickness: 2px; }
+}
+
+.ppanel { display: flex; flex-direction: column; gap: 8px; min-height: 0; padding-top: 8px; }
+.ppanel:focus-visible { outline-offset: 3px; }
+.pp-error:empty { display: none; }
+.pp-error { margin-bottom: 8px; }
+
+.pp .picker { max-height: none; margin-top: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.pp .picker-list { grid-column: 1 / -1; max-height: 290px; }
+.pp.in-dialog .picker-list { max-height: 44vh; }
+/* Firefox caps a popup at 600px, so its panels are packed a little tighter */
+.pp:not(.in-dialog) .ppanel { gap: 5px; }
+.pp:not(.in-dialog) .tornote { padding: 6px 10px; gap: 2px; line-height: 1.4; }
+.pp:not(.in-dialog) .pp-edit { padding: 7px 10px 8px 9px; gap: 5px; }
+.pp:not(.in-dialog) .ppanel.tight .picker-list { max-height: 214px; }
+
+.pp-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pp-head .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pp-head .now { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 3em; flex: 0 1 auto; }
+
+.pp-list {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--panel);
+  overflow: hidden;
+}
+.pp-list > * + * { border-top: 1px solid var(--line); }
+.picker-row.two {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  padding: 6px 4px 6px 10px;
+  font-family: var(--font);
+  font-size: 13px;
+  white-space: normal;
+}
+.picker-row.two::before { content: none; }
+.picker-row.two .l1 { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.picker-row.two .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: min(9em, 60%); }
+/* a long address gives way before the exit's own name does */
+.picker-row.two .addr { font-family: var(--mono); font-size: 11.5px; font-weight: 400; color: var(--muted); white-space: nowrap; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.picker-row.two .l2 { font-size: 11.5px; font-weight: 400; color: var(--muted); }
+
+.pp-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px 10px 9px;
+  background: var(--well);
+  border-left: 3px solid var(--accent);
+  font-size: 12px;
+}
+.pp-edit.ask { background: var(--warn-bg); border-left-color: var(--warn); }
+.pp-edit p { margin: 0; }
+.pp-edit .row { flex-wrap: wrap; gap: 6px; }
+.pp-edit .row .primary { max-width: 100%; white-space: normal; text-align: left; }
+.pp-edit button { font-size: 12px; padding: 3px 10px; }
+.mute { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; align-self: flex-start; font-size: 12px; cursor: pointer; }
+.mute input { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--accent-fill); }
+
+.checkline { display: flex; gap: 6px; align-items: baseline; font-size: 11.5px; color: var(--muted); }
+.checkline details { margin: 0; }
+.checkline summary { color: var(--text); cursor: pointer; min-height: 24px; padding-top: 3px; border-radius: 3px; }
+.checkline summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.checkline details p { margin: 4px 0 0; }
+
+.elsewhere {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.tornote { font-size: 12px; display: flex; flex-direction: column; gap: 4px; position: relative; }
+.tornote p { margin: 0; }
+.tornote p:first-of-type { padding-right: 22px; }
+.tornote .dismiss { position: absolute; top: 2px; right: 2px; width: 24px; height: 24px; padding: 0; font-size: 12px; line-height: 1; color: var(--text); }
+.tornote .dismiss:hover:not(:disabled) { background: color-mix(in srgb, var(--warn) 18%, transparent); }
+.torpanel p { margin: 0; }
+.torpanel > .sub { font-size: 12px; }
+.pp .torpanel { gap: 12px; }
+.pp:not(.in-dialog) .torpanel { padding-top: 12px; padding-bottom: 6px; }
+/* the first time, the notice shares the popup's 600px with the box */
+.pp:not(.in-dialog) .torpanel.first { gap: 8px; padding-top: 9px; }
+.pp:not(.in-dialog) .torpanel.first.tight { gap: 4px; padding-top: 5px; padding-bottom: 0; }
+.gorow { display: flex; gap: 8px; align-items: stretch; }
+.gorow .primary { flex: 1; min-width: 0; min-height: 36px; white-space: normal; }
+.qbtn { flex: none; width: 36px; min-height: 36px; padding: 0; font-size: 14px; font-weight: 600; color: var(--muted); }
+.qbtn:hover:not(:disabled) { color: var(--text); }
+.gorow .curblock { flex: 1; min-width: 0; }
+.curblock { font-size: 12px; gap: 8px; align-items: center; }
+.curblock button { font-size: 12px; padding: 3px 10px; flex: none; }
+.factsbox { font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+.factsbox p { margin: 0; }
+.facts h4 { margin: 6px 0 0; font-size: 12px; font-weight: 600; color: var(--text); }
+.facts h4:first-child { margin-top: 0; }
+.facts ul { margin: 3px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+
+.torrows { margin: 0; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--well); }
+.torrows > div { display: grid; grid-template-columns: 54px minmax(0, 1fr) auto; gap: 0 8px; align-items: start; padding: 5px 8px 5px 10px; }
+.torrows > div + div { border-top: 1px solid var(--line); }
+.torrows dt { font-size: 12px; color: var(--muted); padding-top: 1px; }
+.torrows dd { margin: 0; }
+.torrows .v { font-size: 12px; line-height: 1.4; color: var(--muted); }
+.torrows .v b { display: block; font-size: 13px; font-weight: 600; color: var(--text); }
+.torrows .v b.warnword { color: var(--warn); }
+.alltor { display: inline-block; font-size: 11px; font-weight: 600; color: var(--text); border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
+.torrows > .ask { display: block; padding: 6px 10px 7px 8px; border-left: 3px solid var(--accent); font-size: 12px; line-height: 1.4; }
+.torrows .ask [role="group"] { display: flex; flex-direction: column; gap: 5px; }
+.torrows .ask .row { flex-wrap: wrap; gap: 6px; }
+.torrows .ask button { font-size: 12px; padding: 3px 10px; }
+.torrows.pick > div { gap: 0 10px; padding: 9px 12px; }
+/* no bar on the tab, so the button under the box stays the one orange thing */
+.torrows.pick > .ask { display: grid; padding: 9px 12px 10px; border-left: 0; }
+.torrows.pick > .ask > dd { grid-column: 2 / -1; }
+.pp:not(.in-dialog) .torpanel.first .torrows.pick > div { padding-top: 7px; padding-bottom: 7px; }
+.pp:not(.in-dialog) .torpanel.first.tight .torrows.pick > div { padding-top: 5px; padding-bottom: 5px; }
+.torrows .under { grid-column: 2 / -1; }
+.torrows.pick .v b:has(+ .when) { display: inline; }
+.torrows .when { margin-left: 5px; white-space: nowrap; }
+.torrows .under .alltor { margin-top: 3px; }
+/* a name the user wrote takes one line at most */
+.torrows .under .yours { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.torrows .under button { margin-top: 7px; font-size: 12px; padding: 3px 10px; }
+.tact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin: -3px -6px -3px 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+.tact:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 7%, transparent); }
+/* the ring is in the text colour, so it does not compete with the button */
+.torrows .ports { grid-column: 1 / -1; padding-top: 3px; }
+.portlist { margin: 0 -4px; }
+.portrow {
+  display: grid;
+  grid-template-columns: 14px auto minmax(0, 1fr) auto;
+  gap: 0 9px;
+  align-items: center;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px;
+  border: 0;
+  border-radius: 4px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.portrow:hover:not(:disabled) { background: transparent; }
+.portrow:hover b { text-decoration: underline; text-underline-offset: 2px; }
+.portrow:focus-visible { outline-offset: -2px; }
+.portrow::before { content: ""; box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--line-strong); }
+.portrow[aria-checked="true"]::before { border: 4.5px solid var(--text); }
+/* on the well, --line-strong alone is under 3:1 in the light theme */
+@media (prefers-color-scheme: light) {
+  .portrow:not([aria-checked="true"])::before { border-color: color-mix(in srgb, var(--line-strong) 93%, var(--text)); }
+}
+.portrow b { font-size: 13px; font-weight: 400; color: var(--text); }
+.portrow[aria-checked="true"] b { font-weight: 600; }
+.portrow .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.portrow .st { white-space: nowrap; }
+.portrow .st.bad { color: var(--bad); font-weight: 600; }
+/* the cut falls through a row and fades, to show there is more */
+.portlist.capped { max-height: 104px; padding-right: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; position: relative; }
+.portlist.capped:not(.end) { mask-image: linear-gradient(#000 calc(100% - 16px), transparent); }
+.pp:not(.in-dialog) .portlist.capped.two { max-height: 74px; }
+.pp:not(.in-dialog) .portlist.capped.one { max-height: 44px; }
+.pp.in-dialog .portlist.capped { max-height: 194px; }
+.porttail { display: flex; gap: 4px; padding-left: 17px; margin-bottom: -4px; }
+.porttail .tact { margin: 0; }
+@media (forced-colors: active) {
+  .portrow[aria-checked="true"]::before { border-color: Highlight; }
+}
 
 ::selection { background: color-mix(in srgb, var(--accent-fill) 30%, transparent); }

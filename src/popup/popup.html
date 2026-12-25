@@ -25,6 +25,8 @@
   <!-- Only the one-line summary is live. The view is rebuilt on a timer, so
        marking it live would re-announce the whole popup every few seconds. -->
   <p id="status-line" class="visually-hidden" aria-live="polite"></p>
+  <!-- what a press just did, where the view only shows a word change -->
+  <p id="said" class="visually-hidden" aria-live="polite"></p>
   <main id="view"></main>
 
   <footer class="row">
@@ -33,8 +35,11 @@
   </footer>
 
   <script src="../relays.js"></script>
+  <script src="../providers.js"></script>
   <script src="../ui/fmt.js"></script>
+  <script src="../ui/parts.js"></script>
   <script src="../ui/picker.js"></script>
+  <script src="../ui/provider-picker.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

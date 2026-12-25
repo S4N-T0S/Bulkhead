@@ -4,13 +4,36 @@
 // files as modules and hide their exports -- the globals they attach are
 // declared here instead.
 
-type Health = 'up' | 'down' | 'misrouted' | 'unknown' | 'taken'
+type Provider = 'mullvad' | 'tor' | 'custom'
+
+type CheckId = 'mullvad' | 'torproject' | 'reach' | 'wtfismyip' | 'identme' | 'ipify'
+  /** custom exits only */
+  | 'own' | 'off'
+  /** Tor ports only */
+  | 'local' | 'onion'
+
+/** Each of the first three opens the exits whose check leaves it, see OPENS in decide.js. The rest block. */
+type Health = 'up' | 'reachable' | 'unchecked'
+  | 'unknown' | 'down' | 'misrouted' | 'taken'
+  | 'checkfail' | 'nottor' | 'pagesfail'
+
+/** The user's own address for a check, and how its answer is read */
+interface OwnCheck {
+  url: string
+  rule: '2xx' | 'ip' | 'json'
+  field: string
+}
 
 interface ContainerConfig {
+  /** Kept as stored, so at runtime it can be a word that is none of these, which blocks */
+  provider: Provider
+  /** From the exit's or port's own record, never from storage's copy here. Absent when that record is missing, which blocks */
+  check?: CheckId
+  own?: OwnCheck
   /** Literal 10.124.x.x for relays; a custom exit may carry a hostname */
   ip: string
   port: number
-  /** WireGuard hostname shown to the user (se-got-wg-001), or custom:<id> */
+  /** WireGuard hostname shown to the user (se-got-wg-001), custom:<id> or tor:<port id> */
   host: string
   /** First label of socks_name; what am.i.mullvad.net reports as the exit */
   socksHost: string
@@ -35,6 +58,25 @@ interface CustomExit {
   port: number
   username: string
   password: string
+  /** Absent on an exit saved before 1.1.0, which reads as mullvad */
+  check?: CheckId
+  own?: OwnCheck
+}
+
+/** A Tor on this computer. Only the port is stored, never an address */
+interface TorPort {
+  /** tor and browser for the two built-in ports, 12 hex characters for one the user added */
+  id: string
+  port: number
+  label: string
+  check: CheckId
+  user?: true
+}
+
+/** Whether an exit is open, and the gate's reason either way */
+interface GateState {
+  open: boolean
+  reason: string
 }
 
 /** What Firefox reports will carry a request; absent for a direct one */
@@ -44,6 +86,8 @@ interface RouteInfo {
   port?: number
   proxyDNS?: boolean
   connectionIsolationKey?: string
+  /** The SOCKS login's name. Firefox never reports the password */
+  username?: string | null
 }
 
 interface GateRequest {
@@ -55,24 +99,65 @@ interface GateRequest {
   routed?: boolean
   /** When it routed this hop, on timeStamp's clock; Infinity if it has not yet */
   routedAt?: number
-  /** It is older than notes the router dropped before their gates ran, so what it was given is not known */
+  /** The router saw this request and gave it no exit: direct, or refused. Or it is older than notes the router dropped, so what it was given is not known */
   unrouted?: boolean
   timeStamp?: number
-  /** For a live probe, the container it is checking */
-  probeFor?: string
+  /** -1 for a request no tab made */
+  tabId?: number
+  originUrl?: string
+  documentUrl?: string
+}
+
+/** A check in flight, or a look at a port on this computer, under its single-use token */
+interface Issued {
+  kind: 'check' | 'look'
+  /** The one address the token is good for, as Firefox reports it without the fragment */
+  url: string
+  /** The container a check is for */
+  id?: string
+  /** On Tor, the site whose circuit carries the check. Absent for the container's own */
+  site?: string
+  /** The tab that site was read from, which holds the site's login from then on */
+  tab?: number
+  /** The gate let its request through, so the token opens nothing more */
+  used?: boolean
 }
 
 interface KillswitchState {
   ready: boolean
   hydrateError?: string
+  /** What kind of value stands where the stored assignments should be, '' while they read */
+  damaged?: string
+  /** The two settings a container on Tor needs. True only while in force, absent before the first read */
+  locks?: { webrtc?: boolean, prefetch?: boolean }
+  /** The user's own "Block prefetching" switch */
+  hardening?: boolean
   dohActive?: boolean
   strict: boolean
   allowLocal?: boolean
   limitWebRTC?: boolean
+  torEnabled?: boolean
+  torPerSite?: boolean
   containers: Record<string, ContainerConfig>
   /** Ids of containers Firefox reported removed in this session. Each is judged as an exit nothing can route */
   removed?: Set<string>
-  probeTokens: Set<string>
+  /** What each of those had: 'tor', 'exit' for any other, 'unread' where nobody could say. One that had no exit is not here */
+  removedOn?: Map<string, string>
+  /** The background page's own address, which its requests carry as origin and document */
+  self: string
+  /** Token to what it was issued for. Read by the router and the gate alike */
+  issued: Map<string, Issued>
+}
+
+/** The SOCKS logins of containers on Tor, see createTorLogins in providers.js */
+interface TorLogins {
+  password(id: unknown, site?: unknown, owner?: unknown): string
+  single(id: unknown): string
+  renew(id: unknown, site?: unknown): void
+  forget(id: unknown): void
+  since(id: unknown, site?: unknown): number | undefined
+  ids(): string[]
+  sites(id: unknown): number
 }
 
 interface Verdict {
@@ -113,14 +198,27 @@ interface BlockEntry {
 // decide.js
 declare function decide(state: KillswitchState, req: GateRequest): Verdict
 declare function configOf(state: KillswitchState, id: string): ContainerConfig | undefined
+declare function exitState(c: ContainerConfig | undefined): GateState
+declare function gateState(state: KillswitchState, c: ContainerConfig | undefined): GateState
+declare function torLock(state: KillswitchState, c: ContainerConfig | undefined): string
+declare function webrtcLocked(setting: unknown): boolean
+declare function prefetchOff(setting: unknown): boolean
+declare function opensWith(c: ContainerConfig | undefined): Health | null
+declare function startingHealth(c: ContainerConfig | undefined): Health
+declare const OPENS: Record<string, Record<string, Health>>
+declare const OPEN_REASONS: Set<string>
 declare function refusesRoute(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
 declare function refusesPreconnect(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
 declare function limitsWebRTC(state: KillswitchState): boolean | null
+declare function removedHold(state: KillswitchState): { any: boolean, tor: boolean }
 declare function refusesPreview(state: KillswitchState, req: { type: string, tabId: number, requestHeaders?: { name: string }[] }): boolean
+declare function refusesStatus(state: KillswitchState, req: { tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean, requestHeaders?: { name: string, value?: string }[] }): boolean
 declare function routedNowhere(via: RouteInfo | null | undefined): boolean
 declare const UNROUTABLE_HOST: string
-declare function probeToken(url: string): string | null
-declare function isProbeUrl(url: string): boolean
+declare function ours(state: KillswitchState, req: { tabId?: number, originUrl?: string, documentUrl?: string }): boolean
+declare function issuedFor(issued: Map<string, Issued> | undefined, url: string): { token: string, entry: Issued, exact: boolean } | null
+declare function strayCheck(state: KillswitchState, req: { url: string, tabId?: number, originUrl?: string, documentUrl?: string }): boolean
+declare function ownLook(state: KillswitchState, req: { url: string, tabId?: number, originUrl?: string, documentUrl?: string }): boolean
 declare function isLoopbackUrl(url: string): boolean
 declare function neverProxied(url: string): boolean
 declare function routedThrough(via: RouteInfo | null | undefined, c: ContainerConfig, cookieStoreId: string): boolean
@@ -129,6 +227,7 @@ declare function usableProxy(c: ContainerConfig | undefined): boolean
 declare const R: {
   PROBE: string
   NOT_READY: string
+  DAMAGED: string
   LOOPBACK: string
   SPECULATIVE: string
   UNATTRIBUTED: string
@@ -142,10 +241,21 @@ declare const R: {
   CHECK_TAKEN: string
   PREVIEW: string
   ERROR: string
+  TOR_DOWN: string
+  TOR_CHECKING: string
+  TOR_NOT_EXIT: string
+  TOR_CHECK_FAILED: string
+  CHECK_FAILED: string
+  PAGES_FAILING: string
+  TOR_WEBRTC: string
+  TOR_PREFETCH: string
+  LOOK: string
+  REACHABLE: string
+  UNCHECKED: string
   OK: string
 }
 declare const PROBE_MARKER: string
-declare const PROBE_URL: string
+declare const TOR_USERNAME: string
 
 // relays.js
 declare var relaylib: {
@@ -159,38 +269,237 @@ declare var relaylib: {
   alternativeFor(relays: Relay[], gone: { host: string, city: string, cc: string }, taken?: Set<string>): Relay | undefined
   assignedElsewhere(containers: Record<string, ContainerConfig>, except?: string): Map<string, string[]>
   offlineAssigned(containers: Record<string, ContainerConfig>, relays: Relay[]): OfflineAssignment[]
-  mergeAssignments(prev: Record<string, ContainerConfig>, next: Record<string, ContainerConfig>): { containers: Record<string, ContainerConfig>, stale: string[] }
+  mergeAssignments(prev: Record<string, ContainerConfig>, next: Record<string, ContainerConfig>, starting?: (c: ContainerConfig) => Health): { containers: Record<string, ContainerConfig>, stale: string[] }
   isTunnelAddress(ip: string): boolean
   configKey(c: ContainerConfig | undefined): string
   renamedTo(c: ContainerConfig, observedSocksHost: string, relays: Relay[]): Relay | undefined
 }
 
+/** Who else a service already hears from: the other custom exits by name, the Mullvad containers, the Tor containers */
+interface SharedChecks {
+  exits: string[]
+  mullvad: boolean
+  tor: boolean
+}
+
+// providers.js
+declare var providers: {
+  readContainer(raw: unknown): ContainerConfig | undefined
+  assignments(raw: unknown): Record<string, unknown> | undefined
+  records(list: unknown): Record<string, unknown>[]
+  strings(list: unknown): string[]
+  clip(x: unknown, max: number): string
+  torPorts(raw: unknown): TorPort[]
+  resolveCheck(c: ContainerConfig | undefined, exits: unknown, ports: TorPort[] | undefined): { check: CheckId | undefined, own: OwnCheck | undefined }
+  /** Read at the moment of use, so a test build can point a service somewhere else */
+  CHECKERS: Record<string, { url: string, floor: number, timeout: number }>
+  TIMING: { torTimeoutMs: number, torRetryMs: number, lookTimeoutMs: number, errorLookMs: number, blockedLookMs: number, ownTimeoutMs: number, floorMs: number, gapMinMs: number, gapMaxMs: number }
+  storedTorPorts(ports: TorPort[]): Record<string, unknown>[]
+  torConfig(port: TorPort): ContainerConfig
+  looksLikeTor(status: unknown, statusText: unknown): boolean
+  createTorLogins(random: () => string, clock?: () => number, tabSite?: unknown): TorLogins
+  siteOf(details: unknown, tabSite: unknown, perSite: unknown): string
+  alone(details: unknown, perSite: unknown): boolean
+  pageSite(url: unknown, blockedPage: unknown): string
+  CHECKS_FOR: Record<string, string[]>
+  OWN_SCHEMES: string[]
+  offers(provider: unknown, check: unknown): boolean
+  checkList(provider: unknown): { first: string[], other: string[], last: string[] }
+  sharedChecks(kind: unknown, check: unknown, target: unknown, world: unknown): SharedChecks
+  hostProblem(text: unknown): '' | 'empty' | 'scheme' | 'port' | 'shape'
+  looksLikeName(text: unknown): boolean
+  asksCookieNote(from: unknown, to: unknown, noteOff: unknown): boolean
+  alsoMatches(typed: unknown, world: unknown): { tab: 'tor' | 'custom', text: string, host?: string }[]
+  torPortOf(c: unknown, ports: unknown): TorPortView | undefined
+  torCaption(c: unknown, ports: unknown): { text: string, level: '' | 'warn' }
+  torPick(sel: unknown, touched: unknown, c: unknown, ports: unknown): string
+  isIp(text: unknown): boolean
+  parseCheckUrl(text: unknown): { url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' }
+  readOwn(raw: unknown): OwnCheck | undefined
+  checkAddress(c: ContainerConfig | undefined): string | null
+  readAnswer(check: unknown, own: OwnCheck | undefined, status: unknown, text: string, onTor: boolean): { health: Health | null, ip: string }
+  keptHealth(prev: unknown): Health
+  polls(c: ContainerConfig | undefined): boolean
+  floorFor(check: unknown): number
+  dueIn(check: unknown, base: number, random: number): number
+  errorProbeDue(check: unknown, now: number, lastError: number | undefined, lastAsked: number | undefined, cooldown: number): boolean
+  timeoutFor(c: ContainerConfig): number
+  lanesOf(c: ContainerConfig): string[]
+  createLanes(clock: { wait: (ms: number) => Promise<unknown>, random: () => number }): { run<T>(names: string[], job: () => T | Promise<T>): Promise<T> }
+  pageFailures(prev: unknown, ev: unknown): { record: { hosts: [string, number][] }, convict: boolean }
+}
+
 // ui/fmt.js
 declare var fmt: {
   timeAgo(ts: number | undefined, now: number): string
-  healthLabel(health: string | undefined): string
-  healthClass(health: string | undefined): string
+  status(c: ContainerView | undefined, x: StatusContext): Status
+  stopWords(id: string, name: string, c: ContainerConfig, short: boolean, gone?: boolean): { group: string, name: string, text: string, go: string, stay: string }
   explainDetail(detail: string | undefined, custom?: boolean): string
   rawDetail(detail: string | undefined, custom?: boolean): string
+  DAMAGE: DamageWords
+  damageKind(raw: unknown): string
+  damageFailed(error: string): string
+  damageDetails(bulkhead: string, firefox: string, kind: string): string
+  ORDINARY: string
+  STOP_TIP: string
+  MUTE: { label: string, tip: string }
+  MULLVAD_FIXED: string
+  MULLVAD_CHECK: string[]
+  STARTING: { pill: string, text: string, failed(error: string): string }
+  plain(name: unknown): string
+  shown(name: unknown): string
+  likeBuiltin(id: unknown, name: unknown): boolean
+  knownReason(reason: unknown): boolean
+  refusal(out: unknown, fallback: string): string
+  failed(what: 'assign' | 'circuit' | 'remove' | 'setting', out: unknown, inTab?: boolean): string
+  REMOVE: string
+  NO_FALLBACK: string
+  STRIPS: { doh: string, setup: string, webrtc: string }
+  GONE: { name: string, pill: string, text: string }
+  tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean }[]
+  frontClock(): { see(front: boolean, now: number): void, settled(now: number): boolean }
+  pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean }): boolean
+  bounced(detail: number, openedAt: number, now: number): boolean
+  BOUNCE_MS: number
+  ALL_MULLVAD_DOWN: string
+  LEGEND: { pill: string, look: string, text: string, tor?: true }[]
+  cookieWords(name: string, c: ContainerConfig, target: string): { group: string, lead: string, text: string, go: string, stay: string }
+  nowWords(c: ContainerConfig | undefined): string
+  onWords(c: ContainerConfig): string
+  checksCell(c: { provider?: unknown, check?: unknown }, port?: { found?: boolean | null }): { who: string, when: string, warn: boolean, fixed: boolean }
+  checkWords(kind: unknown, target: { check?: unknown, found?: boolean | null }): { text: string, warn: boolean }
+  circuitWords(o: { perSite: boolean, scope: 'site' | 'all', name: string, asked?: '' | 'site' | 'all', since?: number, now: number }): { text: string, button: string, name: string, tip: string }
+  circuitsAsked(name: string, perSite: boolean): string
+  mullvadAllDown(containers: Record<string, { provider?: string, health?: string } | undefined>): boolean
+  lockWords(which: 'webrtc' | 'prefetch', by: { names: string[], stored?: boolean, gone?: boolean }): [string, string]
   reasonLabel(reason: string): string
   rerouteText(via: string): string
-  webrtcState(w: { value: string, levelOfControl: string, on: boolean, assigned: boolean }): { kind: 'warn' | 'bad' | 'off', text: string } | null
+  webrtcState(w: { value: string, levelOfControl: string, on: boolean, assigned: boolean, lockedBy?: string[], locked?: boolean }): { kind: 'warn' | 'bad' | 'off', text: string } | null
   prefetchState(p: { value: unknown, levelOfControl: string, on: boolean }): { kind: 'bad', text: string } | null
   REROUTED_PILL: string
   flagSrc(cc: string): string
   relayTags(r: Relay): string[]
   exitName(c: ContainerConfig): string
-  tunnelSuspect(containers: Record<string, { custom?: boolean, health?: string }>, id: string): boolean
-  tunnelHint(st: { containers: Record<string, { custom?: boolean, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] } }, id: string, downAt: number | undefined, rechecked: boolean): boolean
-  blockedNext(reason: string, st: { ready: boolean, containers: Record<string, { health?: string }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
+  torName(c: { host: string }): string
+  /** Who answers a check, as the name reads inside a sentence. '' for a check nobody answers */
+  service(c: { check?: unknown }): string
+  atStart(name: string): string
+  sharedNote(check: unknown, shared: SharedChecks): string
+  sharedLines(kind: unknown, check: unknown, shared: SharedChecks): string[]
+  tunnelSuspect(containers: Record<string, { provider?: string, health?: string }>, id: string): boolean
+  tunnelHint(st: { containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] } }, id: string, downAt: number | undefined, rechecked: boolean): boolean
+  blockedNext(reason: string, st: { ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
+  noExitWords(id: string): string
+  providerRows(o: { torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean }): { id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]
+  liveLine(who: string, c: ContainerView | undefined, st: Status, early: '' | 'starting' | 'damaged' | 'gone'): string
+  damagePopup(id: string, name: string): { text: string }
+  cardHead(c: ContainerView): { place: string, addr: string, cc: string }
+  cardCheck(c: ContainerView): { text: string, warn: boolean, link: string, name: string }
+  torLabel(port: { user?: unknown, label?: unknown, port?: unknown } | undefined): string
+  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
+  blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
+  stillBlocked(st: Status): string
   nameList(names: string[]): string
   usedBy(assigned: Map<string, string[]>, names: Record<string, string>): Record<string, string[]>
+}
+
+/** What is said while the stored assignments cannot be read. start: found at a start, running: found while the list in memory is still in use */
+interface DamageWords {
+  refusal: string
+  badge: string
+  read: string
+  notHeld: string
+  heading: string
+  pill: string
+  exit: string
+  open: string
+  strip: string
+  start: { what: string[], does: string, rows: string[][], keep: string }
+  running: { what: string[], does: string, rows: string[][], keep: string }
+  causes: { title: string, lead: string, items: string[], bug: string[], report: string }
+  reset: string
+  resetting: string
+  save: string
+  saving: string
+  copy: string
+  copied: string
+  copyTip: string
+  ask: string
+  askText: string
+  wasReset: string
+  wasSaved: string
+  lookOver: string
+  already: string
+  found: string
+  unsaved: string
+  locked: string
+}
+
+// ui/parts.js
+declare var parts: {
+  /** props: class, text, on<event>, dataK, dataPress and ariaLabel, a property, or an attribute */
+  h(tag: string, props?: Record<string, unknown> | null, ...kids: unknown[]): any
+  put(el: Element, ...kids: unknown[]): any
+  /** Replaces only the children that differ from the new ones */
+  redraw(parent: Element, next: HTMLElement[]): void
+  rich(text: string): Node[]
+  glyph(name: 'custom' | 'down' | 'up' | 'out'): HTMLElement
+  mark(provider: string, size?: number, besideName?: boolean): HTMLElement | null
+  pill(st: { look: string, pill: string }): HTMLElement
+  nameTag(id: unknown, name: unknown): HTMLElement | null
+  focusQuiet(find: () => HTMLElement | null, byPointer: boolean): void
+  uncovered(): void
+  torFacts(perSite: boolean, short?: boolean): HTMLElement
+  torNotice(dismiss: () => void): HTMLElement
+  tact(key: string, text: string, dir: '' | 'down' | 'up' | 'out', press: () => void, more?: Record<string, unknown>): HTMLElement
+  labelRow(name: string, value: unknown, action: unknown, under?: unknown): HTMLElement
+  circQuestion(perSite: boolean, yes: (e: MouseEvent) => void, no: () => void, labelled?: boolean): HTMLElement
+  muteBox(key: string, on: boolean, set: (on: boolean) => void, words: { label: string, tip: string }): HTMLElement
+  CIRCUITS: { label: string, perSite: string, perContainer: string, all: string, changed: string, ask: string, toOff: string, toOn: string[], yes: string, no: string, said(on: boolean): string }
+}
+
+// options/forms.js
+interface CardWorld {
+  snapshot: StateSnapshot
+  nameOf(id: string): string
+}
+interface CardEditor {
+  el: HTMLElement
+  /** Rewrites what follows from the snapshot and leaves every box alone */
+  patch(): void
+}
+declare var cardForms: {
+  chooser(o: { kind: 'tor' | 'custom', key: string, label: string, target: () => any, draft: any, world: () => CardWorld, send: (msg: object) => Promise<any>, done: (changed: boolean) => void, refused?: () => void }): CardEditor
+  exitForm(o: { key: string, exit: Omit<CustomExit, 'password'> | null, world: () => CardWorld, send: (msg: object) => Promise<any>, saved: (id: string) => void, cancelled: () => void }): CardEditor
+  torForm(o: { draft: { label: string, port: string, error: string, busy: boolean }, send: (msg: object) => Promise<any>, redraw: (key: string) => void, added: (id: string) => void, cancelled: () => void }): HTMLElement
+  checkLine(kind: string, target: { check?: unknown, found?: boolean | null }): { text: string, warn: boolean }
+  checkDraft(target: any): { value: string, url: string, rule: string, field: string, error: string, busy: boolean }
+}
+
+// options/cards.js
+declare var providerCards: {
+  init(o: { mount: HTMLElement, said: HTMLElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, nameOf: (id: string) => string }): void
+  /** keep: a redraw nobody pressed for, which leaves an open list and an open form alone */
+  render(snapshot: StateSnapshot, focus?: { keep?: boolean, cx?: boolean, sel?: string | string[] }): void
+  /** A place from openSettings: tor-add, custom, damaged, checks:tor:<id> or checks:custom:<id> */
+  land(at: unknown): void
+}
+
+// options/reset.js
+declare var resetCard: {
+  init(o: { mount: HTMLElement, notices: HTMLElement, lock: HTMLFieldSetElement, why: HTMLElement, ack: HTMLInputElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, after: (what: 'reset' | 'saved') => void }): void
+  render(snapshot: StateSnapshot): void
+  /** A press on the page met damage nobody had noticed */
+  unsaved(): void
+  land(): boolean
+  showing(): boolean
 }
 
 // ui/picker.js
 interface PickerOptions {
   relays: Relay[]
-  customExits: Omit<CustomExit, 'password'>[]
+  /** Links to what the typed words match under the other tabs. While it returns any, Enter goes to the first and picks no server */
+  onQuery?(q: string): HTMLElement[]
   recents: string[]
   favorites: string[]
   currentHost: string
@@ -201,17 +510,98 @@ interface PickerOptions {
 }
 declare function createPicker(opts: PickerOptions): { el: HTMLElement, focus(): void }
 
+// ui/provider-picker.js
+interface ProviderPickerOptions {
+  /** The popup draws its own back bar. The dialog has a head of its own and gets its words through head() */
+  where: 'popup' | 'dialog'
+  /** cookieStoreId of the container the exit is for */
+  store: string
+  name: string
+  /** The provider whose tab opens, where it is not the one the container is on */
+  tab?: string
+  /** The popup's tab, whose site a new circuit is then for */
+  tabId?: number
+  /** The last snapshot. Read again at every drawing */
+  snapshot(): StateSnapshot
+  loadRelays(): Promise<{ relays?: Relay[] }>
+  send(msg: object): Promise<any>
+  /** Resolves once snapshot() answers with a newer one */
+  refresh(): Promise<unknown>
+  /** "Block WebRTC leaks" as it stands, undefined while unknown */
+  webrtcOn(): boolean | undefined
+  head(title: string, now: string): void
+  /** A line for a screen reader, written only when it changes */
+  say(text: string): void
+  /** An exit was assigned */
+  done(): void
+  close(): void
+  /** A place on the Settings page, as openSettings takes it */
+  toSettings(at: string): void
+}
+declare function createProviderPicker(o: ProviderPickerOptions): { el: HTMLElement, open(): void, update(): void, close(): void }
+
+/** A container as the pages get it: no password, and the gate's answer, which they never work out themselves */
+type ContainerView = Omit<ContainerConfig, 'password'> & { gate: GateState }
+
+/** A Tor port with what the last look at it found. true answers like Tor, false is nothing listening, null could not be told, absent is not asked since Firefox started */
+type TorPortView = TorPort & { found?: boolean | null, askedAt?: number }
+
+/** What a page knows beside the container when it asks for its status */
+interface StatusContext {
+  now: number
+  /** The Tor port the container is on */
+  port?: TorPortView
+  /** "A circuit per site" is on */
+  perSite?: boolean
+  /** The exit last seen was seen from the site of the tab that is asking */
+  forSite?: boolean
+  /** Another proxy holds this tab's route, or one of the container's tabs' */
+  takeover?: { via: string }
+}
+
+/** A container's status in words, from fmt.status */
+interface Status {
+  /** The pill's class: off, up, unknown (amber), down, neutral, neutral tor, neutral tor seen */
+  look: string
+  pill: string
+  /** The line under the pill */
+  line: string
+  /** Why it is stopped, as the gate names it, or rerouted. '' while traffic flows */
+  reason: string
+  /** The reason with what to do about it, for the popup */
+  note: string
+  /** The reason alone, for the table and the tooltip */
+  short: string
+  /** The Firefox error behind the reason, when the words replaced one */
+  raw: string
+  /** What the re-check button reads when it is not "Re-check" */
+  retry: string
+  badge: { text: string, title: string }
+  /** The exit's address, where the words name one */
+  ip: string
+  /** Stopped only until a check answers */
+  warn: boolean
+}
+
 // What getState answers over runtime messaging
 interface StateSnapshot {
   ready: boolean
   hydrateError: string
+  /** The kind of value found where the assignments should be, '' while they read */
+  damaged: string
+  /** '' for no damage, 'start' when everything is blocked, 'running' while the list in memory is still used */
+  damagedSince: '' | 'start' | 'running'
+  /** The assignments were reset since Bulkhead started */
+  wasReset: boolean
+  /** Whether each setting a container on Tor needs is in force, null before it was read */
+  locks: { webrtc: boolean | null, prefetch: boolean | null }
   dohActive: boolean
   strict: boolean
   allowLocal: boolean
   /** WebRTC should be limited and is not */
   webrtcUnmet: boolean
   /** Credentials are stripped before a config leaves the background page */
-  containers: Record<string, Omit<ContainerConfig, 'password'>>
+  containers: Record<string, ContainerView>
   blockLog: BlockEntry[]
   relays: { ts: number, count: number, offline: OfflineAssignment[], notices: string[] }
   renamed: Record<string, string>
@@ -226,6 +616,21 @@ interface StateSnapshot {
   recents: string[]
   favorites: string[]
   customExits: Omit<CustomExit, 'password'>[]
+  /** "Re-check all" while it runs: which exit of how many it is on */
+  recheckAll: { i: number, n: number, id: string } | null
+  /** "Offer Tor" and "A circuit per site" */
+  torEnabled: boolean
+  torPerSite: boolean
+  torPorts: TorPortView[]
+  /** When each Tor container's own circuit was started */
+  circuits: Record<string, number>
+  /** For the tab that asked, if its page has a site: whether the exit on show was seen from it, and when its circuit was started */
+  tab?: { forSite: boolean, since?: number }
+  /** The asking tab's container is one Firefox reported removed, and is blocked for the session */
+  removed: boolean
+  torNoticeDone: boolean
+  torAboutFolded: boolean
+  cookieNoteOff: boolean
   version: string
 }
 

@@ -2,10 +2,19 @@
 // One popup for every tab; it branches on the active tab's container. The
 // popup itself is an extension page, not part of any container.
 
-/* global relaylib, fmt, createPicker */
+/* global fmt, parts, providers, createProviderPicker */
 
 ;(() => {
+  const { h, put, redraw, mark, pill, nameTag, labelRow, circQuestion, muteBox, CIRCUITS } = parts
   const view = /** @type {HTMLElement} */ (document.getElementById('view'))
+  const said = /** @type {HTMLElement} */ (document.getElementById('said'))
+
+  /** @type {Record<string, string>} */
+  const NAME = { mullvad: 'Mullvad', tor: 'Tor', custom: 'Custom' }
+  const TUNNEL_TIP = '10.64.0.1, which follows whatever server the Mullvad app is connected to'
+  const CIRCUIT_SAID_MS = 12000
+  // Firefox shows no more of a popup than this, and scrolls the rest
+  const POPUP_MAX = 600
 
   /** @type {string} */
   let cookieStoreId = 'firefox-default'
@@ -17,6 +26,31 @@
   let snapshot = null
   /** @type {number | undefined} */
   let refreshTimer
+  /** @type {{ webRTC: { on: boolean } } | null} */
+  let hardening = null
+  /** @type {{ el: HTMLElement, open(): void, update(): void, close(): void } | null} */
+  let picker = null
+  let gone = false
+
+  // the view is rebuilt on a timer, so none of this lives in the view
+  const ui = {
+    stopAsk: false,
+    stopMute: false,
+    askedAt: 0,
+    circAsk: false,
+    /** @type {'' | 'site' | 'all'} */
+    circ: '',
+    busy: false,
+    error: '',
+    listFailed: false
+  }
+
+  /** @param {string} at */
+  async function toSettings (at) {
+    const out = await send({ cmd: 'openSettings', at })
+    if (!out || !out.ok) await browser.runtime.openOptionsPage()
+    window.close()
+  }
 
   document.getElementById('open-options')?.addEventListener('click', () => {
     browser.runtime.openOptionsPage()
@@ -28,351 +62,532 @@
     cookieStoreId = tab?.cookieStoreId || 'firefox-default'
     tabId = tab?.id
     if (cookieStoreId.startsWith('firefox-container-')) {
-      identity = await browser.contextualIdentities.get(cookieStoreId).catch(() => null)
+      const got = await browser.contextualIdentities.get(cookieStoreId).catch(() => null)
       // a container tab whose identity cannot be read still has a routable
       // cookieStoreId, so fall back to managing it by id rather than
       // pretending there is nothing here
-      if (!identity) identity = { cookieStoreId, name: cookieStoreId, colorCode: '' }
+      identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: cookieStoreId, colorCode: '' }
     }
     await refresh()
     // keep the health pill honest while the popup sits open
-    refreshTimer = window.setInterval(refresh, 3000)
+    refreshTimer = window.setInterval(() => refresh().catch(lost), 3000)
   }
 
-  async function refresh () {
-    snapshot = await browser.runtime.sendMessage({ cmd: 'getState' })
-    if (!picking) renderMain()
+  // a card left standing after a refresh failed would go on reading as current
+  /** @param {unknown} e */
+  function lost (e) {
+    if (picker) return
+    document.body.classList.remove('asking', 'tight')
+    view.replaceChildren(msg(`Bulkhead could not load: ${e instanceof Error ? e.message : String(e)}`))
+  }
+
+  /** @param {object} msg @returns {Promise<any>} never rejects */
+  function send (msg) {
+    return browser.runtime.sendMessage(msg).catch(e => ({ ok: false, error: e instanceof Error ? e.message : String(e) }))
+  }
+
+  let asked = 0
+  /** @type {Promise<void>} */
+  let latest = Promise.resolve()
+
+  /** @returns {Promise<void>} */
+  function refresh () {
+    latest = load(++asked)
+    return latest
+  }
+
+  /** @param {number} mine */
+  async function load (mine) {
+    const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
+    if (mine !== asked) return latest
+    const was = snapshot
+    snapshot = st
+    gone = st.removed === true
+    if (gone && picker) {
+      picker.close()
+      picker = null
+    }
+    if (st.damaged) Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false })
+    if (!picker) renderMain()
+    else if (was && was.torEnabled !== st.torEnabled) picker.update()
     announce()
   }
+
+  const who = () => gone ? fmt.GONE.name : identity ? identity.name : contextLabel()
+
+  /** @returns {ContainerView | undefined} */
+  const own = () => snapshot && Object.hasOwn(snapshot.containers, cookieStoreId) ? snapshot.containers[cookieStoreId] : undefined
 
   // The screen-reader summary. Only spoken when it actually changes, so the
   // timer refresh stays silent while nothing is happening.
   let announced = ''
   function announce () {
     if (!snapshot) return
-    const c = snapshot.containers[cookieStoreId]
-    const who = identity ? identity.name : contextLabel()
-    const line = !snapshot.ready
-      ? 'Bulkhead is starting up. All traffic is blocked until it finishes.'
-      : c
-        ? reroutedHere(c)
-          ? `${who}: blocked, another proxy tried to take this tab's traffic.`
-          : c.health === 'up'
-            ? `${who}: protected via ${fmt.exitName(c)}.`
-            : `${who}. ${fmt.healthLabel(c.health)}. Nothing is being sent direct.`
-        : `${who}: not protected. Traffic uses your ordinary connection.`
+    const c = own()
+    const line = fmt.liveLine(who(), c, statusOf(c), snapshot.ready ? (gone ? 'gone' : '') : snapshot.damaged ? 'damaged' : 'starting')
     if (line === announced) return
     announced = line
     const el = document.getElementById('status-line')
     if (el) el.textContent = line
   }
 
-  let picking = false
+  // a live region reads out every write, changed or not
+  /** @param {string} text */
+  function say (text) {
+    if (said.textContent !== text) said.textContent = text
+  }
+
+  /** @param {ContainerView | undefined} c @returns {Status} */
+  function statusOf (c) {
+    return fmt.status(c, {
+      now: Date.now(),
+      takeover: c && reroutedHere(c),
+      port: snapshot ? providers.torPortOf(c, snapshot.torPorts) : undefined,
+      perSite: snapshot ? snapshot.torPerSite : undefined,
+      forSite: Boolean(snapshot && snapshot.tab && snapshot.tab.forSite)
+    })
+  }
 
   // This tab's own takeover, and only while the exit itself checks out;
   // otherwise health already blocks and says why.
-  /** @param {ContainerConfig} c */
+  /** @param {ContainerView} c */
   function reroutedHere (c) {
-    if (!snapshot || c.health !== 'up' || tabId === undefined) return undefined
+    if (!snapshot || !c.gate.open || tabId === undefined) return undefined
     const r = Object.hasOwn(snapshot.reroutedTabs || {}, String(tabId)) ? snapshot.reroutedTabs[String(tabId)] : undefined
     return r && r.id === cookieStoreId ? r : undefined
   }
 
-  function renderMain () {
-    if (!snapshot) return
-    view.textContent = ''
-    if (!snapshot.ready) {
-      msg('Starting up. Traffic stays blocked until settings load.')
-      // hydrate keeps retrying on its own; without this line a persistent
-      // storage failure is indistinguishable from a slow start
-      if (snapshot.hydrateError) msg(`Cannot read settings, retrying: ${snapshot.hydrateError}`)
+  /** @param {string} key @returns {HTMLElement | null} */
+  function byKey (key) {
+    for (const el of view.querySelectorAll('[data-k]')) {
+      if (/** @type {HTMLElement} */ (el).dataset.k === key) return /** @type {HTMLElement} */ (el)
+    }
+    return null
+  }
+
+  /** @param {...string} keys */
+  function focusOn (...keys) {
+    for (const key of keys) {
+      const el = byKey(key)
+      if (!el) continue
+      el.focus({ preventScroll: true })
       return
+    }
+  }
+
+  function renderMain () {
+    if (!snapshot || picker) return
+    const active = /** @type {HTMLElement | null} */ (document.activeElement)
+    const kept = active && view.contains(active) ? active.dataset.k || '' : ''
+    document.body.classList.remove('picking')
+    document.body.classList.toggle('asking', ui.stopAsk && Boolean(own()))
+    redraw(view, [...put(h('div'), build()).children])
+    fit()
+    if (kept) focusOn(kept, 'change', 'recheck', 'prow:mullvad', 'to-settings')
+  }
+
+  // what says least gives way first: the footer, then the strip the card's
+  // own note covers, then the reminder Settings repeats
+  function fit () {
+    document.body.classList.remove('tight')
+    const over = () => document.body.getBoundingClientRect().height > POPUP_MAX
+    if (!over()) return
+    document.body.classList.add('tight')
+    for (const key of ['strip:webrtc', 'strip:setup']) {
+      const strip = byKey(key)
+      if (over() && strip) strip.hidden = true
+    }
+  }
+
+  /** @returns {unknown[]} */
+  function build () {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    if (!st0.ready) {
+      if (st0.damaged) {
+        return [
+          containerRow({ look: 'down', pill: fmt.DAMAGE.pill }),
+          h('p', { text: fmt.damagePopup(cookieStoreId, who()).text }),
+          h('button', { type: 'button', class: 'primary', dataK: 'to-settings', text: fmt.DAMAGE.open, onclick: () => toSettings('damaged') })
+        ]
+      }
+      return [
+        msg(fmt.STARTING.text),
+        // hydrate keeps retrying on its own; without this line a persistent
+        // storage failure is indistinguishable from a slow start
+        st0.hydrateError ? msg(fmt.STARTING.failed(st0.hydrateError)) : null
+      ]
     }
     if (!identity && cookieStoreId !== 'firefox-default' && cookieStoreId !== 'firefox-private') {
-      msg('Nothing to manage here. This page sits outside the container system.')
-      return
+      return [msg('Nothing to manage here. This page sits outside the container system.')]
     }
-    const c = snapshot.containers[cookieStoreId]
-    if (c) renderManaged(c)
-    else if (identity) renderUnmanaged()
-    else renderBuiltinUnmanaged()
-    renderSetupWarning()
+    if (gone) return [containerRow({ look: 'down', pill: fmt.GONE.pill }), h('p', { text: fmt.GONE.text }), ...strips()]
+    const c = own()
+    return [...(c ? managed(c) : unassigned()), ...strips()]
   }
 
   // Reaches people who never open the options page, which is most of them.
-  function renderSetupWarning () {
-    if (!snapshot) return
-    const texts = []
-    if (snapshot.dohActive) texts.push('DNS-over-HTTPS is on, which links your containers back together. Fix it →')
-    else if (!snapshot.prefsAck) texts.push('Setup unfinished: two about:config settings still to set →')
-    // its own strip, since a policy can keep it there for good
-    if (snapshot.webrtcUnmet) texts.push('WebRTC leaks are not blocked. See Settings →')
-    for (const text of texts) {
-      const strip = document.createElement('button')
-      strip.className = 'banner warn setup-strip'
-      strip.textContent = text
-      strip.addEventListener('click', () => {
-        browser.runtime.openOptionsPage()
-        window.close()
-      })
-      view.append(strip)
+  function strips () {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    // the question is the tallest thing the popup shows, and has the room to itself
+    if (ui.stopAsk && own()) return []
+    /** @type {[string, string, () => void][]} */
+    const all = []
+    const settings = () => {
+      browser.runtime.openOptionsPage()
+      window.close()
     }
+    if (st0.damaged) all.push(['damaged', fmt.DAMAGE.strip, () => toSettings('damaged')])
+    if (st0.dohActive) all.push(['setup', fmt.STRIPS.doh, settings])
+    else if (!st0.prefsAck) all.push(['setup', fmt.STRIPS.setup, settings])
+    // its own strip, since a policy can keep it there for good
+    if (st0.webrtcUnmet) all.push(['webrtc', fmt.STRIPS.webrtc, settings])
+    return all.map(([key, text, press]) => h('button', { type: 'button', class: 'banner warn setup-strip', dataK: `strip:${key}`, text, onclick: press }))
   }
 
   /** @param {string} text */
   function msg (text) {
-    const div = document.createElement('div')
-    div.className = 'msg'
-    div.textContent = text
-    view.append(div)
+    return h('div', { class: 'msg', text })
   }
 
-  function containerRow () {
-    const row = document.createElement('div')
-    row.className = 'row container-row'
+  /** @param {{ look: string, pill: string }} st */
+  function containerRow (st) {
     // a bar, not a dot: a coloured circle beside the health pill reads as a
     // second status light and can contradict the real one
-    const swatch = document.createElement('span')
-    swatch.className = 'swatch'
+    const swatch = h('span', { class: identity ? 'swatch' : 'swatch builtin' })
     if (identity) swatch.style.background = identity.colorCode
-    else swatch.classList.add('builtin')
-    const name = document.createElement('span')
-    name.className = 'name grow'
-    name.textContent = identity ? identity.name : contextLabel()
-    name.title = name.textContent
-    row.append(swatch, name)
-    return row
+    return h('div', { class: 'row container-row' }, swatch, h('span', { class: 'name grow', title: who(), text: who() }), nameTag(cookieStoreId, who()), pill(st))
   }
 
   function contextLabel () {
     return cookieStoreId === 'firefox-private' ? 'Private windows' : 'No container'
   }
 
-  function renderBuiltinUnmanaged () {
-    const isPrivate = cookieStoreId === 'firefox-private'
-    const head = containerRow()
-    const pill = document.createElement('span')
-    pill.className = 'pill off'
-    pill.textContent = 'Not protected'
-    head.append(pill)
-    view.append(head)
+  // no alert role, since the view is rebuilt on a timer and an alert is read
+  // out every time it is put back
+  /** @returns {HTMLElement | null} */
+  function errorLine () {
+    return ui.error ? h('div', { class: 'banner danger', text: ui.error }) : null
+  }
 
-    const p = document.createElement('p')
-    p.className = 'sub'
-    p.textContent = isPrivate
-      ? 'Private windows use your ordinary connection, and private browsing hides nothing from the network. Give them a server of their own and Bulkhead blocks them if that server stops working.'
-      : 'Tabs outside any container use your ordinary connection, and so do Bulkhead\'s own background requests. Give them a server of their own and Bulkhead blocks them if that server stops working.'
-    view.append(p)
+  /** @param {any} out @param {'assign' | 'circuit' | 'remove' | 'setting'} what */
+  function refused (out, what) {
+    ui.error = fmt.failed(what, out, true)
+    say(ui.error)
+  }
 
-    const md = document.createElement('button')
-    md.className = 'primary'
-    md.textContent = 'Use the Mullvad tunnel exit'
-    md.title = '10.64.0.1, which follows whatever server the Mullvad app is connected to'
-    md.addEventListener('click', async () => {
-      md.disabled = true
-      await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId, host: 'mullvad-direct' })
-      await refresh()
+  function unassigned () {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    const head = [containerRow(statusOf(undefined)), h('p', { class: 'sub', text: fmt.noExitWords(cookieStoreId) })]
+    if (st0.damaged) return head
+    const rows = fmt.providerRows({
+      torEnabled: st0.torEnabled,
+      mullvadDown: fmt.mullvadAllDown(st0.containers),
+      listFailed: ui.listFailed,
+      // what was last seen, and no look is made for it
+      torMissing: providers.torCaption(undefined, st0.torPorts).level === 'warn'
     })
-    const pick = document.createElement('button')
-    pick.textContent = 'Choose server…'
-    pick.addEventListener('click', () => openPicker(''))
-    const actions = document.createElement('div')
-    actions.className = 'row wrap'
-    actions.append(md, pick)
-    view.append(actions)
+    const box = h('div', { class: 'prows', role: 'group', ariaLabel: `Give ${who()} an exit` },
+      rows.map(r => h('button', { type: 'button', class: 'prow', dataK: `prow:${r.id}`, onclick: () => openPicker(r.id) },
+        mark(r.id, 22),
+        h('span', { class: 'prow-body' },
+          h('span', { class: 'prow-name', text: r.name }),
+          h('span', { class: 'prow-what', text: r.what }),
+          r.state ? h('span', { class: `prow-state ${r.level}` }, h('span', { ariaHidden: 'true', text: '! ' }), r.state) : null),
+        h('span', { class: 'prow-go', ariaHidden: 'true', text: '›' }))))
+    box.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+      const all = /** @type {HTMLElement[]} */ ([...box.querySelectorAll('.prow')])
+      const next = all[all.indexOf(/** @type {HTMLElement} */ (document.activeElement)) + (e.key === 'ArrowDown' ? 1 : -1)]
+      if (!next) return
+      e.preventDefault()
+      next.focus()
+    })
+    return [
+      ...head,
+      box,
+      errorLine(),
+      identity
+        ? null
+        : h('div', { class: 'row wrap' }, h('button', { type: 'button', dataK: 'tunnel', dataPress: 'acts', title: TUNNEL_TIP, ariaDisabled: ui.busy ? 'true' : null, text: 'Use the Mullvad tunnel exit', onclick: useTunnel }))
+    ]
   }
 
-  function renderUnmanaged () {
-    const head = containerRow()
-    const pill = document.createElement('span')
-    pill.className = 'pill off'
-    pill.textContent = 'Not protected'
-    head.append(pill)
-    view.append(head)
-
-    const p = document.createElement('p')
-    p.className = 'sub'
-    p.textContent = 'This container uses your ordinary connection. Give it a server of its own and Bulkhead blocks it if that server stops working.'
-    view.append(p)
-
-    const btn = document.createElement('button')
-    btn.className = 'primary'
-    btn.textContent = 'Proxy this container'
-    btn.addEventListener('click', () => openPicker(''))
-    view.append(btn)
+  async function useTunnel () {
+    if (ui.busy) return
+    ui.busy = true
+    ui.error = ''
+    say('')
+    renderMain()
+    const out = await send({ cmd: 'assign', cookieStoreId, host: 'mullvad-direct' })
+    ui.busy = false
+    if (!out || !out.ok) refused(out, 'assign')
+    await refresh()
+    focusOn('change', 'tunnel')
   }
 
-  /** @param {ContainerConfig} c */
-  function renderManaged (c) {
+  /** @param {ContainerView} c */
+  function managed (c) {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
     const reroute = reroutedHere(c)
-    const head = containerRow()
-    const pill = document.createElement('span')
-    pill.className = `pill ${reroute ? 'down' : fmt.healthClass(c.health)}`
-    pill.textContent = reroute ? fmt.REROUTED_PILL : fmt.healthLabel(c.health)
-    head.append(pill)
-    view.append(head)
+    const st = statusOf(c)
+    const tor = c.provider === 'tor'
+    const port = providers.torPortOf(c, st0.torPorts)
+    const locked = Boolean(st0.damaged)
+    const head = fmt.cardHead(c)
+    const flag = fmt.flagSrc(head.cc)
+    const label = tor ? fmt.torLabel(port) : ''
 
-    const tunnelExit = c.host === 'mullvad-direct'
-    const custom = c.custom === true
-    const card = document.createElement('div')
-    card.className = 'exit-card'
+    const card = h('div', { class: 'exit-card' },
+      h('div', { class: 'row' },
+        flag ? h('img', { class: 'flag', src: flag, alt: '' }) : null,
+        h('span', { class: 'place grow', text: head.place }),
+        head.addr ? h('span', { class: 'host mono', text: head.addr }) : null),
+      label ? h('div', { class: 'sub oneline', title: `your label: ${label}`, text: `your label: ${label}` }) : null,
+      st.line ? h('div', { class: 'sub', text: st.line }) : null,
+      tor ? torRows(c, port, locked) : null,
+      // a card that reads Protected has named who checked it in the line above
+      !tor && st.look !== 'up' && Object.hasOwn(NAME, c.provider) ? checkLine(c, locked) : null,
+      tor && !(port && port.found === false) ? circuitLine() : null)
 
-    const where = document.createElement('div')
-    where.className = 'row'
-    const flagSrc = fmt.flagSrc(c.cc)
-    if (flagSrc) {
-      const img = document.createElement('img')
-      img.className = 'flag'
-      img.src = flagSrc
-      img.alt = ''
-      where.append(img)
-    }
-    const place = document.createElement('span')
-    place.className = 'place grow'
-    place.textContent = tunnelExit || custom ? fmt.exitName(c) : `${c.city}, ${c.country}`
-    const host = document.createElement('span')
-    host.className = 'host mono'
-    host.textContent = tunnelExit ? `${c.ip}` : custom ? `${c.ip}:${c.port}` : c.host
-    where.append(place, host)
-    card.append(where)
-
-    const status = document.createElement('div')
-    status.className = 'row sub'
-    const checked = fmt.timeAgo(c.healthAt, Date.now())
-    status.textContent = c.health === 'up' && c.exitIp
-      ? `exit ${c.exitIp} · verified ${checked}`
-      : checked
-        ? `last checked ${checked}`
-        : 'not checked yet'
-    card.append(status)
-    view.append(card)
-
-    if (c.health !== 'up') {
-      const note = document.createElement('div')
-      note.className = `banner ${c.health === 'unknown' ? 'warn' : 'danger'}`
-      if (c.health === 'unknown') {
-        note.textContent = 'Checking this exit. Traffic here is blocked until the check passes.'
-      } else {
-        const lead = document.createElement('div')
-        lead.textContent = fmt.explainDetail(c.healthDetail, c.custom) || 'This server is not answering.'
-        note.append(lead)
-        const raw = fmt.rawDetail(c.healthDetail, c.custom)
-        if (raw) {
-          const code = document.createElement('div')
-          code.className = 'sub mono'
-          code.textContent = raw
-          note.append(code)
-        }
-      }
-      view.append(note)
-    }
-    if (reroute) {
-      const note = document.createElement('div')
-      note.className = 'banner danger'
-      const what = fmt.rerouteText(reroute.via)
-      note.textContent = `Turn off the other proxy for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.`
-      view.append(note)
-    }
-
-    const actions = document.createElement('div')
-    actions.className = 'row wrap'
-    const recheck = document.createElement('button')
-    recheck.textContent = 'Re-check'
-    recheck.addEventListener('click', async () => {
-      recheck.style.minWidth = `${recheck.offsetWidth}px`
-      recheck.disabled = true
-      recheck.textContent = 'Checking…'
-      await browser.runtime.sendMessage({ cmd: 'probe', cookieStoreId })
-      await refresh()
-    })
-    const change = document.createElement('button')
-    change.textContent = 'Change server'
-    change.addEventListener('click', () => openPicker(c.host))
-    const stop = document.createElement('button')
-    stop.className = 'quiet danger'
-    stop.textContent = identity ? 'Stop proxying' : 'Use direct'
-    stop.title = 'Remove this exit. Traffic here then goes over your ordinary connection.'
-    stop.addEventListener('click', async () => {
-      stop.disabled = true
-      await browser.runtime.sendMessage({ cmd: 'unassign', cookieStoreId })
-      await refresh()
-    })
-    actions.append(recheck, change, stop)
-    view.append(actions)
+    return [
+      containerRow(st),
+      h('div', { class: 'exit-wrap' },
+        Object.hasOwn(NAME, c.provider) ? h('span', { class: 'pstub' }, mark(c.provider, 18, true), h('span', { text: NAME[c.provider] })) : null,
+        card),
+      ui.stopAsk ? null : note(st),
+      ui.stopAsk || !reroute ? null : rerouteNote(reroute),
+      errorLine(),
+      ui.stopAsk ? stopQuestion(c) : buttons(c, st, locked)
+    ]
   }
 
-  /** @param {string} currentHost */
-  async function openPicker (currentHost) {
-    picking = true
-    view.textContent = ''
+  /** @param {Status} st */
+  function note (st) {
+    if (!st.note) return null
+    return h('div', { class: `banner ${st.warn ? 'warn' : 'danger'}` },
+      h('div', { text: st.note }),
+      st.raw && !st.warn ? h('div', { class: 'sub mono', text: st.raw }) : null)
+  }
 
-    const back = document.createElement('div')
-    back.className = 'row backbar'
-    const backBtn = document.createElement('button')
-    backBtn.className = 'quiet'
-    backBtn.textContent = '‹ Back'
-    backBtn.addEventListener('click', () => {
-      picking = false
+  /** @param {{ via: string, main: boolean }} reroute */
+  function rerouteNote (reroute) {
+    const what = fmt.rerouteText(reroute.via)
+    return h('div', { class: 'banner danger', text: `Turn off the other proxy for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.` })
+  }
+
+  /** @param {ContainerView} c @param {boolean} locked */
+  function checkLine (c, locked) {
+    const ck = fmt.cardCheck(c)
+    return h('span', { class: 'sub checksrow' },
+      ck.warn ? h('span', { class: 'warnword', text: ck.text }) : ck.text,
+      ck.link && !locked ? [' ', h('button', { type: 'button', class: 'linkbtn', dataK: 'ck', dataAt: c.host, ariaLabel: ck.name, text: ck.link, onclick: () => toSettings(`checks:${c.host}`) })] : null)
+  }
+
+  // Circuits is one setting for every container on Tor, so "Change" only opens a question
+  /** @param {ContainerView} c @param {TorPortView | undefined} port @param {boolean} locked */
+  function torRows (c, port, locked) {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    const ck = fmt.checksCell({ provider: 'tor', check: c.check }, port)
+    const local = c.check === 'local' && !ck.warn
+    return h('dl', { class: 'torrows' },
+      labelRow('Check',
+        [h('b', { class: ck.warn ? 'warnword' : null, text: ck.who }), local ? null : ck.when],
+        port && port.id && !locked
+          ? h('button', { type: 'button', class: 'linkbtn', dataK: 'ck', dataAt: port.id, ariaLabel: `Change how ${fmt.torName(c)} on port ${c.port} is checked, in Settings`, text: 'Change', onclick: () => toSettings(`checks:tor:${port.id}`) })
+          : null),
+      ui.circAsk && !locked
+        ? circQuestion(st0.torPerSite, e => setCircuits(!st0.torPerSite, e), () => {
+            ui.circAsk = false
+            renderMain()
+            focusOn('circ')
+          })
+        : labelRow(CIRCUITS.label,
+            [h('b', { text: st0.torPerSite ? CIRCUITS.perSite : CIRCUITS.perContainer }), h('span', { class: 'alltor', text: CIRCUITS.all })],
+            locked
+              ? null
+              : h('button', { type: 'button', class: 'linkbtn', dataK: 'circ', ariaLabel: CIRCUITS.ask, text: 'Change', onclick: () => {
+                  Object.assign(ui, { circAsk: true, stopAsk: false, stopMute: false, askedAt: performance.now() })
+                  renderMain()
+                  byKey('circ-no')?.focus()
+                } })))
+  }
+
+  /** @param {boolean} on @param {MouseEvent} e */
+  async function setCircuits (on, e) {
+    if (fmt.bounced(e.detail, ui.askedAt, performance.now())) return
+    ui.error = ''
+    say('')
+    const out = await send({ cmd: 'setTorPerSite', on })
+    ui.circAsk = false
+    if (!out || !out.ok) refused(out, 'setting')
+    await refresh()
+    focusOn('circ')
+    if (out && out.ok) say(CIRCUITS.said(on))
+  }
+
+  function circuitWords () {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    const site = Boolean(st0.tab)
+    return fmt.circuitWords({
+      perSite: st0.torPerSite,
+      scope: site ? 'site' : 'all',
+      name: who(),
+      asked: ui.circ,
+      since: st0.tab ? st0.tab.since : st0.circuits[cookieStoreId],
+      now: Date.now()
+    })
+  }
+
+  function circuitLine () {
+    const words = circuitWords()
+    return h('div', { class: 'line sub' },
+      h('span', { class: 'grow', text: `${words.text}${ui.circ ? '.' : ''}` }),
+      h('button', { type: 'button', dataK: 'newcirc', ariaLabel: words.name, title: words.tip, text: words.button, onclick: newCircuit }))
+  }
+
+  let circTimer = 0
+  async function newCircuit () {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    ui.error = ''
+    say('')
+    const out = await send({ cmd: 'newCircuit', cookieStoreId, tabId })
+    if (!out || !out.ok) {
+      refused(out, 'circuit')
+      await refresh()
+      return
+    }
+    ui.circ = st0.torPerSite && st0.tab ? 'site' : 'all'
+    window.clearTimeout(circTimer)
+    circTimer = window.setTimeout(() => {
+      ui.circ = ''
       renderMain()
-    })
-    const title = document.createElement('span')
-    title.className = 'sub grow'
-    title.textContent = identity
-      ? `Exit for ${identity.name}`
-      : cookieStoreId === 'firefox-private' ? 'Exit for Private windows' : 'Exit for No container'
-    back.append(backBtn, title)
-    view.append(back)
-
-    const loading = document.createElement('div')
-    loading.className = 'msg'
-    loading.textContent = 'Loading server list…'
-    view.append(loading)
-
-    /** @type {{ relays?: Relay[], error?: string }} */
-    const res = await browser.runtime.sendMessage({ cmd: 'getRelays' }).catch(e => ({ error: String(e) }))
-    loading.remove()
-    if (!snapshot) return
-
-    const errBox = document.createElement('div')
-    if (!res.relays) {
-      // Custom exits neither come from that list nor need the tunnel, so the
-      // picker still has something to offer.
-      const err = document.createElement('div')
-      err.className = 'banner danger'
-      err.textContent = 'Could not load the Mullvad server list. Check the Mullvad app is connected. Custom exits are still listed below.'
-      errBox.append(err)
-    }
-
-    const picker = createPicker({
-      relays: res.relays || [],
-      customExits: snapshot.customExits,
-      recents: snapshot.recents,
-      favorites: snapshot.favorites,
-      currentHost,
-      assigned: fmt.usedBy(relaylib.assignedElsewhere(snapshot.containers, cookieStoreId), snapshot.names),
-      onFavorite: (host, on) => {
-        browser.runtime.sendMessage({ cmd: 'favorite', host, on })
-      },
-      onPick: async (host) => {
-        errBox.textContent = ''
-        const out = await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId, host })
-        if (!out.ok) {
-          errBox.textContent = ''
-          const err = document.createElement('div')
-          err.className = 'banner danger'
-          err.textContent = out.error || 'Assignment failed.'
-          errBox.append(err)
-          return
-        }
-        picking = false
-        await refresh()
-      }
-    })
-    view.append(errBox, picker.el)
-    picker.focus()
+    }, CIRCUIT_SAID_MS)
+    await refresh()
+    say(`${circuitWords().text}.`)
   }
 
-  init().catch(e => msg(`Bulkhead could not load: ${e instanceof Error ? e.message : String(e)}`))
+  /** @param {ContainerView} c @param {Status} st @param {boolean} locked */
+  function buttons (c, st, locked) {
+    const unasked = c.provider === 'custom' && c.check === 'off' && !st.retry
+    return h('div', { class: 'row wrap' },
+      unasked ? null : h('button', { type: 'button', dataK: 'recheck', ariaDisabled: ui.busy ? 'true' : null, text: ui.busy ? 'Checking…' : st.retry || 'Re-check', onclick: recheck }),
+      locked ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
+      locked
+        ? null
+        : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
+            if (/** @type {StateSnapshot} */ (snapshot).cookieNoteOff) return stop(false)
+            Object.assign(ui, { stopAsk: true, stopMute: false, circAsk: false, askedAt: performance.now() })
+            renderMain()
+            byKey('leave-stay')?.focus()
+          } }))
+  }
+
+  async function recheck () {
+    if (ui.busy) return
+    ui.busy = true
+    ui.error = ''
+    say('')
+    renderMain()
+    await send({ cmd: 'probe', cookieStoreId, tabId })
+    ui.busy = false
+    await refresh()
+  }
+
+  // it takes the exit away and leaves the cookies, so it asks first
+  /** @param {ContainerView} c */
+  function stopQuestion (c) {
+    const w = fmt.stopWords(cookieStoreId, who(), c, true)
+    return h('div', { class: 'banner warn', role: 'group', ariaLabel: w.group },
+      h('div', { text: w.text }),
+      muteBox('leave-mute', ui.stopMute, (on) => {
+        ui.stopMute = on
+      }, fmt.MUTE),
+      h('div', { class: 'row wrap asks' },
+        h('button', { type: 'button', class: 'danger', dataK: 'leave-go', dataPress: 'takes', ariaLabel: w.name, text: w.go, onclick: (/** @type {MouseEvent} */ e) => {
+          if (fmt.bounced(e.detail, ui.askedAt, performance.now())) return
+          stop(ui.stopMute)
+        } }),
+        h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: w.stay, onclick: () => {
+          Object.assign(ui, { stopAsk: false, stopMute: false })
+          renderMain()
+          focusOn('stop')
+        } })))
+  }
+
+  /** @param {boolean} mute */
+  async function stop (mute) {
+    ui.error = ''
+    say('')
+    const out = await send({ cmd: 'unassign', cookieStoreId })
+    Object.assign(ui, { stopAsk: false, stopMute: false })
+    if (!out || !out.ok) {
+      refused(out, 'remove')
+      await refresh()
+      return
+    }
+    if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
+    await refresh()
+    focusOn('prow:mullvad')
+  }
+
+  /** @param {string} tab */
+  function openPicker (tab) {
+    if (!snapshot || snapshot.damaged || picker || gone) return
+    Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false, error: '' })
+    say('')
+    document.body.classList.remove('asking', 'tight')
+    document.body.classList.add('picking')
+    const made = createProviderPicker({
+      where: 'popup',
+      store: cookieStoreId,
+      name: who(),
+      tab: tab || undefined,
+      tabId,
+      snapshot: () => /** @type {StateSnapshot} */ (snapshot),
+      loadRelays: async () => {
+        const res = await browser.runtime.sendMessage({ cmd: 'getRelays' }).catch(() => ({}))
+        ui.listFailed = !(res && Array.isArray(res.relays))
+        return res
+      },
+      send,
+      refresh: () => refresh().catch(() => null),
+      webrtcOn: () => hardening ? hardening.webRTC.on === true : undefined,
+      head: () => {},
+      say,
+      done: () => closePicker(true),
+      close: () => closePicker(false),
+      toSettings
+    })
+    picker = made
+    view.replaceChildren(made.el)
+    made.open()
+    send({ cmd: 'getHardening' }).then((out) => {
+      if (!out || !out.webRTC) return
+      hardening = out
+      if (picker === made) made.update()
+    })
+  }
+
+  /** @param {boolean} assigned */
+  async function closePicker (assigned) {
+    if (!picker) return
+    const open = /** @type {HTMLElement | null} */ (picker.el.querySelector('[role="tab"][aria-selected="true"]'))
+    const tab = open && open.dataset.k ? open.dataset.k.slice('tab:'.length) : 'mullvad'
+    picker.close()
+    picker = null
+    parts.uncovered()
+    say('')
+    const land = () => focusOn('change', `prow:${tab}`, 'prow:mullvad')
+    if (assigned) view.replaceChildren()
+    else {
+      renderMain()
+      land()
+    }
+    await refresh().catch(() => renderMain())
+    if (!view.contains(document.activeElement)) land()
+  }
+
+  init().catch(lost)
 
   window.addEventListener('unload', () => window.clearInterval(refreshTimer))
 })()

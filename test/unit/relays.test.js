@@ -5,6 +5,7 @@ const {
   adaptPublic, fromCache, adaptNotices, searchRelays, groupByLocation, findRelay,
   alternativeFor, assignedElsewhere, offlineAssigned, mergeAssignments, isTunnelAddress, configKey, renamedTo
 } = require('../../src/relays.js')
+const { usableProxy, exitState } = require('../../src/decide.js')
 
 function publicEntry (over = {}) {
   return {
@@ -204,6 +205,96 @@ test('configKey distinguishes the things a probe verdict depends on', () => {
   assert.equal(configKey(undefined), '')
 })
 
+test('configKey names the whole config, so no two can share a key', () => {
+  const base = { provider: 'custom', check: 'own', own: { url: 'https://check.example/ip', rule: 'json', field: 'ip' }, ip: '203.0.113.5', port: 1080, socksHost: '', host: 'custom:ab12cd34ef56', custom: true }
+  const differs = over => assert.notEqual(configKey(base), configKey({ ...base, ...over }), JSON.stringify(over))
+  differs({ provider: 'mullvad' })
+  differs({ provider: 'tor' })
+  differs({ provider: undefined })
+  differs({ check: 'mullvad' })
+  differs({ check: 'off' })
+  differs({ check: undefined })
+  differs({ own: { ...base.own, url: 'https://check.example/ip2' } })
+  differs({ own: { ...base.own, rule: 'ip' } })
+  differs({ own: { ...base.own, field: 'origin' } })
+  differs({ own: undefined })
+  assert.equal(configKey(base), configKey({ ...base, label: 'ssh box', health: 'up', healthAt: 5, exitIp: '198.51.100.7', city: 'x' }))
+  const pairs = [
+    [{ socksHost: 'a', host: 'b:c' }, { socksHost: 'a:b', host: 'c' }],
+    [{ username: 'a:b', password: 'c' }, { username: 'a', password: 'b:c' }],
+    [{ ip: 'h:1', port: 2 }, { ip: 'h', port: '1:2' }],
+    [{ own: { url: 'https://a/', rule: 'ip', field: 'x","y' } }, { own: { url: 'https://a/', rule: 'ip","x', field: 'y' } }],
+    [{ check: 'own', own: { url: 'https://a/?b=1', rule: 'ip', field: '' } }, { check: 'own,https://a/?b=1', own: undefined }],
+    [{ provider: 'custom', check: 'mullvad' }, { provider: 'custom,mullvad', check: '' }]
+  ]
+  for (const sep of [':', ',', '|', '/', ' ', '\n', '\u0000', '"', '\\', '","', '']) {
+    pairs.push([{ socksHost: `a${sep}b`, host: 'c' }, { socksHost: 'a', host: `b${sep}c` }])
+    pairs.push([{ username: `a${sep}b`, password: 'c' }, { username: 'a', password: `b${sep}c` }])
+    pairs.push([{ check: `own${sep}x`, own: undefined, ip: 'y' }, { check: 'own', own: undefined, ip: `x${sep}y` }])
+  }
+  for (const [one, other] of pairs) {
+    assert.notEqual(configKey({ ...base, ...one }), configKey({ ...base, ...other }), JSON.stringify([one, other]))
+  }
+})
+
+test('mergeAssignments drops the verdict when the check changes, and takes no health from storage', () => {
+  const exit = { provider: 'custom', ip: '203.0.113.5', port: 1080, socksHost: '', host: 'custom:ab12cd34ef56', custom: true, city: '', country: '', cc: '' }
+  const starting = c => c.check === 'off' ? 'unchecked' : 'unknown'
+  const prev = {
+    a: { ...exit, check: 'mullvad', health: 'up', healthAt: 5, exitIp: '198.51.100.7' },
+    b: { ...exit, check: 'mullvad', health: 'up' },
+    c: { ...exit, check: 'own', own: { url: 'https://check.example/', rule: 'ip', field: '' }, health: 'up' },
+    d: { ...exit, check: 'off', health: 'pagesfail' },
+    e: { ...exit, provider: 'mullvad', check: 'mullvad', health: 'up' }
+  }
+  const next = {
+    a: { ...exit, check: 'mullvad', health: 'down' },
+    b: { ...exit, check: 'off', health: 'up' },
+    c: { ...exit, check: 'own', own: { url: 'https://check.example/', rule: '2xx', field: '' }, health: 'up' },
+    d: { ...exit, check: 'off', health: 'unchecked' },
+    e: { ...exit, provider: 'custom', check: 'mullvad', health: 'up' },
+    f: { ...exit, check: 'off', health: 'up' },
+    g: { ...exit, check: 'reach', health: 'reachable' }
+  }
+  const { containers, stale } = mergeAssignments(prev, next, starting)
+  assert.equal(containers.a.health, 'up')
+  assert.equal(containers.a.exitIp, '198.51.100.7')
+  assert.equal(containers.b.health, 'unchecked')
+  assert.equal(containers.c.health, 'unknown')
+  assert.equal(containers.d.health, 'pagesfail')
+  assert.equal(containers.e.health, 'unknown')
+  assert.equal(containers.f.health, 'unchecked')
+  assert.equal(containers.g.health, 'unknown')
+  assert.deepEqual(stale.sort(), ['b', 'c', 'e', 'f', 'g'])
+  const bare = mergeAssignments({}, next)
+  for (const id of Object.keys(next)) assert.equal(bare.containers[id].health, 'unknown', id)
+})
+
+test('mergeAssignments takes nothing a verdict leaves behind from storage', () => {
+  const exit = { provider: 'custom', check: 'mullvad', ip: '203.0.113.5', port: 1080, socksHost: '', host: 'custom:ab12cd34ef56', custom: true, city: '', country: '', cc: '' }
+  const left = { health: 'up', healthDetail: 'a check that never ran', healthAt: 1700000000000, exitIp: '198.51.100.7' }
+  for (const prev of [{}, { a: { ...exit, port: 1081, ...left } }]) {
+    const { containers } = mergeAssignments(prev, { a: { ...exit, ...left } })
+    assert.deepEqual(containers.a, { ...exit, health: 'unknown' })
+  }
+  const found = { health: 'down', healthDetail: 'NS_ERROR_PROXY_CONNECTION_REFUSED', healthAt: 5, exitIp: '' }
+  assert.deepEqual(mergeAssignments({ a: { ...exit, ...found } }, { a: { ...exit, ...left } }).containers.a, { ...exit, ...found })
+  assert.deepEqual(mergeAssignments({ a: { ...exit, health: 'unknown' } }, { a: { ...exit, ...left } }).containers.a,
+    { ...exit, health: 'unknown', healthDetail: undefined, healthAt: undefined, exitIp: undefined })
+})
+
+test('mergeAssignments keeps an entry that is no config as one that cannot be routed', () => {
+  const next = { a: 'x', b: 7, c: null, d: true, e: [], f: '', g: 0 }
+  for (const prev of [{}, { a: { provider: 'mullvad', check: 'mullvad', ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 's', health: 'up' } }]) {
+    const { containers } = mergeAssignments(prev, next, () => 'unchecked')
+    assert.deepEqual(Object.keys(containers).sort(), Object.keys(next).sort())
+    for (const id of Object.keys(next)) {
+      assert.equal(usableProxy(containers[id]), false, id)
+      assert.deepEqual(exitState(containers[id]), { open: false, reason: 'no-proxy' }, id)
+    }
+  }
+})
+
 test('adaptPublic refuses ports that cannot become a valid ProxyInfo', () => {
   // an out-of-range port makes proxy.onRequest throw inside Firefox, and
   // Firefox answers an invalid ProxyInfo with a direct connection
@@ -250,13 +341,18 @@ test('offlineAssigned never suggests a server another context already uses', () 
   assert.equal(only.alternative, undefined)
 })
 
-test('offlineAssigned gives two offline containers in one city different suggestions', () => {
+test('offlineAssigned gives two offline containers different suggestions, in one city or on one lost server', () => {
   const got = { ip: '10.124.0.1', port: 1080, socksHost: 'x', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
   const out = offlineAssigned({
     'firefox-container-1': { ...got, host: 'se-got-wg-008' },
     'firefox-container-2': { ...got, host: 'se-got-wg-009' }
   }, LIST)
   assert.deepEqual(out.map(o => o.alternative.host), ['se-got-wg-001', 'se-got-wg-002'])
+  const same = offlineAssigned({
+    'firefox-container-1': { ...got, host: 'se-got-wg-009' },
+    'firefox-container-2': { ...got, host: 'se-got-wg-009' }
+  }, LIST)
+  assert.deepEqual(same.map(o => o.alternative.host), ['se-got-wg-001', 'se-got-wg-002'])
 })
 
 test('assignedElsewhere maps hosts to the other contexts using them', () => {
@@ -280,15 +376,6 @@ test('assignedElsewhere maps hosts to the other contexts using them', () => {
     ['custom:abc', ['d']]
   ])
   assert.equal(assignedElsewhere({}).size, 0)
-})
-
-test('offlineAssigned separates two containers that lost the same server', () => {
-  const got = { ip: '10.124.0.1', port: 1080, socksHost: 'x', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
-  const out = offlineAssigned({
-    'firefox-container-1': { ...got, host: 'se-got-wg-009' },
-    'firefox-container-2': { ...got, host: 'se-got-wg-009' }
-  }, LIST)
-  assert.deepEqual(out.map(o => o.alternative.host), ['se-got-wg-001', 'se-got-wg-002'])
 })
 
 test('assignedElsewhere skips entries without a host and tolerates an unknown except id', () => {

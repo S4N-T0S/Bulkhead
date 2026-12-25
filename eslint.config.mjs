@@ -3,7 +3,7 @@ import stylistic from '@stylistic/eslint-plugin'
 import globals from 'globals'
 
 export default [
-  { ignores: ['node_modules/', '.cache/', 'dist/'] },
+  { ignores: ['node_modules/', '.cache/', 'dist/', 'docs/'] },
   js.configs.recommended,
   stylistic.configs.customize({
     indent: 2,
@@ -44,7 +44,7 @@ export default [
   },
   {
     // run as background scripts inside the e2e builds, not under node
-    files: ['test/e2e/selftest.js', 'test/e2e/transition-selftest.js', 'test/e2e/foreign-first.js'],
+    files: ['test/e2e/selftest.js', 'test/e2e/selftest-tor.js', 'test/e2e/transition-selftest.js', 'test/e2e/foreign-first.js'],
     languageOptions: {
       ecmaVersion: 2023,
       sourceType: 'script',

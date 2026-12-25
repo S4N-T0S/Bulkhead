@@ -1,7 +1,8 @@
 'use strict'
-/* global relaylib, fmt, createPicker */
+/* global fmt, parts, providers, createProviderPicker, providerCards, resetCard */
 
 ;(() => {
+  const { h, redraw, mark, pill, nameTag, muteBox, focusQuiet } = parts
   /** @param {string} id @returns {HTMLElement} */
   const $ = id => /** @type {HTMLElement} */ (document.getElementById(id))
 
@@ -9,18 +10,31 @@
   let snapshot = null
   /** @type {browser.contextualIdentities.ContextualIdentity[]} */
   let identities = []
+  let listed = false
+  let asked = 0
+  /** @type {Promise<void>} */
+  let latest = Promise.resolve()
 
-  async function refresh () {
+  /** @returns {Promise<void>} */
+  function refresh () {
+    latest = load(++asked)
+    return latest
+  }
+
+  /** @param {number} mine */
+  async function load (mine) {
     const [st, ids] = await Promise.all([
       browser.runtime.sendMessage({ cmd: 'getState' }),
       // rejects outright when privacy.userContext.enabled is false; the page
       // still has work to do for the default and private contexts
-      browser.contextualIdentities.query({}).catch(() => [])
+      browser.contextualIdentities.query({}).catch(() => null)
     ])
+    if (mine !== asked) return latest
     snapshot = st
-    identities = ids
+    listed = Array.isArray(ids)
+    identities = (ids || []).map(i => ({ ...i, name: fmt.shown(i.name) }))
     // one bad section should not blank the whole page
-    for (const render of [renderSetup, renderOffline, renderContainers, renderRelayMeta, renderCustom, renderLog]) {
+    for (const render of [renderReset, renderSetup, renderOffline, renderContainers, renderCards, renderLog]) {
       try {
         render()
       } catch (e) {
@@ -34,7 +48,69 @@
     $('version').textContent = `v${st.version}`
     // assigning a server changes the WebRTC line
     renderHardening().catch(() => null)
+    if (st.recheckAll) follow()
   }
+
+  // while "Re-check all" runs the page asks more often, so the note beside
+  // the button keeps up
+  let following = 0
+  function follow () {
+    if (following) return
+    following = window.setTimeout(() => {
+      following = 0
+      if (!dialog.open) refresh().catch(refreshFailed)
+    }, 1000)
+  }
+
+  // Every message that can change something goes through here. A refusal for
+  // damaged assignments nobody had noticed draws the page again.
+  /** @param {object} msg @returns {Promise<any>} */
+  async function send (msg) {
+    const out = await browser.runtime.sendMessage(msg).catch(e => ({ ok: false, error: e instanceof Error ? e.message : String(e) }))
+    if (out && out.damaged === true && !dialog.open) {
+      await refresh().catch(refreshFailed)
+      resetCard.unsaved()
+    }
+    return out
+  }
+
+  /** @param {string} key @returns {HTMLElement | null} */
+  function inTable (key) {
+    for (const el of $('overview-card').querySelectorAll('[data-k]')) {
+      if (/** @type {HTMLElement} */ (el).dataset.k === key) return /** @type {HTMLElement} */ (el)
+    }
+    return null
+  }
+
+  // without scrolling, or the timed redraw could move the page between two presses
+  /** @param {...string} keys */
+  function focusTable (...keys) {
+    for (const key of keys) {
+      const el = inTable(key)
+      if (!el) continue
+      el.focus({ preventScroll: true })
+      return
+    }
+  }
+
+  function renderReset () {
+    if (snapshot) resetCard.render(snapshot)
+  }
+
+  resetCard.init({
+    mount: $('damaged-mount'),
+    notices: $('notices'),
+    lock: /** @type {HTMLFieldSetElement} */ ($('lock')),
+    why: $('locked-why'),
+    ack: /** @type {HTMLInputElement} */ ($('prefs-ack')),
+    send: msg => browser.runtime.sendMessage(msg).catch(e => ({ ok: false, error: e instanceof Error ? e.message : String(e) })),
+    refresh: () => refresh().catch(refreshFailed),
+    after: (what) => {
+      const first = [...$('container-rows').querySelectorAll('button')].find(b => (b.dataset.k || '').startsWith('ch:') && (what === 'reset') === !b.dataset.has)
+        || [...$('container-rows').querySelectorAll('button')].find(b => (b.dataset.k || '').startsWith('ch:'))
+      if (first) first.focus({ preventScroll: true })
+    }
+  })
 
   // -- setup gate
 
@@ -77,7 +153,7 @@
 
   $('prefs-ack').addEventListener('change', async (e) => {
     const on = /** @type {HTMLInputElement} */ (e.target).checked
-    await browser.runtime.sendMessage({ cmd: 'ackPrefs', on })
+    await send({ cmd: 'ackPrefs', on })
     setupOpen = false
     await refresh()
   })
@@ -105,10 +181,10 @@
 
   // The probe decides this, not the list: a server can drop off the list
   // and keep answering.
-  /** @param {Omit<ContainerConfig, 'password'> | undefined} c @param {boolean} listed @returns {string} */
+  /** @param {ContainerView | undefined} c @param {boolean} listed @returns {string} */
   function trafficNote (c, listed) {
     const health = c && c.health
-    if (health === 'up') return 'It still answers, so traffic is flowing for now.'
+    if (c && c.gate.open) return 'It still answers, so traffic is flowing for now.'
     if (health === 'unknown') return 'Its traffic is blocked while the check runs.'
     if (health === 'misrouted') return 'Its traffic is blocked: it came out at the wrong server.'
     if (health === 'taken') return 'Its traffic is blocked: another proxy took its check.'
@@ -116,9 +192,13 @@
   }
 
   function renderOffline () {
-    const box = $('offline-banner')
-    box.textContent = ''
-    if (!snapshot) return
+    redraw($('offline-banner'), offlineBanners())
+  }
+
+  function offlineBanners () {
+    /** @type {HTMLElement[]} */
+    const box = []
+    if (!snapshot) return box
 
     // Without the private-windows grant the listeners never fire there, so
     // an assignment would be a promise the extension cannot keep. Say so
@@ -126,8 +206,8 @@
     if (!snapshot.privateAllowed && snapshot.containers['firefox-private']) {
       const b = document.createElement('div')
       b.className = 'banner warn'
-      b.textContent = 'Private windows have a server set, but Bulkhead is not allowed to run in them, so they are browsing unprotected. Open about:addons → Bulkhead → Details and turn on "Run in Private Windows".'
-      box.append(b)
+      b.textContent = 'Private windows have an exit set, but Bulkhead is not allowed to run in them, so they are browsing unprotected. Open about:addons → Bulkhead → Details and turn on "Run in Private Windows".'
+      box.push(b)
     }
 
     // A server Mullvad renamed reads as "wrong exit" to the probe, which is
@@ -136,10 +216,13 @@
     for (const [id, host] of Object.entries(snapshot.renamed || {})) {
       const c = snapshot.containers[id]
       if (!c || c.health !== 'misrouted') continue
+      if (id === 'firefox-private' && !snapshot.privateAllowed) continue
       const ident = identities.find(i => i.cookieStoreId === id)
       const who = ident ? ident.name : contextName(id)
       const b = document.createElement('div')
       b.className = 'banner warn'
+      // two containers can share a name, and their banners must not compare equal
+      b.dataset.for = id
       const p = document.createElement('div')
       p.textContent = host
         ? `Mullvad appears to have renamed ${c.host} to ${host}. Traffic for “${who}” is blocked until you confirm, because a different server name is also what a real misroute looks like.`
@@ -150,9 +233,10 @@
       if (host) {
         const accept = document.createElement('button')
         accept.textContent = `Move to ${host}`
+        accept.dataset.press = 'acts'
         accept.addEventListener('click', async () => {
           accept.disabled = true
-          await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId: id, host })
+          await send({ cmd: 'assign', cookieStoreId: id, host })
           await refresh()
         })
         row.append(accept)
@@ -163,23 +247,23 @@
       pick.addEventListener('click', () => openPicker(id))
       row.append(pick)
       b.append(row)
-      box.append(b)
+      box.push(b)
     }
 
-    if (!snapshot.relays.offline.length) return
-
     for (const o of snapshot.relays.offline) {
+      if (o.cookieStoreId === 'firefox-private' && !snapshot.privateAllowed) continue
       const ident = identities.find(i => i.cookieStoreId === o.cookieStoreId)
       const who = ident ? ident.name : contextName(o.cookieStoreId)
       const c = snapshot.containers[o.cookieStoreId]
       const banner = document.createElement('div')
-      banner.className = `banner ${c && c.health === 'up' ? 'warn' : 'danger'}`
+      banner.className = `banner ${c && c.gate.open ? 'warn' : 'danger'}`
+      banner.dataset.for = o.cookieStoreId
       const p = document.createElement('div')
       const b = document.createElement('strong')
       b.textContent = o.host
       p.append(b, document.createTextNode((o.listed
-        ? `: Mullvad has taken the server assigned to “${who}” out of service. `
-        : `: the server assigned to “${who}” has left Mullvad's server list. `) + trafficNote(c, o.listed)))
+        ? `: Mullvad has taken the server set for “${who}” out of service. `
+        : `: the server set for “${who}” has left Mullvad's server list. `) + trafficNote(c, o.listed)))
       banner.append(p)
 
       const row = document.createElement('div')
@@ -190,9 +274,10 @@
       if (o.alternative) {
         const move = document.createElement('button')
         move.textContent = `Move to ${o.alternative.host} (${o.alternative.city})`
+        move.dataset.press = 'acts'
         move.addEventListener('click', async () => {
           move.disabled = true
-          await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId: o.cookieStoreId, host: o.alternative?.host })
+          await send({ cmd: 'assign', cookieStoreId: o.cookieStoreId, host: o.alternative?.host })
           await refresh()
         })
         const free = document.createElement('span')
@@ -212,255 +297,383 @@
         row.append(pick)
       }
       banner.append(row)
-      box.append(banner)
+      box.push(banner)
     }
+    return box
   }
 
   // -- containers table
 
+  /** @type {Record<string, string>} */
+  const PROVIDER = { mullvad: 'Mullvad', tor: 'Tor', custom: 'Custom' }
+  const CIRCUITS_SAID_MS = 12000
+  // the table is rebuilt whole every few seconds, so what is open in it is kept here
+  const ui = {
+    stopAsk: '',
+    stopMute: false,
+    askedAt: 0,
+    legend: false,
+    /** @type {Record<string, boolean>} */
+    busy: {},
+    /** @type {Record<string, number>} */
+    circ: {}
+  }
+
+  /** @param {string} id @returns {ContainerView | undefined} */
+  function containerOf (id) {
+    return snapshot && Object.hasOwn(snapshot.containers, id) ? snapshot.containers[id] : undefined
+  }
+
+  /** @param {string} text */
+  function sayTable (text) {
+    const said = $('table-said')
+    if (said.textContent !== text) said.textContent = text
+  }
+
+  // always a mark and a word, since the mark alone says nothing to a screen reader
+  /** @param {ContainerView} c @param {TorPortView | undefined} port @returns {HTMLElement} */
+  function exitCell (c, port) {
+    const p = c.provider
+    /** @type {string} */
+    let place
+    /** @type {string} */
+    let addr
+    let yours = ''
+    if (port) {
+      place = fmt.torName(c)
+      addr = `port ${c.port}`
+      if (port.user && port.label && port.label !== `port ${port.port}`) yours = `your label: ${port.label}`
+    } else if (p === 'custom') {
+      place = c.label || 'Custom exit'
+      addr = `${c.ip}:${c.port}`
+    } else if (p === 'mullvad') {
+      const tunnel = c.host === 'mullvad-direct'
+      place = tunnel ? 'Mullvad tunnel exit' : c.city
+      addr = tunnel ? c.ip : c.host
+    } else {
+      // a provider nobody knows is not drawn as a Mullvad server
+      return h('td', { text: fmt.DAMAGE.exit })
+    }
+    const src = p === 'mullvad' ? fmt.flagSrc(c.cc) : ''
+    return h('td', null, h('div', { class: 'exitcell' }, mark(p),
+      h('span', { class: 'place' }, src ? h('img', { class: 'flag', src, alt: '' }) : null, place,
+        h('span', { class: p === 'custom' ? 'hostname wraps' : 'hostname' }, h('span', { class: 'prov', text: PROVIDER[p] }), ' · ', h('span', { class: port ? '' : 'mono', text: addr })),
+        yours ? h('span', { class: 'hostname yours', text: yours }) : null)))
+  }
+
+  /** @param {string} id @param {string} who @param {ContainerView | undefined} c @param {TorPortView | undefined} port @param {boolean} locked @returns {HTMLElement} */
+  function checksCell (id, who, c, port, locked) {
+    if (!c) return h('td', { class: 'checkscell' }, h('span', { ariaHidden: 'true', text: '—' }), h('span', { class: 'visually-hidden', text: 'No checks, no exit is set' }))
+    const ck = fmt.checksCell(c, port)
+    let at = ''
+    let name = ''
+    if (port && port.id) {
+      at = `checks:tor:${port.id}`
+      name = `Change how ${fmt.torName(c)} on port ${c.port} is checked, for ${who}`
+    } else if (c.provider === 'custom' && snapshot && snapshot.customExits.some(e => `custom:${e.id}` === c.host)) {
+      at = `checks:${c.host}`
+      name = `Change who checks ${fmt.exitName(c)}, for ${who}`
+    }
+    return h('td', { class: 'checkscell' },
+      ck.fixed
+        ? h('span', { class: 'who fixed' }, h('span', { ariaHidden: 'true', title: fmt.MULLVAD_FIXED, text: ck.who }), h('span', { class: 'visually-hidden', text: fmt.MULLVAD_FIXED }))
+        : h('span', { class: ck.warn ? 'who warnword' : 'who', text: ck.who }),
+      ck.when ? h('span', { class: 'sub', text: ck.when }) : null,
+      // dataAt, since the words can stay the same while the target changes
+      at && !locked ? h('button', { type: 'button', class: 'linkbtn', dataK: `ck:${id}`, dataAt: at, ariaLabel: name, text: 'Change', onclick: () => providerCards.land(at) }) : null)
+  }
+
+  /** @param {string} id @param {boolean} mute */
+  async function stop (id, mute) {
+    const out = await send({ cmd: 'unassign', cookieStoreId: id })
+    if (!out || !out.ok) return
+    if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
+    ui.stopAsk = ''
+    ui.stopMute = false
+    await refresh()
+    focusTable(`ch:${id}`, 'ch:firefox-default')
+  }
+
+  /** @param {string} id @param {string} who */
+  async function newCircuits (id, who) {
+    sayTable('')
+    const out = await send({ cmd: 'newCircuit', cookieStoreId: id })
+    if (out && out.ok) {
+      const at = Date.now()
+      ui.circ[id] = at
+      window.setTimeout(() => {
+        if (ui.circ[id] !== at) return
+        delete ui.circ[id]
+        renderContainers()
+      }, CIRCUITS_SAID_MS)
+    }
+    await refresh()
+    if (out && out.ok && snapshot) sayTable(fmt.circuitsAsked(who, snapshot.torPerSite))
+  }
+
   function renderContainers () {
     if (!snapshot) return
+    const st0 = snapshot
     const tbody = $('container-rows')
-    tbody.textContent = ''
+    const active = /** @type {HTMLElement | null} */ (document.activeElement)
+    const keep = active && $('overview-card').contains(active) ? active.dataset.k || '' : ''
     $('no-containers').hidden = identities.length > 0
+    const unknown = st0.damagedSince === 'start'
+    // "Not set" would be said of exits that are only not read yet
+    const starting = !st0.ready && !unknown
+    const blind = unknown || starting
+    const locked = Boolean(st0.damaged) || starting
 
     // the two built-in contexts first: the default one covers every tab
     // outside a container plus the extension's own requests, and private
     // windows are the one place traffic would otherwise always go direct
-    const rows = [
-      { cookieStoreId: 'firefox-default', name: 'No container', colorCode: '' },
-      { cookieStoreId: 'firefox-private', name: 'Private windows', colorCode: '' },
-      ...identities
-    ]
+    const rows = fmt.tableRows(identities, st0.containers, listed)
+    if (ui.stopAsk && !containerOf(ui.stopAsk)) ui.stopAsk = ''
     let primaryUsed = false
+    /** @type {HTMLElement[]} */
+    const out = []
     for (const ident of rows) {
-      const c = snapshot.containers[ident.cookieStoreId]
-      const tr = document.createElement('tr')
+      const id = ident.cookieStoreId
+      const who = ident.name
+      const c = blind ? undefined : containerOf(id)
+      const isPrivate = id === 'firefox-private'
+      const shut = isPrivate && !st0.privateAllowed
+      const port = providers.torPortOf(c, st0.torPorts)
+      const tr = h('tr')
 
-      const isPrivate = ident.cookieStoreId === 'firefox-private'
-      const nameCell = tr.insertCell()
-      const nameRow = document.createElement('div')
-      nameRow.className = 'row'
-      const swatch = document.createElement('span')
       // the container's own colour, drawn as a tab-style bar rather than a
       // circle: a small green dot beside a red health pill reads as a status
       // light and contradicts it
-      swatch.className = 'swatch'
+      const swatch = h('span', { class: `swatch${ident.colorCode ? '' : ' builtin'}` })
       if (ident.colorCode) swatch.style.background = ident.colorCode
-      else swatch.classList.add('builtin')
-      const name = document.createElement('span')
-      name.textContent = ident.name
-      nameRow.append(swatch, name)
-      nameCell.append(nameRow)
+      tr.append(h('td', null, h('div', { class: 'row' }, swatch, h('span', { text: who }), nameTag(id, who))))
 
-      const exitCell = tr.insertCell()
-      if (c) {
-        const tunnelExit = c.host === 'mullvad-direct'
-        const customExit = c.custom === true
-        const wrap = document.createElement('div')
-        wrap.className = 'exitcell'
-        const src = fmt.flagSrc(c.cc)
-        if (src) {
-          const img = document.createElement('img')
-          img.className = 'flag'
-          img.src = src
-          img.alt = ''
-          wrap.append(img)
-        }
-        const place = document.createElement('span')
-        place.className = 'place'
-        place.textContent = tunnelExit ? 'Tunnel exit' : customExit ? (c.label || 'Custom exit') : c.city
-        const host = document.createElement('span')
-        host.className = 'mono hostname'
-        host.textContent = tunnelExit ? c.ip : customExit ? `${c.ip}:${c.port}` : c.host
-        place.append(host)
-        wrap.append(place)
-        exitCell.append(wrap)
-      } else {
-        exitCell.textContent = 'Not set'
-      }
       // do not wipe an assignment the user made; the status cell covers it
-      if (isPrivate && !snapshot.privateAllowed && !c) exitCell.textContent = '—'
+      if (shut && !c) tr.append(h('td', { text: '—' }))
+      else if (unknown) tr.append(h('td', { text: fmt.DAMAGE.exit }))
+      else if (starting) tr.append(h('td', { text: '—' }))
+      else tr.append(c ? exitCell(c, port) : h('td', { text: 'Not set' }))
+      tr.append(blind ? h('td', { class: 'checkscell', text: '—' }) : checksCell(id, who, c, port, locked))
 
-      const statusCell = tr.insertCell()
       // the exit checks out, but another proxy tried to take a tab's route
-      const reroute = c && c.health === 'up' && Object.hasOwn(snapshot.rerouted || {}, ident.cookieStoreId)
-        ? snapshot.rerouted[ident.cookieStoreId]
-        : undefined
-      const pill = document.createElement('span')
-      pill.className = `pill ${reroute ? 'down' : fmt.healthClass(c && c.health)}`
-      pill.textContent = reroute ? fmt.REROUTED_PILL : fmt.healthLabel(c && c.health)
-      statusCell.append(pill)
+      const reroute = c && !shut && c.gate.open && Object.hasOwn(st0.rerouted || {}, id) ? st0.rerouted[id] : undefined
+      // An exit stored for windows Bulkhead may not run in can pass its
+      // check and still carries none of their traffic.
+      const st = shut && c
+        ? { ...fmt.status(undefined, { now: Date.now() }), look: 'down' }
+        : fmt.status(c, { now: Date.now(), takeover: reroute, port, perSite: st0.torPerSite })
+      const early = unknown ? { look: 'down', pill: fmt.DAMAGE.pill } : { look: 'unknown', pill: fmt.STARTING.pill }
+      const statusCell = h('td', null, blind && !shut ? pill(early) : pill(st))
+      if (c && !shut) {
+        statusCell.append(h('span', { class: 'sub', text: reroute
+          ? [
+              `Turn off the other proxy, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'} The exit is fine.`,
+              fmt.timeAgo(reroute.at, Date.now())
+            ].filter(Boolean).join(' · ')
+          : [st.short, st.line].filter(Boolean).join(' · ') }))
+        if (st.raw) statusCell.append(h('code', { class: 'sub', text: st.raw }))
+      }
+      if (shut) statusCell.append(h('span', { class: 'sub', text: 'Firefox hides private windows from extensions until you allow it.' }))
+      tr.append(statusCell)
+
+      const actions = h('div', { class: 'row rowacts' })
       if (c) {
-        const sub = document.createElement('span')
-        sub.className = 'sub'
-        const ago = fmt.timeAgo(reroute ? reroute.at : c.healthAt, Date.now())
-        const why = reroute
-          ? `Turn off the other proxy, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'} The server checks out.`
-          : c.health === 'up'
-            ? (c.exitIp ? `exit ${c.exitIp}` : '')
-            : fmt.explainDetail(c.healthDetail, c.custom)
-        sub.textContent = [why, ago].filter(Boolean).join(' · ')
-        statusCell.append(sub)
-        const raw = c.health === 'up' ? '' : fmt.rawDetail(c.healthDetail, c.custom)
-        if (raw) {
-          const code = document.createElement('code')
-          code.className = 'sub'
-          code.textContent = raw
-          statusCell.append(code)
+        if (!(c.provider === 'custom' && c.check === 'off') || st.retry) {
+          const word = st.retry || 'Re-check'
+          // busy and still focusable, since disabled would drop the focus to the page
+          actions.append(h('button', { type: 'button', dataK: `re:${id}`, ariaLabel: `${word} ${who}`, ariaDisabled: ui.busy[id] ? 'true' : null, text: word, onclick: async () => {
+            if (ui.busy[id]) return
+            ui.busy[id] = true
+            renderContainers()
+            await send({ cmd: 'probe', cookieStoreId: id })
+            delete ui.busy[id]
+            await refresh()
+          } }))
+        }
+        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, text: 'Change', onclick: () => openPicker(id) }))
+        if (port && port.found !== false) {
+          const words = fmt.circuitWords({ perSite: st0.torPerSite, scope: 'all', name: who, now: Date.now() })
+          actions.append(h('button', { type: 'button', class: 'quiet', dataK: `nc:${id}`, ariaLabel: words.name, title: words.tip, text: words.button, onclick: () => newCircuits(id, who) }))
+        }
+        if (!locked) {
+          actions.append(h('button', {
+            type: 'button',
+            class: 'quiet danger',
+            dataK: `st:${id}`,
+            dataPress: 'takes',
+            ariaLabel: `${fmt.REMOVE} for ${who}`,
+            ariaExpanded: st0.cookieNoteOff ? null : String(ui.stopAsk === id),
+            title: fmt.STOP_TIP,
+            text: fmt.REMOVE,
+            onclick: (/** @type {MouseEvent} */ e) => {
+              if (snapshot && snapshot.cookieNoteOff) return stop(id, false)
+              ui.stopAsk = ui.stopAsk === id ? '' : id
+              ui.stopMute = false
+              ui.askedAt = performance.now()
+              renderContainers()
+              if (ui.stopAsk) focusQuiet(() => inTable('leave-stay'), e.detail > 0)
+              else focusTable(`st:${id}`)
+            }
+          }))
         }
       }
-      if (isPrivate && !snapshot.privateAllowed) {
-        const why = document.createElement('span')
-        why.className = 'sub'
-        why.textContent = 'Firefox hides private windows from extensions until you allow it.'
-        statusCell.append(why)
-      }
-
-      const actions = tr.insertCell()
-      const actionRow = document.createElement('div')
-      actionRow.className = 'row'
-      if (c) {
-        const check = document.createElement('button')
-        check.textContent = 'Re-check'
-        check.addEventListener('click', async () => {
-          check.style.minWidth = `${check.offsetWidth}px`
-          check.disabled = true
-          check.textContent = '…'
-          await browser.runtime.sendMessage({ cmd: 'probe', cookieStoreId: ident.cookieStoreId })
-          await refresh()
-        })
-        const change = document.createElement('button')
-        change.textContent = 'Change'
-        change.addEventListener('click', () => openPicker(ident.cookieStoreId))
-        const stop = document.createElement('button')
-        stop.className = 'quiet danger'
-        stop.textContent = ident.colorCode ? 'Stop proxying' : 'Use direct'
-        stop.title = 'Remove this exit. Traffic here then goes over your ordinary connection.'
-        stop.addEventListener('click', async () => {
-          stop.disabled = true
-          await browser.runtime.sendMessage({ cmd: 'unassign', cookieStoreId: ident.cookieStoreId })
-          await refresh()
-        })
-        actionRow.append(check, change, stop)
-      } else if (isPrivate && !snapshot.privateAllowed) {
+      if (shut) {
         // extensions cannot open about:addons, so hand over the address
-        const copy = document.createElement('button')
-        copy.textContent = 'Copy about:addons'
-        copy.addEventListener('click', async () => {
+        const copy = h('button', { type: 'button', dataK: 'copy-addons', text: 'Copy about:addons', onclick: async () => {
           await navigator.clipboard.writeText('about:addons')
           copy.textContent = 'Copied. Paste in a new tab'
           setTimeout(() => {
             copy.textContent = 'Copy about:addons'
           }, 4000)
-        })
-        actionRow.append(copy)
-      } else {
-        const add = document.createElement('button')
+        } })
+        actions.append(copy)
+      } else if (!c && !locked) {
         // one primary action per page, and not while the setup gate is open
-        const ready = snapshot.prefsAck && !snapshot.dohActive
-        add.className = ready && !primaryUsed ? 'primary' : ''
+        const ready = st0.prefsAck && !st0.dohActive
+        actions.append(h('button', { type: 'button', class: ready && !primaryUsed ? 'primary' : '', dataK: `ch:${id}`, ariaLabel: `Choose exit for ${who}`, text: 'Choose exit…', onclick: () => openPicker(id) }))
         if (ready) primaryUsed = true
-        add.textContent = 'Choose server…'
-        add.addEventListener('click', () => openPicker(ident.cookieStoreId))
-        actionRow.append(add)
       }
-      actions.append(actionRow)
-      tbody.append(tr)
+      tr.append(h('td', null, actions))
+      out.push(tr)
+
+      if (c && port && Object.hasOwn(ui.circ, id)) {
+        out.push(h('tr', { class: 'askrow' }, h('td', { colSpan: 5 }, h('span', { class: 'sub', text: fmt.circuitsAsked(who, st0.torPerSite) }))))
+      }
+      if (c && !locked && ui.stopAsk === id) {
+        const w = fmt.stopWords(id, who, c, false, ident.gone === true)
+        out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner warn', role: 'group', ariaLabel: w.group },
+          h('span', { class: 'grow', text: w.text }),
+          ident.gone
+            ? null
+            : muteBox('leave-mute-row', ui.stopMute, (on) => {
+                ui.stopMute = on
+              }, fmt.MUTE),
+          h('button', { type: 'button', class: 'danger', dataK: 'leave-go', dataPress: 'takes', ariaLabel: w.name, text: w.go, onclick: (/** @type {MouseEvent} */ e) => {
+            if (!fmt.bounced(e.detail, ui.askedAt, performance.now())) stop(id, ui.stopMute)
+          } }),
+          h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: w.stay, onclick: () => {
+            ui.stopAsk = ''
+            ui.stopMute = false
+            renderContainers()
+            focusTable(`st:${id}`)
+          } })))))
+      }
+    }
+    redraw(tbody, out)
+
+    const legend = h('details', { class: 'legend', open: ui.legend, ontoggle: (/** @type {Event} */ e) => {
+      const box = /** @type {HTMLDetailsElement} */ (e.target)
+      if (box.isConnected) ui.legend = box.open
+    } },
+    h('summary', { class: 'sub', dataK: 'legend', text: 'What the status words mean' }),
+    h('dl', { class: 'sub' }, fmt.LEGEND.filter(e => st0.torEnabled || !e.tor).map(e => [h('dt', null, pill({ look: e.look, pill: e.pill })), h('dd', { text: e.text })])))
+    const foot = $('overview-foot')
+    // left where it is while nothing in it changed, focus and all
+    if (!foot.firstElementChild || !foot.firstElementChild.isEqualNode(legend)) foot.replaceChildren(legend)
+
+    const job = st0.recheckAll
+    const all = $('recheck-all')
+    const note = job && job.i > 0
+      ? `Checking ${(rows.find(r => r.cookieStoreId === job.id) || { name: contextName(job.id) }).name}, ${job.i} of ${job.n}`
+      : 'checks run one at a time'
+    if ($('recheck-note').textContent !== note) $('recheck-note').textContent = note
+    $('recheck-note').hidden = blind
+    all.hidden = blind
+    if (job) all.setAttribute('aria-disabled', 'true')
+    else all.removeAttribute('aria-disabled')
+
+    const down = fmt.mullvadAllDown(st0.containers) ? fmt.ALL_MULLVAD_DOWN : ''
+    const wait = starting ? [fmt.STARTING.text, st0.hydrateError ? fmt.STARTING.failed(st0.hydrateError) : ''].filter(Boolean).join(' ') : ''
+    const banner = $('mullvad-down')
+    if (banner.textContent !== (wait || down)) {
+      banner.replaceChildren(...(wait ? [h('div', { class: 'banner warn', text: wait })] : down ? [h('div', { class: 'banner danger' }, h('strong', { text: down }))] : []))
+    }
+
+    if (keep && !$('overview-card').contains(document.activeElement)) {
+      focusTable(keep, ...(keep.startsWith('re:') ? [`ch:${keep.slice(3)}`] : []))
     }
   }
 
-  $('recheck-all').addEventListener('click', async () => {
-    const btn = /** @type {HTMLButtonElement} */ ($('recheck-all'))
-    btn.disabled = true
-    await browser.runtime.sendMessage({ cmd: 'probeAll' })
-    btn.disabled = false
-    await refresh()
+  $('recheck-all').addEventListener('click', () => {
+    if (!snapshot || snapshot.recheckAll) return
+    send({ cmd: 'probeAll' }).then(() => refresh()).catch(refreshFailed)
+    refresh().catch(refreshFailed)
   })
 
   // -- picker dialog
 
   const dialog = /** @type {HTMLDialogElement} */ ($('picker-dialog'))
+  /** @type {{ el: HTMLElement, open(): void, update(): void, close(): void } | null} */
+  let picker = null
+  let pickingFor = ''
+  let landAt = ''
   $('picker-close').addEventListener('click', () => dialog.close())
-  // ~600 rows and the relay list behind them would otherwise sit in the
-  // closed dialog until the next time it opens.
-  dialog.addEventListener('close', () => {
+  // what the dialog changed is drawn now, without waiting for the timer
+  dialog.addEventListener('close', async () => {
+    parts.uncovered()
+    if (picker) picker.close()
+    picker = null
     $('picker-mount').textContent = ''
+    $('picker-said').textContent = ''
+    const id = pickingFor
+    const at = landAt
+    pickingFor = ''
+    landAt = ''
+    await refresh().catch(refreshFailed)
+    if (at) providerCards.land(at)
+    else if (id && (document.activeElement === document.body || !document.activeElement)) focusTable(`ch:${id}`)
   })
 
   /** @param {string} cookieStoreId */
-  async function openPicker (cookieStoreId) {
-    if (!snapshot) return
+  function openPicker (cookieStoreId) {
+    if (!snapshot || snapshot.damaged) return
     const ident = identities.find(i => i.cookieStoreId === cookieStoreId)
-    $('picker-title').textContent = ident
-      ? `Exit for ${ident.name}`
-      : cookieStoreId === 'firefox-default'
-        ? 'Exit for No container'
-        : cookieStoreId === 'firefox-private' ? 'Exit for Private windows' : 'Choose exit'
-    const mount = $('picker-mount')
-    const errBox = $('picker-error')
-    errBox.textContent = ''
-    mount.textContent = 'Loading server list…'
-    dialog.showModal()
-
-    const res = await browser.runtime.sendMessage({ cmd: 'getRelays' }).catch(e => ({ error: String(e) }))
-    mount.textContent = ''
-    if (!res.relays) {
-      // Custom exits do not come from that list and do not need the tunnel,
-      // so the picker still has something to offer -- returning here would
-      // put the one thing that still works behind the one thing that failed.
-      showPickerError('Could not load the Mullvad server list. Check the Mullvad app is connected. Custom exits are still listed below.')
-    }
-
-    const current = snapshot.containers[cookieStoreId]
-    const picker = createPicker({
-      relays: res.relays || [],
-      customExits: snapshot.customExits,
-      recents: snapshot.recents,
-      favorites: snapshot.favorites,
-      currentHost: current ? current.host : '',
-      assigned: fmt.usedBy(relaylib.assignedElsewhere(snapshot.containers, cookieStoreId), snapshot.names),
-      onFavorite: (host, on) => {
-        browser.runtime.sendMessage({ cmd: 'favorite', host, on })
+    if (picker) picker.close()
+    pickingFor = cookieStoreId
+    const made = createProviderPicker({
+      where: 'dialog',
+      store: cookieStoreId,
+      name: ident ? ident.name : contextName(cookieStoreId),
+      snapshot: () => /** @type {StateSnapshot} */ (snapshot),
+      loadRelays: () => browser.runtime.sendMessage({ cmd: 'getRelays' }),
+      send,
+      refresh: () => refresh().catch(refreshFailed),
+      webrtcOn: () => hardening ? hardening.webRTC.on === true : undefined,
+      head: (title, now) => {
+        $('picker-title').textContent = title
+        $('picker-now').textContent = now
       },
-      onPick: async (host) => {
-        errBox.textContent = ''
-        const out = await browser.runtime.sendMessage({ cmd: 'assign', cookieStoreId, host })
-        if (!out.ok) {
-          showPickerError(out.error || 'Assignment failed.')
-          return
-        }
+      say: (text) => {
+        if ($('picker-said').textContent !== text) $('picker-said').textContent = text
+      },
+      done: () => dialog.close(),
+      close: () => dialog.close(),
+      toSettings: (at) => {
+        landAt = at
         dialog.close()
-        await refresh()
       }
     })
-    mount.append(picker.el)
-    picker.focus()
-  }
-
-  /** @param {string} text */
-  function showPickerError (text) {
-    const errBox = $('picker-error')
-    errBox.textContent = ''
-    const err = document.createElement('div')
-    err.className = 'banner danger'
-    err.textContent = text
-    errBox.append(err)
+    picker = made
+    $('picker-mount').replaceChildren(made.el)
+    dialog.showModal()
+    made.open()
   }
 
   // -- protection
 
   $('strict').addEventListener('change', async (e) => {
     const on = /** @type {HTMLInputElement} */ (e.target).checked
-    await browser.runtime.sendMessage({ cmd: 'setStrict', on })
+    await send({ cmd: 'setStrict', on })
   })
 
   $('allow-local').addEventListener('change', async (e) => {
     const on = /** @type {HTMLInputElement} */ (e.target).checked
-    await browser.runtime.sendMessage({ cmd: 'setAllowLocal', on })
+    await send({ cmd: 'setAllowLocal', on })
   })
 
   let hardeningShown = ''
+  /** @type {any} */
+  let hardening = null
   // clicks on the two switches still being applied
   let hardeningBusy = 0
   const STATE_MARKS = { warn: '! ', bad: '✗ ', off: '' }
@@ -493,19 +706,42 @@
     line.append(mark, subject, document.createTextNode(s.text))
   }
 
-  /** @param {any} h */
-  function drawHardening (h) {
-    const key = JSON.stringify(h)
+  // the background holds the settings and refuses a switch that goes off,
+  // and this only shows it
+  /** @param {string} id @param {HTMLInputElement} box @param {string} describedBy @param {'webrtc' | 'prefetch'} which @param {boolean} held @param {{ names: string[], stored: boolean, gone: boolean }} by */
+  function drawLock (id, box, describedBy, which, held, by) {
+    const line = $(id)
+    line.hidden = !held
+    line.textContent = ''
+    box.setAttribute('aria-describedby', held ? `${id} ${describedBy}` : describedBy)
+    if (!held) return
+    const [lead, why] = fmt.lockWords(which, by)
+    line.append(h('strong', { text: lead }), why)
+  }
+
+  /** @param {any} hd */
+  function drawHardening (hd) {
+    const key = JSON.stringify(hd)
     if (key === hardeningShown || hardeningBusy) return
     hardeningShown = key
+    hardening = hd
+    /** @param {unknown} list */
+    const names = list => Array.isArray(list) ? list.filter(n => typeof n === 'string').map(n => fmt.shown(n)) : []
+    const onTor = names(hd.webRTC.lockedBy)
+    const kinds = hd.heldBy && typeof hd.heldBy === 'object' ? hd.heldBy : {}
+    const by = { names: names(kinds.names), stored: kinds.stored === true, gone: kinds.gone === true }
     // nothing to show until settings are read
     const limit = /** @type {HTMLInputElement} */ ($('limit-webrtc'))
-    limit.checked = h.webRTC.on
-    limit.disabled = !h.ready
-    drawState('webrtc-state', 'Block WebRTC leaks', h.ready ? fmt.webrtcState(h.webRTC) : null)
+    limit.checked = hd.webRTC.on
+    limit.disabled = !hd.ready || onTor.length > 0
+    drawLock('webrtc-lock', limit, 'webrtc-state limit-webrtc-text', 'webrtc', onTor.length > 0, by)
+    drawState('webrtc-state', 'Block WebRTC leaks', hd.ready ? fmt.webrtcState(hd.webRTC) : null)
+    const held = names(hd.prediction.lockedBy)
     const box = /** @type {HTMLInputElement} */ ($('harden'))
-    box.checked = h.enabled
-    drawState('harden-state', 'Block prefetching', fmt.prefetchState({ ...h.prediction, on: h.enabled }))
+    box.checked = hd.enabled || held.length > 0
+    box.disabled = held.length > 0
+    drawLock('harden-lock', box, 'harden-state harden-text', 'prefetch', held.length > 0, by)
+    drawState('harden-state', 'Block prefetching', fmt.prefetchState({ ...hd.prediction, on: hd.enabled || held.length > 0 }))
   }
 
   /** @param {HTMLInputElement} box @param {string} cmd */
@@ -513,177 +749,50 @@
     hardeningBusy++
     box.disabled = true
     // the reply carries the new settings
-    const h = await browser.runtime.sendMessage({ cmd, on: box.checked }).catch(() => null)
+    const hd = await send({ cmd, on: box.checked })
     box.disabled = false
     hardeningBusy--
     hardeningShown = ''
     // the other switch's reply is newer, wait for it
     if (hardeningBusy) return
-    if (h && h.webRTC) drawHardening(h)
+    if (hd && hd.webRTC) drawHardening(hd)
     else renderHardening().catch(refreshFailed)
   }
 
   $('harden').addEventListener('change', e => applySwitch(/** @type {HTMLInputElement} */ (e.target), 'setHardening'))
   $('limit-webrtc').addEventListener('change', e => applySwitch(/** @type {HTMLInputElement} */ (e.target), 'setLimitWebRTC'))
 
-  // -- server list & activity
-
-  function renderRelayMeta () {
-    if (!snapshot) return
-    const { count, ts } = snapshot.relays
-    const age = fmt.timeAgo(ts, Date.now())
-    // nbsp so a wrapped line doesn't start with a dot
-    $('relay-meta').textContent = ts || count
-      ? [`${count} active servers`, 'via public API', age && `updated ${age}`].filter(Boolean).join('\u00a0· ')
-      : 'Not fetched yet. Loads when you choose a server.'
-
-    const notices = $('relay-notices')
-    notices.textContent = ''
-    for (const text of snapshot.relays.notices) {
-      const b = document.createElement('div')
-      b.className = 'banner'
-      const from = document.createElement('strong')
-      from.textContent = 'From Mullvad:'
-      b.append(from, ` “${text}”`)
-      notices.append(b)
-    }
+  function renderCards () {
+    if (snapshot) providerCards.render(snapshot)
   }
 
-  $('refresh-relays').addEventListener('click', async () => {
-    const btn = /** @type {HTMLButtonElement} */ ($('refresh-relays'))
-    btn.style.minWidth = `${btn.offsetWidth}px`
-    btn.disabled = true
-    btn.textContent = 'Refreshing…'
-    await browser.runtime.sendMessage({ cmd: 'getRelays', force: true }).catch(() => null)
-    btn.disabled = false
-    btn.textContent = 'Refresh'
-    await refresh()
+  providerCards.init({
+    mount: $('providers'),
+    said: $('cards-said'),
+    send,
+    refresh: () => refresh().catch(refreshFailed),
+    nameOf: (id) => {
+      const ident = identities.find(i => i.cookieStoreId === id)
+      return ident ? ident.name : contextName(id)
+    }
   })
 
-  // -- custom exits
-
-  /** @param {string} id @returns {HTMLInputElement} */
-  const input = id => /** @type {HTMLInputElement} */ ($(id))
-
-  // '' means the form is adding; an id means it is editing that exit.
-  let editingCustom = ''
-
-  function renderCustom () {
-    if (!snapshot) return
-    const box = $('custom-list')
-    box.textContent = ''
-    for (const e of snapshot.customExits) {
-      const row = document.createElement('div')
-      row.className = 'custom-exit'
-      const name = document.createElement('strong')
-      name.textContent = e.label
-      const addr = document.createElement('code')
-      addr.className = 'sub addr'
-      addr.textContent = `${e.host}:${e.port}${e.username ? ' · credentials' : ''}`
-      const grow = document.createElement('span')
-      grow.className = 'grow'
-      const edit = document.createElement('button')
-      edit.className = 'quiet'
-      edit.textContent = 'Edit'
-      edit.addEventListener('click', () => {
-        $('custom-error').textContent = ''
-        editingCustom = e.id
-        input('cx-label').value = e.label
-        input('cx-host').value = e.host
-        input('cx-port').value = String(e.port)
-        input('cx-user').value = e.username
-        // The stored password never comes back from the background page, so
-        // the box starts empty and an empty box means "leave it as it is".
-        input('cx-pass').value = ''
-        input('cx-pass').placeholder = e.username ? 'Password (unchanged)' : 'Password'
-        $('cx-save').textContent = 'Save'
-        $('cx-cancel').hidden = false
-        input('cx-label').focus()
-      })
-      const del = document.createElement('button')
-      del.className = 'quiet danger'
-      del.textContent = 'Delete'
-      del.addEventListener('click', async () => {
-        $('custom-error').textContent = ''
-        del.disabled = true
-        const out = await browser.runtime.sendMessage({ cmd: 'customDelete', id: e.id })
-        if (!out.ok) showCustomError(out.error || 'Could not delete this exit.')
-        await refresh()
-      })
-      row.append(name, addr, grow, edit, del)
-      box.append(row)
-    }
+  async function land () {
+    const out = await browser.runtime.sendMessage({ cmd: 'takeSettingsTarget' }).catch(() => null)
+    if (out && typeof out.at === 'string' && out.at) providerCards.land(out.at)
   }
-
-  function resetCustomForm () {
-    editingCustom = ''
-    for (const id of ['cx-label', 'cx-host', 'cx-port', 'cx-user', 'cx-pass']) input(id).value = ''
-    input('cx-pass').placeholder = 'Password'
-    $('cx-save').textContent = 'Add'
-    $('cx-cancel').hidden = true
-  }
-
-  /** @param {string} text */
-  function showCustomError (text) {
-    const box = $('custom-error')
-    box.textContent = ''
-    const err = document.createElement('div')
-    err.className = 'banner danger'
-    err.textContent = text
-    box.append(err)
-  }
-
-  $('cx-cancel').addEventListener('click', resetCustomForm)
-
-  $('custom-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault()
-    $('custom-error').textContent = ''
-    const save = /** @type {HTMLButtonElement} */ ($('cx-save'))
-    // a second submit while the first is in flight adds the exit twice
-    if (save.disabled) return
-    const label = save.textContent
-    save.style.minWidth = `${save.offsetWidth}px`
-    save.disabled = true
-    save.textContent = 'Saving…'
-    try {
-      const out = await browser.runtime.sendMessage({
-        cmd: 'customSave',
-        exit: {
-          id: editingCustom || undefined,
-          label: input('cx-label').value.trim(),
-          host: input('cx-host').value.trim(),
-          // valueAsNumber, not parseInt: the field accepts 1e3, and parseInt
-          // would quietly save that as port 1
-          port: input('cx-port').valueAsNumber,
-          username: input('cx-user').value,
-          password: input('cx-pass').value
-        }
-      })
-      if (!out.ok) {
-        showCustomError(out.error || 'Could not save this exit.')
-        save.textContent = label
-        return
-      }
-      // puts the label back to Add, along with the rest of the form
-      resetCustomForm()
-    } finally {
-      save.disabled = false
-    }
-    await refresh()
-  })
 
   // This is where the extension shows its work, so it gets the same
   // treatment as the tables above it rather than a console dump.
   function renderLog () {
     if (!snapshot) return
     const el = $('block-log')
-    el.textContent = ''
     const names = new Map(identities.map(i => [i.cookieStoreId, i.name]))
     names.set('firefox-default', 'No container')
     names.set('firefox-private', 'Private windows')
 
     if (!snapshot.blockLog.length) {
-      el.textContent = 'Nothing blocked yet.'
+      if (el.textContent !== 'Nothing blocked yet.') el.textContent = 'Nothing blocked yet.'
       el.className = 'sub'
       return
     }
@@ -708,11 +817,11 @@
       urlCell.textContent = b.url
       urlCell.title = b.url
     }
-    el.append(table)
+    if (!el.firstElementChild || !el.firstElementChild.isEqualNode(table)) el.replaceChildren(table)
   }
 
   $('clear-log').addEventListener('click', async () => {
-    await browser.runtime.sendMessage({ cmd: 'clearBlockLog' })
+    await send({ cmd: 'clearBlockLog' })
     await refresh()
   })
 
@@ -728,13 +837,16 @@
     b.setAttribute('role', 'alert')
     b.textContent = `Bulkhead could not read its own settings: ${e instanceof Error ? e.message : String(e)}`
     box.append(b)
+    $('container-rows').replaceChildren()
   }
 
-  refresh().catch(refreshFailed)
+  const drawn = refresh().then(land).catch(refreshFailed)
+  browser.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.cmd === 'settingsTarget') drawn.then(land)
+  })
   browser.runtime.sendMessage({ cmd: 'settingsOpened' })
     .then(() => dialog.open ? undefined : refresh())
     .catch(() => null)
-  setInterval(() => {
-    if (!dialog.open) refresh().catch(refreshFailed)
-  }, 5000)
+  // also behind the open dialog, where a status left standing would read as current
+  setInterval(() => refresh().catch(refreshFailed), 5000)
 })()

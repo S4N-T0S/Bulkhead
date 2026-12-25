@@ -1,6 +1,6 @@
 {
   "name": "bulkhead",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "description": "A separate proxy exit for each Firefox container: a Mullvad server, your own Tor or a SOCKS5 proxy. If the exit fails, that container is blocked.",
   "author": "S4N-T0S (https://github.com/S4N-T0S)",
   "license": "GPL-3.0-only",

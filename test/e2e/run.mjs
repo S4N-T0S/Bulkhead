@@ -29,7 +29,7 @@ const REDIRECTOR = 'redirect.bulkhead.example'
 // the local exit carries them to the canary
 const PRECONNECT = 'preconnect.bulkhead.example'
 const TAIL_NAMES = ['tail-window', 'tail-moved', 'tail-load', 'tail-strip', 'tail-ws', 'tail-over', 'tail-other', 'tail-img', 'tail-frame', 'tail-bad']
-const PRECONNECTS = ['update', 'create', 'page', 'reader', ...TAIL_NAMES].map(name => `${name}.${PRECONNECT}`)
+const PRECONNECTS = ['update', 'create', 'page', 'reader', 'removed', ...TAIL_NAMES].map(name => `${name}.${PRECONNECT}`)
 
 const firefox = await firefoxBinary()
 const tunnel = await detectTunnel()
@@ -85,11 +85,27 @@ const canary = createServer((req, res) => {
       if (location.hash) act()
     </script>`)
   }
+  if (req.url === '/removed-page') {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    return res.end(`<!doctype html><script>
+      let n = 0
+      setInterval(() => fetch('/?bulkhead-removed-tick=' + n++).catch(() => null), 250)
+      onhashchange = () => fetch('/removed-slow', { keepalive: true }).catch(() => null)
+    </script>`)
+  }
+  if (req.url === '/removed-slow') {
+    setTimeout(() => {
+      res.writeHead(302, { location: '/?bulkhead-removed-hop' })
+      res.end()
+    }, 3000)
+    return
+  }
   res.writeHead(200, { 'content-type': 'text/plain' })
   // the selftest's levers on the listeners below
   if (req.url === '/kill-exit') exit.kill()
   if (req.url === '/foreign-hits') return res.end(JSON.stringify(foreignHits))
   if (req.url === '/tail-hits') return res.end(JSON.stringify(canaryHits.filter(u => u.includes('bulkhead-tail'))))
+  if (req.url === '/removed') return res.end(JSON.stringify({ ticks: canaryHits.filter(u => u.includes('bulkhead-removed-tick')).length, slow: canaryHits.includes('/removed-slow'), hop: canaryHits.some(u => u.includes('bulkhead-removed-hop')), nav: canaryHits.some(u => u.includes('bulkhead-removed-nav')), direct: leakConnections }))
   if (req.url === '/preconnects') return res.end(JSON.stringify({ direct: leakConnections, pages: canaryHits.filter(u => u.includes('bulkhead-preconnect')).length, page: canaryHits.includes('/preconnect-page') }))
   res.end('ok')
 })
@@ -246,7 +262,8 @@ function evaluate () {
     '[test] K released passed=true flagged=false',
     '[test] L fallback carried=0 completed=false health=down',
     '[test] L recheck soon=true',
-    '[test] K flood kept=true swept=true',
+    '[test] S removed open=true ticked=true slow=true late=0 hop=false nav=false direct=0 blocked=no-proxy stored=false listed=false',
+    '[test] K flood ids=true kept=true swept=true dropped=true stopped=not-ready completed=false',
     '[test] M tracker early=true completed=false logged=false flagged=false ws=NS_ERROR_ABORT',
     '[test] N preconnect direct=0 pages=2 page=true',
     '[test] R reader direct=0 seen=true',

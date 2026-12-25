@@ -55,6 +55,8 @@ interface GateRequest {
   routed?: boolean
   /** When it routed this hop, on timeStamp's clock; Infinity if it has not yet */
   routedAt?: number
+  /** It is older than notes the router dropped before their gates ran, so what it was given is not known */
+  unrouted?: boolean
   timeStamp?: number
   /** For a live probe, the container it is checking */
   probeFor?: string
@@ -68,6 +70,8 @@ interface KillswitchState {
   allowLocal?: boolean
   limitWebRTC?: boolean
   containers: Record<string, ContainerConfig>
+  /** Ids of containers Firefox reported removed in this session. Each is judged as an exit nothing can route */
+  removed?: Set<string>
   probeTokens: Set<string>
 }
 
@@ -108,6 +112,7 @@ interface BlockEntry {
 
 // decide.js
 declare function decide(state: KillswitchState, req: GateRequest): Verdict
+declare function configOf(state: KillswitchState, id: string): ContainerConfig | undefined
 declare function refusesRoute(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
 declare function refusesPreconnect(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
 declare function limitsWebRTC(state: KillswitchState): boolean | null

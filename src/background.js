@@ -3,7 +3,7 @@
 // re-implement one; this file's job is state, I/O, health and what the user
 // sees. relays.js owns the relay-list logic.
 
-/* global decide, refusesRoute, limitsWebRTC, refusesPreview, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, PROBE_URL, relaylib, fmt */
+/* global decide, configOf, refusesRoute, limitsWebRTC, refusesPreview, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, PROBE_URL, relaylib, fmt */
 
 // How long Firefox ignores this proxy after it fails -- a blacklist
 // duration, not a grace period (nsIProtocolProxyService: "the length of time
@@ -71,8 +71,15 @@ const state = {
   allowLocal: false,
   limitWebRTC: true,
   containers: Object.create(null),
+  removed: new Set(),
   probeTokens: new Set()
 }
+
+const removed = /** @type {Set<string>} */ (state.removed)
+// the two contexts that are no container never match, so neither can be taken for removed
+const CONTAINER_ID = /^firefox-container-\d{1,15}$/
+// past this many a removal is left alone and its assignment stays in force
+const REMOVED_MAX = 1000
 
 /** @type {Map<string, string>} */
 const probeTargets = new Map()
@@ -153,6 +160,13 @@ async function hydrate () {
     // everything else starts at 'unknown', which blocks until proven up.
     // Health is never persisted: a restarted browser trusts nothing.
     const { containers, stale } = relaylib.mergeAssignments(state.containers, s.containers || {})
+    // a removed container's assignment can still be stored, and is not taken up again
+    for (const id of removed) {
+      if (!(id in containers)) continue
+      delete containers[id]
+      if (stale.includes(id)) stale.splice(stale.indexOf(id), 1)
+      unassign(id, true).catch(() => null)
+    }
     const wasInert = !Object.keys(state.containers).length
     state.containers = containers
     // The timer leaves it alone while nothing is assigned, so it can be far back.
@@ -304,8 +318,11 @@ function route (d, note = true) {
   // callback carries a code. Anywhere else another proxy on loopback is not
   // Bulkhead's call.
   const id = d.cookieStoreId
-  const c = id ? state.containers[id] : undefined
+  const c = id ? configOf(state, id) : undefined
   if (state.allowLocal && isLoopbackUrl(d.url)) return c ? null : { type: 'direct' }
+  // direct would be the leak here, and reader view, the PDF viewer and
+  // Firefox's own requests never reach the gate
+  if (id && removed.has(id)) return [UNROUTABLE, null]
   // Same validity test the gate uses. If these two ever disagree, a config
   // the gate allows can produce an invalid ProxyInfo, and Firefox answers
   // that with a direct connection.
@@ -404,28 +421,56 @@ function moveTail () {
 }
 
 // Requests the router gave an exit, for the gate's route check (see
-// decide.js); the ids are the ones webRequest sees. The value is when the
-// current hop was routed, Infinity while it has no route of its own yet. Kept
-// until the request ends, not for a fixed time: an entry gone before its gate
-// would let a stripped request through. The cap is only for ids that never end.
-/** @type {Map<string, number>} */
+// decide.js). `at` is Infinity while the hop has no route of its own. A
+// later proxy listener can hold a request, so its gate can come any time.
+/** @type {Map<string, { at: number, gated: boolean }>} */
 const routedAt = new Map()
-const ROUTED_CAP = 20000
-const ROUTED_MAX_AGE_MS = 5 * 60 * 1000
-let routedSweepAt = ROUTED_CAP
+
+// Many requests are routed and never reach the gate or end, so waiting
+// notes are dropped. A dropped note must not read as "the router was not
+// asked", or a later listener could hold a request until its note has gone
+// and send it out bare. So the highest id dropped is remembered, and a
+// request with no proxy, no note and an id not above it is stopped.
+//
+// A load from cache alone is first seen at the gate, so its id is among the
+// newest and it passes. e2e case K flood fails first if ids stop rising.
+const NOTES_MAX = 40000
+const NOTES_KEEP = 20000
+let notesFloor = 0
+
+/** @param {unknown} requestId @returns {number} */
+function idNumber (requestId) {
+  const n = typeof requestId === 'string' && /^\d+$/.test(requestId) ? Number(requestId) : NaN
+  return Number.isSafeInteger(n) ? n : NaN
+}
 
 /** @param {string} requestId @param {number} at */
 function noteRouted (requestId, at) {
   routedAt.delete(requestId)
-  routedAt.set(requestId, at)
-  if (routedAt.size <= routedSweepAt) return
-  // A page can get far more than the cap routed before the first gate runs,
-  // so a route still waiting for its gate stays until no gate can be coming.
-  const stale = Date.now() - ROUTED_MAX_AGE_MS
-  for (const [id, stamp] of routedAt) {
-    if (stamp === Infinity || stamp < stale) routedAt.delete(id)
+  routedAt.set(requestId, { at, gated: false })
+  if (routedAt.size > NOTES_MAX) sweepNotes(routedAt)
+}
+
+// Notes whose gate has run go first and raise nothing, or the number would
+// sit at the newest requests and stop loads from cache that must pass.
+// Then the lowest ids go, by id and not by age, since a redirect notes an
+// old id anew. An id that is no number sets it to Infinity.
+/** @param {Map<string, { gated: boolean }>} notes */
+function sweepNotes (notes) {
+  for (const [id, n] of notes) {
+    if (n.gated) notes.delete(id)
   }
-  routedSweepAt = Math.max(ROUTED_CAP, routedAt.size * 2)
+  const over = notes.size - NOTES_KEEP
+  if (over <= 0) return
+  const waiting = Array.from(notes.keys(), (id) => {
+    const n = idNumber(id)
+    return { id, n: Number.isNaN(n) ? -1 : n }
+  })
+  waiting.sort((a, b) => a.n - b.n)
+  for (const { id, n } of waiting.slice(0, over)) {
+    notesFloor = Math.max(notesFloor, n < 0 ? Infinity : n)
+    notes.delete(id)
+  }
 }
 
 browser.webRequest.onCompleted.addListener(d => routedAt.delete(d.requestId), { urls: ['<all_urls>'] })
@@ -480,12 +525,17 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
     const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
     probeRoute.set(/** @type {string} */ (token), via && via.type !== 'direct' ? { host: via.host, port: via.port } : null)
   }
+  const hop = routedAt.get(d.requestId)
+  // No note, and notes up to this id were dropped before their gates. Written
+  // so that an id that is no number is never above the number.
+  const forgotten = hop === undefined && notesFloor > 0 && !(idNumber(d.requestId) > notesFloor)
   let out
   try {
     out = decide(state, {
       ...d,
-      routed: routedAt.has(d.requestId),
-      routedAt: routedAt.get(d.requestId),
+      routed: hop !== undefined,
+      routedAt: hop && hop.at,
+      unrouted: forgotten,
       probeFor: probing ? probeTargets.get(/** @type {string} */ (token)) : undefined
     })
   } catch (e) {
@@ -495,7 +545,10 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   }
   // A route covers one hop. A redirect can only follow this answer and gets
   // its own router call, so no proxy ahead of that call is not a strip.
-  if (routedAt.has(d.requestId)) routedAt.set(d.requestId, Infinity)
+  if (hop) {
+    hop.at = Infinity
+    hop.gated = true
+  }
   if (out.verdict === 'allow') {
     // A page's preconnects follow its response, so this goes ahead of them.
     if (d.type === 'main_frame' && out.reason === R.OK && Date.now() - tailMovedAt >= TAIL_OVERLAP_MS) moveTail()
@@ -668,8 +721,9 @@ function errorProbe (id) {
   probe(id)
 }
 
-/** @param {string} id */
-async function probe (id) {
+/** @param {string} id @param {{ second?: object }} [opts] */
+async function probe (id, opts) {
+  const second = opts && opts.second
   const c = state.containers[id]
   if (!usableProxy(c)) return
   // The fingerprint of what is being probed. Re-probing the same config
@@ -714,7 +768,7 @@ async function probe (id) {
       // the plainest sense, so it gets the state whose label and advice
       // already fit: wrong exit, pick another. First time through it gets the
       // recheck instead, and 'unknown' blocks while the retry settles it.
-      if (recheck(id, key, startedAt, 'The last check bypassed this server. Checking again.')) return
+      if (recheck(id, key, startedAt, 'The last check bypassed this server. Checking again.', second)) return
       delete renamed[id]
       markHealth(id, via ? 'misrouted' : 'down', via
         ? 'A different server carried the check.'
@@ -756,7 +810,7 @@ async function probe (id) {
       // Answered, but from the wrong exit -- a failure either way, once it
       // repeats. A rename is worth reporting differently from traffic going
       // astray.
-      if (recheck(id, key, startedAt, 'The last check came out at a different server. Checking again.')) return
+      if (recheck(id, key, startedAt, 'The last check came out at a different server. Checking again.', second)) return
       const became = relaylib.renamedTo(c, j.mullvad_exit_ip_hostname, relayMemo.relays)
       renamed[id] = became ? became.host : ''
       markHealth(id, 'misrouted', `expected ${c.socksHost}, got ${j.mullvad_exit_ip_hostname}`)
@@ -801,13 +855,17 @@ async function probe (id) {
 // container can be probed again at any moment -- a popup click, a stale
 // timer -- and a probe that began inside the window would otherwise convict
 // on the same moment the park was for.
-/** @param {string} id @param {string} key @param {number} startedAt @param {string} detail @returns {boolean} */
-function recheck (id, key, startedAt, detail) {
+//
+// The probe this park's own timer starts is the second look by the marker
+// it carries, since the clock can read a millisecond short of the delay.
+/** @param {string} id @param {string} key @param {number} startedAt @param {string} detail @param {object} [second] @returns {boolean} */
+function recheck (id, key, startedAt, detail, second) {
   const prev = rechecked.get(id)
-  if (prev && prev.key === key && startedAt - prev.at >= RECHECK_DELAY_MS) return false
+  if (prev && prev.key === key && (second === prev || startedAt - prev.at >= RECHECK_DELAY_MS)) return false
   if (!prev || prev.key !== key) {
-    rechecked.set(id, { key, at: Date.now() })
-    setTimeout(() => probe(id), RECHECK_DELAY_MS)
+    const mark = { key, at: Date.now() }
+    rechecked.set(id, mark)
+    setTimeout(() => probe(id, { second: mark }), RECHECK_DELAY_MS)
   }
   markHealth(id, 'unknown', detail)
   return true
@@ -947,7 +1005,8 @@ loadRelayCache().catch(e => log('[bulkhead] relay cache load failed:', String(e)
 
 moveTail()
 setInterval(() => {
-  if (Object.keys(state.containers).length) moveTail()
+  // a removed container's preconnects are refused by the tail listener alone
+  if (Object.keys(state.containers).length || removed.size) moveTail()
 }, TAIL_PERIOD_MS)
 
 browser.alarms.create('tick', { periodInMinutes: 0.5 })
@@ -1009,7 +1068,7 @@ async function updateAllBadges () {
 /** @param {browser.tabs.Tab} tab */
 function badgeTab (tab) {
   if (tab.id === undefined) return
-  const c = tab.cookieStoreId ? state.containers[tab.cookieStoreId] : undefined
+  const c = tab.cookieStoreId ? configOf(state, tab.cookieStoreId) : undefined
   const managing = Object.keys(state.containers).length > 0
   let text = ''
   let color = '#5b6674'
@@ -1065,7 +1124,7 @@ function badgeTab (tab) {
 }
 
 browser.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (Object.keys(state.containers).length) badgeTab(tab)
+  if (Object.keys(state.containers).length || removed.size) badgeTab(tab)
 })
 
 /** @param {string} id @returns {Promise<string>} */
@@ -1094,8 +1153,30 @@ browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   updateAllBadges()
 })
 
+// in the same turn Firefox reports it, since a request can come in before
+// the read that follows
+/** @param {string} id @returns {boolean} false when there is no room */
+function markRemoved (id) {
+  if (!removed.has(id)) {
+    if (removed.size >= REMOVED_MAX) {
+      log(`[bulkhead] ${id} was removed, and too many were before it: its exit stays`)
+      return false
+    }
+    removed.add(id)
+    log(`[bulkhead] ${id} was removed, blocked from here on`)
+  }
+  delete state.containers[id]
+  updateAllBadges()
+  return true
+}
+
 browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
-  unassign(contextualIdentity.cookieStoreId).catch(() => null)
+  const id = contextualIdentity && contextualIdentity.cookieStoreId
+  if (typeof id !== 'string' || !CONTAINER_ID.test(id)) return
+  // before settings are read nobody knows whether it had an exit, and one
+  // with none is not kept
+  if ((!state.ready || Object.hasOwn(state.containers, id)) && !markRemoved(id)) return
+  unassign(id, true).catch(() => null)
 })
 
 /** @param {string} url @param {number} timeoutMs @param {number} maxBytes @returns {Promise<unknown>} */
@@ -1262,7 +1343,7 @@ async function checkAssignedOffline () {
 // otherwise be the one place traffic goes direct with no gate at all.
 /** @param {string} id @returns {boolean} */
 function assignable (id) {
-  if (typeof id !== 'string') return false
+  if (typeof id !== 'string' || removed.has(id)) return false
   return id === 'firefox-default'
     || id === 'firefox-private'
     || id.startsWith('firefox-container-')
@@ -1463,12 +1544,14 @@ async function deleteCustomExit (id) {
   })
 }
 
-/** @param {string} cookieStoreId @returns {Promise<{ ok: boolean }>} */
-async function unassign (cookieStoreId) {
+/** @param {string} cookieStoreId @param {boolean} [gone] @returns {Promise<{ ok: boolean }>} */
+async function unassign (cookieStoreId, gone = false) {
   return serialize(async () => {
     const s = await browser.storage.local.get('containers')
     const containers = s.containers || {}
     if (cookieStoreId in containers) {
+      // its id goes on record first, or the assignment stays
+      if (gone && !markRemoved(cookieStoreId)) return { ok: false }
       delete containers[cookieStoreId]
       await browser.storage.local.set({ containers })
     }
@@ -1625,7 +1708,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       await probe(msg.cookieStoreId)
       return { ok: true }
     case 'probeAll':
-      await Promise.all(Object.keys(state.containers).map(probe))
+      await Promise.all(Object.keys(state.containers).map(id => probe(id)))
       return { ok: true }
     case 'getHardening':
       return getHardening()

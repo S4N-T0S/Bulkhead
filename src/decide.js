@@ -158,6 +158,20 @@
       && c.port <= 65535
   }
 
+  // an exit nothing can route
+  /** @type {ContainerConfig} */
+  const REMOVED = Object.freeze({ ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' })
+
+  // A removed container's id still comes, on a request under way or from a
+  // page another extension left open. Read as unmanaged those would leave
+  // direct, so for the rest of the session the id goes nowhere. Firefox never
+  // gives the id to a later container.
+  /** @param {KillswitchState} state @param {string} id @returns {ContainerConfig | undefined} */
+  function configOf (state, id) {
+    if (state.removed instanceof Set && state.removed.has(id)) return REMOVED
+    return state.containers[id]
+  }
+
   /**
    * @param {KillswitchState} state
    * @param {GateRequest} req
@@ -187,14 +201,13 @@
     //    when a pile of tabs reloads at once. Fail closed through it.
     if (!state.ready) return v(BLOCK, R.NOT_READY)
 
-    //    The router sent this nowhere because settings weren't read yet.
-    //    Letting it on ends in a proxy error, or in a false takeover alarm
-    //    if the container has checked out since.
-    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, R.NOT_READY)
-
     const id = req.cookieStoreId
     const known = typeof id === 'string' && id !== ''
-    const c = known ? state.containers[id] : undefined
+    const c = known ? configOf(state, id) : undefined
+
+    //    The router sent this nowhere. Letting it on ends in a proxy error, or
+    //    in a false takeover alarm if the container has checked out since.
+    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, c && !usableProxy(c) ? R.NO_PROXY : R.NOT_READY)
 
     // 2. Loopback, once the user has opted in. Sits above the speculative
     //    and unattributed rules on purpose: whoever issued this request, its
@@ -238,7 +251,12 @@
       // No proxy at all is a strip only if the router gave the request one.
       // Firefox asks for no route for a load it will serve from cache alone,
       // and never hands loopback to a proxy; neither leaves the machine.
+      //
+      // A request older than notes the router had to drop before their gates
+      // ran (sweepNotes in background.js) is neither, since what the router
+      // answered for it is no longer known.
       const via = req.proxyInfo
+      if (via == null && req.unrouted === true && !neverProxied(req.url)) return v(BLOCK, R.NOT_READY)
       const offRoute = via == null
         ? req.routed === true && !neverProxied(req.url)
         : !routedThrough(via, c, /** @type {string} */ (id))
@@ -271,7 +289,7 @@
   function refusesPreconnect (state, req) {
     if (req.type !== 'speculative') return false
     if (!state.ready) return true
-    if (req.cookieStoreId && state.containers[req.cookieStoreId]) return true
+    if (req.cookieStoreId && configOf(state, req.cookieStoreId)) return true
     if (Object.keys(state.containers).length === 0) return false
     return state.strict || req.tabId >= 0
   }
@@ -318,7 +336,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, routedNowhere, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, PROBE_URL, ALLOW, BLOCK }
+  const api = { decide, configOf, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, routedNowhere, UNROUTABLE_HOST, probeToken, isProbeUrl, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, PROBE_URL, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

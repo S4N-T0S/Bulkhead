@@ -1,7 +1,7 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
-const { decide, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, routedNowhere, UNROUTABLE_HOST, isProbeUrl, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_URL } = require('../../src/decide.js')
+const { decide, configOf, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, routedNowhere, UNROUTABLE_HOST, isProbeUrl, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_URL } = require('../../src/decide.js')
 
 const TOKEN = 'c0ffee00c0ffee00c0ffee00c0ffee00'
 const PROBE = `${PROBE_URL}?bkh_probe=${TOKEN}`
@@ -513,6 +513,19 @@ test('no route on a request the router never routed is not a strip', () => {
   assert.equal(reason(st(), rq({ proxyInfo: FOREIGN, routed: false })), R.REROUTED)
 })
 
+test('a request with no proxy whose route the router can no longer vouch for is stopped as one that came too early', () => {
+  const lost = { proxyInfo: null, routed: false, unrouted: true }
+  for (const type of ['main_frame', 'image', 'xmlhttprequest', 'websocket']) {
+    assert.deepEqual(decide(st(), rq({ ...lost, type })), { verdict: 'block', reason: R.NOT_READY }, type)
+  }
+  for (const unrouted of [false, undefined, 'true', 1, {}]) assert.equal(verdict(st(), rq({ ...lost, unrouted })), 'allow')
+  assert.equal(verdict(st(), rq({ unrouted: true })), 'allow')
+  assert.equal(reason(st(), rq({ proxyInfo: FOREIGN, unrouted: true })), R.REROUTED)
+  for (const url of ['http://localhost:8080/', 'http://127.0.0.1/', 'http://app.localhost/']) assert.equal(verdict(st(), rq({ ...lost, url })), 'allow', url)
+  assert.equal(reason(st({ containers: { 'firefox-container-1': DOWN } }), rq(lost)), R.PROXY_DOWN)
+  assert.deepEqual(decide(st(), rq({ ...lost, cookieStoreId: 'firefox-container-2' })), { verdict: 'allow', reason: R.UNMANAGED })
+})
+
 test('a tracker Firefox cancelled before routing it is blocked without the alarm', () => {
   // tracking protection reports its cancels before proxy resolution, then the
   // router runs anyway
@@ -672,6 +685,59 @@ test('a request the router refused is blocked as not ready, never as a takeover'
   assert.equal(reason(st({ containers: { 'firefox-container-1': UNKNOWN } }), nowhere()), R.NOT_READY)
   // a check sent nowhere stays a stopped check
   assert.deepEqual(decide(st(), probeReq({ proxyInfo: NOWHERE })), { verdict: 'block', reason: R.REROUTED })
+})
+
+test('a removed container\'s id is an exit nothing can route, whatever the assignments say', () => {
+  const GONE = 'firefox-container-1'
+  const gone = (over = {}) => st({ removed: new Set([GONE]), ...over })
+  const held = [undefined, UP, DOWN, UNKNOWN, CUSTOM_UP, { ...UP, ip: '', port: 0 }]
+  const routes = [ROUTE, null, undefined, FOREIGN, NOWHERE, routeOf(CUSTOM_UP), { type: 'direct' }]
+  const types = ['main_frame', 'sub_frame', 'xmlhttprequest', 'websocket', 'beacon', 'ping', 'image', 'speculative', 'other']
+  let judged = 0
+  for (const c of held) {
+    for (const strict of [true, false]) {
+      for (const allowLocal of [true, false]) {
+        for (const proxyInfo of routes) {
+          for (const type of types) {
+            for (const notes of [{}, { routed: true, routedAt: 5, timeStamp: 9 }, { routed: true, routedAt: 9, timeStamp: 5 }, { unrouted: true }]) {
+              const s = gone({ strict, allowLocal, containers: c ? { [GONE]: c } : {} })
+              const out = decide(s, rq({ cookieStoreId: GONE, type, proxyInfo, ...notes }))
+              const at = JSON.stringify([c && c.health, strict, allowLocal, proxyInfo, type, notes])
+              assert.equal(out.verdict, 'block', at)
+              const early = proxyInfo === NOWHERE && type !== 'speculative' ? R.NO_PROXY : type === 'speculative' && strict ? R.SPECULATIVE : R.NO_PROXY
+              assert.equal(out.reason, early, at)
+              judged++
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(judged, held.length * 2 * 2 * routes.length * types.length * 4)
+  const local = rq({ cookieStoreId: GONE, url: 'http://127.0.0.1:8080/callback', proxyInfo: null })
+  assert.deepEqual(decide(gone({ allowLocal: true }), local), { verdict: 'allow', reason: R.LOOPBACK })
+  assert.equal(verdict(gone(), local), 'block')
+  assert.equal(verdict(gone({ allowLocal: true }), { ...local, proxyInfo: FOREIGN }), 'block')
+  assert.equal(reason(gone({ ready: false }), rq({ cookieStoreId: GONE })), R.NOT_READY)
+  assert.equal(usableProxy(configOf(gone(), GONE)), false)
+  for (const strict of [true, false]) {
+    for (const containers of [{}, { [GONE]: UP }, { 'firefox-container-2': UP }]) {
+      for (const tabId of [-1, 4]) assert.equal(refusesPreconnect(gone({ strict, containers }), { type: 'speculative', tabId, cookieStoreId: GONE }), true)
+    }
+  }
+  const beside = st({ removed: new Set([GONE]), containers: { 'firefox-container-2': UP } })
+  assert.deepEqual(decide(beside, rq({ cookieStoreId: 'firefox-container-2', proxyInfo: routeOf(UP, 'firefox-container-2') })), { verdict: 'allow', reason: R.OK })
+  assert.deepEqual(decide(beside, rq({ cookieStoreId: 'firefox-container-11', proxyInfo: null })), { verdict: 'allow', reason: R.UNMANAGED })
+  assert.equal(configOf(beside, 'firefox-container-11'), undefined)
+  for (const removed of [undefined, null, [GONE], { [GONE]: true }, GONE]) {
+    assert.deepEqual(decide(st({ removed }), rq()), { verdict: 'allow', reason: R.OK }, String(removed))
+    assert.equal(configOf(st({ removed }), GONE), UP)
+  }
+  assert.equal(reason(st(), rq({ proxyInfo: NOWHERE })), R.NOT_READY)
+  const only = gone({ containers: {} })
+  assert.equal(limitsWebRTC(only), false)
+  assert.equal(refusesPreview(only, { type: 'main_frame', tabId: -1, requestHeaders: [{ name: 'X-Firefox-Ai' }] }), false)
+  assert.equal(refusesPreconnect(only, { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), false)
 })
 
 test('WebRTC is limited while anything is assigned, unless it is switched off', () => {

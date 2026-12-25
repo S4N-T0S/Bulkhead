@@ -7,7 +7,7 @@
 // TEST_TUNNEL is set by a generated test-config.js: cases that need live
 // Mullvad relays are skipped without a tunnel, everything else runs anywhere.
 
-/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, ROUTED_CAP, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, assign, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS */
+/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, NOTES_MAX, notesFloor:writable, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, assign, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS */
 
 ;(() => {
   /** @param {string} line */
@@ -419,15 +419,34 @@
     await unassign(fallId)
     await browser.contextualIdentities.remove(fallId).catch(() => null)
 
-    // A flood gets routed ahead of its gates. Only routes no gate still needs
-    // may go to make room.
-    const floodNow = Date.now()
-    noteRouted('flood-waiting', floodNow)
-    noteRouted('flood-used', Infinity)
-    noteRouted('flood-old', floodNow - 3600000)
-    for (let i = 0; i <= ROUTED_CAP; i++) noteRouted(`flood-${i}`, floodNow)
-    t(`K flood kept=${routedAt.has('flood-waiting')} swept=${!routedAt.has('flood-used') && !routedAt.has('flood-old')}`)
-    for (const id of [...routedAt.keys()]) if (id.startsWith('flood-')) routedAt.delete(id)
+    // Firefox leaves the tab of a removed container where it is, so the page
+    // goes on asking under the removed id. None of it may arrive.
+    const goneIdent = await browser.contextualIdentities.create({ name: 'bulkhead-removed', color: 'red', icon: 'circle' })
+    const goneId = goneIdent.cookieStoreId
+    const goneCx = await saveCustomExit({ label: 'e2e removed', host: '127.0.0.1', port: TEST_SOCKS_PORT })
+    await assign(goneId, `custom:${goneCx.id}`)
+    if (!await waitFor(() => Boolean(state.containers[goneId] && state.containers[goneId].health === 'up'), 60000)) {
+      t(`FAIL S exit never verified: ${JSON.stringify(state.containers[goneId])}`)
+    }
+    const goneSeen = async () => (await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/removed`)).json()
+    const gonePage = `http://removed.preconnect.bulkhead.example:${TEST_LEAK_PORT}/removed-page`
+    const goneTab = Number((await browser.tabs.create({ url: gonePage, cookieStoreId: goneId, active: false })).id)
+    const goneTicked = await waitForAsync(async () => (await goneSeen()).ticks >= 3, 10000)
+    const goneDirect = (await goneSeen()).direct
+    await browser.tabs.update(goneTab, { url: `${gonePage}#slow` })
+    const goneSlow = await waitForAsync(async () => (await goneSeen()).slow, 5000)
+    await browser.contextualIdentities.remove(goneId)
+    // what had passed the gate may still land
+    await sleep(1000)
+    const goneAt = (await goneSeen()).ticks
+    await sleep(4000)
+    const goneOpen = await browser.tabs.get(goneTab).then(tab => tab.cookieStoreId === goneId, () => false)
+    await browser.tabs.update(goneTab, { url: `http://removed.preconnect.bulkhead.example:${TEST_LEAK_PORT}/?bulkhead-removed-nav` }).catch(() => null)
+    await sleep(2000)
+    const goneNow = await goneSeen()
+    const goneHit = blockLog.find(b => b.container === goneId && b.url.includes('bulkhead-removed'))
+    t(`S removed open=${goneOpen} ticked=${goneTicked} slow=${goneSlow} late=${goneNow.ticks - goneAt} hop=${goneNow.hop} nav=${goneNow.nav} direct=${goneNow.direct - goneDirect} blocked=${goneHit ? goneHit.reason : 'NONE-LEAKED'} stored=${goneId in ((await browser.storage.local.get('containers')).containers || {})} listed=${goneId in state.containers}`)
+    await browser.tabs.remove(goneTab).catch(() => null)
 
     // Trackers Firefox cancels reach the gate routed with no proxy, the shape
     // of a strip: no flag and no log entry. The page is on loopback, so they
@@ -439,6 +458,57 @@
     if (!await waitFor(() => Boolean(state.containers[trkId] && state.containers[trkId].health === 'up'), 60000)) {
       t(`FAIL M exit never verified: ${JSON.stringify(state.containers[trkId])}`)
     }
+
+    // A page load is held by a later listener until its note has gone, then
+    // stripped. That leans on request ids being whole numbers that rise.
+    /** @type {string[]} */
+    const floodIds = []
+    let floodStrip = () => {}
+    /** @param {browser.proxy._OnRequestDetails} d */
+    const floodHold = (d) => {
+      if (d.type !== 'main_frame' || !d.url.includes('bulkhead-flood')) return undefined
+      floodIds.push(d.requestId)
+      if (!d.url.includes('bulkhead-flood-held')) return undefined
+      return new Promise((resolve) => {
+        floodStrip = () => resolve(null)
+      })
+    }
+    browser.proxy.onRequest.addListener(floodHold, { urls: ['<all_urls>'] })
+    // by id, since the blocked page asks for the address again and that one loads
+    let floodEnd = ''
+    /** @param {{ requestId: string, error?: string }} d */
+    const floodEnded = (d) => {
+      if (d.requestId === floodIds[1]) floodEnd = d.error || 'completed'
+    }
+    browser.webRequest.onCompleted.addListener(floodEnded, { urls: ['<all_urls>'] })
+    browser.webRequest.onErrorOccurred.addListener(floodEnded, { urls: ['<all_urls>'] })
+    const floodFirst = await browser.tabs.create({ url: 'https://example.com/?bulkhead-flood-first', cookieStoreId: trkId, active: false })
+    await waitFor(() => floodIds.length === 1, 10000)
+    const floodTab = await browser.tabs.create({ url: 'https://example.com/?bulkhead-flood-held', cookieStoreId: trkId, active: false })
+    await waitFor(() => floodIds.length === 2 && routedAt.has(floodIds[1]), 10000)
+    const floodRise = floodIds.length === 2 && floodIds.every(id => /^[1-9]\d*$/.test(id)) && Number(floodIds[1]) > Number(floodIds[0])
+    const floorWas = notesFloor
+    const floodBase = Number(floodIds[1]) + 1000000
+    noteRouted(String(floodBase), Infinity)
+    const floodUsed = routedAt.get(String(floodBase))
+    if (floodUsed) floodUsed.gated = true
+    for (let i = 1; i <= NOTES_MAX; i++) noteRouted(String(floodBase + i), Date.now())
+    const floodKept = routedAt.has(String(floodBase + NOTES_MAX)) && routedAt.size <= NOTES_MAX
+    const floodSwept = !routedAt.has(String(floodBase))
+    const floodDropped = !routedAt.has(floodIds[1]) && notesFloor >= Number(floodIds[1])
+    browser.proxy.onRequest.removeListener(floodHold)
+    floodStrip()
+    await waitFor(() => floodEnd !== '', 10000)
+    const floodHit = blockLog.find(b => b.url.includes('bulkhead-flood-held'))
+    t(`K flood ids=${floodRise} kept=${floodKept} swept=${floodSwept} dropped=${floodDropped} stopped=${floodHit ? floodHit.reason : 'NONE-LEAKED'} completed=${floodEnd === 'completed'} end=${floodEnd} seen=${floodIds.join(',')}`)
+    browser.webRequest.onCompleted.removeListener(floodEnded)
+    browser.webRequest.onErrorOccurred.removeListener(floodEnded)
+    for (const tab of [floodFirst, floodTab]) {
+      if (tab.id !== undefined) await browser.tabs.remove(tab.id).catch(() => null)
+    }
+    // the made-up ids are far above any real one, and would stop every load from cache that follows
+    for (const id of [...routedAt.keys()]) if (Number(id) >= floodBase) routedAt.delete(id)
+    notesFloor = floorWas
     // no proxy on a name Firefox would proxy means the classifier fired
     /** @type {Map<string, boolean>} */
     const trkSeen = new Map()

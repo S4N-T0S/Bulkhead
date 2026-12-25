@@ -674,6 +674,25 @@ test('tunnelHint waits for the exit to fail again before blaming the tunnel', ()
   assert.equal(tunnelHint(st(at), '__proto__', at, true), false)
 })
 
+test('tunnelHint takes the background\'s word on the other Mullvad exits where the page is sent only its own', () => {
+  const at = 1_000_000
+  /** @param {boolean | undefined} tunnelSuspect @param {string[]} [offline] */
+  const st = (tunnelSuspect, offline = []) => ({
+    containers: { a: { provider: 'mullvad', health: 'down', healthAt: at } },
+    relays: { offline: offline.map(cookieStoreId => ({ cookieStoreId })) },
+    tunnelSuspect
+  })
+  assert.equal(tunnelHint(st(undefined), 'a', at, true), true)
+  assert.equal(tunnelHint(st(false), 'a', at, true), false)
+  assert.equal(tunnelHint(st(true), 'a', at, true), true)
+  assert.equal(tunnelHint(st(true), 'a', at, false), false)
+  assert.equal(tunnelHint(st(true), 'a', undefined, true), false)
+  assert.equal(tunnelHint(st(true, ['a']), 'a', at, true), false)
+  assert.equal(tunnelHint(st(true), 'b', at, true), false)
+  assert.equal(tunnelHint({ ...st(true), containers: { a: { provider: 'mullvad', health: 'up', healthAt: at } } }, 'a', at, true), false)
+  for (const odd of [null, 0, 1, 'false', 'true', {}]) assert.equal(tunnelHint(st(/** @type {any} */ (odd)), 'a', at, true), true, String(odd))
+})
+
 const REASONS = ['not-ready', 'proxy-unverified', 'check-taken', 'tor-checking', 'proxy-down', 'misrouted', 'no-proxy', 'error', 'unattributed', 'speculative', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'check-failed', 'pages-failing', 'unknown', '']
 const WAITING = ['not-ready', 'assignments-damaged', 'proxy-unverified', 'check-taken', 'tor-checking', 'tor-webrtc', 'tor-prefetch']
 

@@ -2882,6 +2882,46 @@ function portView (c) {
   return seen ? { ...port, found: seen.found, askedAt: seen.at } : { ...port }
 }
 
+/** @param {ContainerConfig} c */
+function containerView (c) {
+  return { ...c, password: undefined, gate: gateState(state, c) }
+}
+
+/** @param {TorPort} p @returns {TorPortView} */
+function portSeen (p) {
+  const seen = torSeen.get(p.port)
+  return seen ? { ...p, found: seen.found, askedAt: seen.at } : { ...p }
+}
+
+// A page of ours that is neither the popup nor Settings sits in a container
+// tab, under an address anyone can open there. It is sent what the blocked
+// page reads for its own tab's container and no more. A list, so a field
+// added to getState is not sent here until someone adds it.
+/** @param {{ id?: number, cookieStoreId?: string } | undefined} tab @returns {PageSnapshot} */
+function pageState (tab) {
+  const id = tab && typeof tab.cookieStoreId === 'string' ? tab.cookieStoreId : ''
+  const c = id && Object.hasOwn(state.containers, id) ? state.containers[id] : undefined
+  const own = c && typeof c === 'object' ? c : undefined
+  const held = tab && typeof tab.id === 'number' ? rerouted.get(tab.id) : undefined
+  return {
+    ready: state.ready,
+    hydrateError: state.hydrateError || '',
+    damaged: state.damaged || '',
+    damagedSince: !state.damaged ? '' : state.ready ? 'running' : 'start',
+    wasReset,
+    locks: { webrtc: locks.webrtc ?? null, prefetch: locks.prefetch ?? null },
+    // an exit's login name is of no use to the page
+    containers: own ? Object.fromEntries([[id, { ...containerView(own), username: undefined }]]) : {},
+    // one container cannot tell the page whether every Mullvad exit is down
+    tunnelSuspect: own ? fmt.tunnelSuspect(state.containers, id) : false,
+    relays: { offline: relayMemo.offline.filter(o => o.cookieStoreId === id) },
+    reroutedTabs: held && tab ? { [String(tab.id)]: { id: held.id, via: held.via, at: held.at, main: held.main } } : {},
+    torPerSite: state.torPerSite !== false,
+    torPorts: own && own.provider === 'tor' ? torPortList.filter(p => p.port === own.port).map(portSeen) : [],
+    removed: removed.has(id)
+  }
+}
+
 /** @param {unknown} [tabId] */
 async function getState (tabId) {
   const s = await browser.storage.local.get(['prefsAck', 'recents', 'favorites', 'customExits', 'torNoticeDone', 'torAboutFolded', 'cookieNoteOff'])
@@ -2917,7 +2957,7 @@ async function getState (tabId) {
     // and blocked.html asks for this snapshot from inside a container.
     containers: Object.fromEntries(Object.entries(state.containers)
       .filter(([, c]) => c && typeof c === 'object')
-      .map(([id, c]) => [id, { ...c, password: undefined, gate: gateState(state, c) }])),
+      .map(([id, c]) => [id, containerView(c)])),
     blockLog: blockLog.slice(0, 50),
     relays: {
       ts: relayMemo.ts,
@@ -2943,10 +2983,7 @@ async function getState (tabId) {
     recheckAll: recheckJob ? { i: recheckJob.i, n: recheckJob.n, id: recheckJob.id } : null,
     torEnabled: state.torEnabled !== false,
     torPerSite: state.torPerSite !== false,
-    torPorts: torPortList.map((p) => {
-      const seen = torSeen.get(p.port)
-      return seen ? { ...p, found: seen.found, askedAt: seen.at } : { ...p }
-    }),
+    torPorts: torPortList.map(portSeen),
     circuits: Object.fromEntries(onTor(state.containers).map(id => [id, torLogins.since(id)]).filter(([, since]) => since !== undefined)),
     tab,
     removed: gone,
@@ -3084,7 +3121,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
   if (state.damaged && !WHILE_DAMAGED.has(msg.cmd)) return refusedDamaged()
   switch (msg.cmd) {
     case 'getState':
-      return getState(tabId)
+      return named ? getState(tabId) : pageState(sender.tab)
     case 'resetAssignments':
       return page === OPTIONS_PAGE ? resetAssignments() : { ok: false, error: 'refused' }
     case 'saveAssignments':

@@ -349,6 +349,7 @@
         const port = looked(c, x)
         const asked = timeAgo((port && port.askedAt) || c.healthAt, x.now)
         const line = asked ? `last checked ${asked}` : ''
+        // alive again, but only a press may start the chosen check
         if (c.check !== 'local' && port && (port.found === true || port.found === null)) {
           return stopped(why, 'Blocked: check not run yet', line, `Something is listening on port ${c.port} again. Press Re-check.`)
         }
@@ -361,6 +362,7 @@
         return stopped(why, 'Blocked: not a Tor exit', last, `The Tor Project does not list ${c.exitIp} as a Tor exit. A new exit can take a while to be listed.`, { retry: 'Try again', ip: c.exitIp })
       case 'tor-check-failed':
       case 'check-failed': {
+        // the gate gives the same reason for a check nobody can run
         const silent = c.health === 'checkfail' || (tor && c.health === 'misrouted')
         if (!who || !silent) return stopped(why, 'Blocked: check failed', last, NO_CHECK)
         const short = tor
@@ -669,7 +671,7 @@
   // second one -- the page's own Re-check, or a later scheduled check -- and
   // nothing else to blame.
   /**
-   * @param {{ containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] } }} st
+   * @param {{ containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] }, tunnelSuspect?: boolean }} st
    * @param {string} id
    * @param {number | undefined} downAt healthAt when the page first saw this exit down
    * @param {boolean} rechecked the page's own Re-check has failed since
@@ -681,7 +683,8 @@
     if (!rechecked && !((c.healthAt || 0) - downAt >= HINT_AFTER_MS)) return false
     // a relay taken out of service already explains itself
     if (st.relays.offline.some(o => o.cookieStoreId === id)) return false
-    return tunnelSuspect(st.containers, id)
+    // a page sent only its own container takes the background's answer for the rest
+    return typeof st.tunnelSuspect === 'boolean' ? st.tunnelSuspect : tunnelSuspect(st.containers, id)
   }
 
   // a page tells the refusal by its `damaged: true`, never by these words

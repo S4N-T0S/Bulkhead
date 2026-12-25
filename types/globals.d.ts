@@ -387,7 +387,7 @@ declare var fmt: {
   sharedNote(check: unknown, shared: SharedChecks): string
   sharedLines(kind: unknown, check: unknown, shared: SharedChecks): string[]
   tunnelSuspect(containers: Record<string, { provider?: string, health?: string }>, id: string): boolean
-  tunnelHint(st: { containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] } }, id: string, downAt: number | undefined, rechecked: boolean): boolean
+  tunnelHint(st: { containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] }, tunnelSuspect?: boolean }, id: string, downAt: number | undefined, rechecked: boolean): boolean
   blockedNext(reason: string, st: { ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
   noExitWords(id: string): string
   providerRows(o: { torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean }): { id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]
@@ -632,6 +632,13 @@ interface StateSnapshot {
   torAboutFolded: boolean
   cookieNoteOff: boolean
   version: string
+}
+
+// What getState answers a page that is neither the popup nor Settings: the container of its own tab and no other
+type PageSnapshot = Pick<StateSnapshot, 'ready' | 'hydrateError' | 'damaged' | 'damagedSince' | 'wasReset' | 'locks' | 'containers' | 'reroutedTabs' | 'torPerSite' | 'torPorts' | 'removed'> & {
+  relays: { offline: OfflineAssignment[] }
+  /** Every Mullvad exit is down, that container's own among them. False for a container that is on none */
+  tunnelSuspect: boolean
 }
 
 // Firefox background-window global; gone from lib.dom

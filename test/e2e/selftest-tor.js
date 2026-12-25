@@ -506,17 +506,25 @@
       const replaySince = await stamp()
       /** @param {string} url */
       const from = url => view.fetch(url, { cache: 'no-store' }).then(() => 'answered', () => 'failed')
+      /** @param {string} url */
+      const seen = url => waitFor(() => routeOf(url) !== 'unseen', 2000)
       const first = await from(replayed)
-      await waitFor(() => routeOf(replayed) !== 'unseen', 2000)
+      await seen(replayed)
       const before = `${first}/${routeOf(replayed)}/${blockReason(replayed)}`
       state.issued.get(replay).used = true
       routes.delete(replayed)
-      const after = `${await from(replayed)}/${routeOf(replayed)}`
+      const second = await from(replayed)
+      await seen(replayed)
+      const after = `${second}/${routeOf(replayed)}`
       if (after.startsWith('answered')) spentDirect++
       const bare = `${address(service)}${service === 'ipify' ? '&' : '?'}bulkhead-stray-${name}`
       const inQuery = `${bare}&bkh_probe=${replay}`
       /** @param {string} url */
-      const own = async url => `${await fetch(url).then(() => 'answered', () => 'failed')}/${routeOf(url).startsWith(UNROUTABLE_HOST)}/${blockReason(url)}`
+      const own = async (url) => {
+        const got = await fetch(url).then(() => 'answered', () => 'failed')
+        await seen(url)
+        return `${got}/${routeOf(url).startsWith(UNROUTABLE_HOST)}/${blockReason(url)}`
+      }
       const stray = `${await own(bare)} ${await own(inQuery)}`
       releaseCheck(replay)
       await browser.tabs.remove(Number(settings.id)).catch(() => null)

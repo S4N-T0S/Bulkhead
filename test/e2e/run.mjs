@@ -625,8 +625,10 @@ async function torBench () {
   providers.OWN_SCHEMES.push('http:')
   Object.assign(providers.TIMING, { ownTimeoutMs: 3000, torTimeoutMs: 3000, torRetryMs: 300, gapMinMs: 300, gapMaxMs: 600 })
   globalThis.testLookups = []
+  globalThis.testLookedOn = []
   browser.dns.resolve = (name) => {
     globalThis.testLookups.push(name)
+    globalThis.testLookedOn.push(onMullvad())
     return Promise.resolve({ addresses: [], canonicalName: name, isTRR: false })
   }
   const realFetch = globalThis.fetch
@@ -708,12 +710,12 @@ async function torBench () {
     '[test] T closed sockets seen=true direct=0 other=0',
     '[test] G chooser draft=true stored=no asked=0 pressed=identme/up/true closed=true',
     '[test] G form redrawn=true same=true typed=true saved=false',
-    '[test] G tor tab listed=true arrowed=true chosen=true stored=no pressed=true closed=true',
+    '[test] G tor tab opened=tab:custom/false/0 mullvad=1 listed=true arrowed=true chosen=true stored=no pressed=true closed=true',
     '[test] G cookie note asked=true/true stayed=true moved=tor/true closed=true',
     '[test] Z copy loaded=true asked=0 managed=true',
     '[test] copy ready=0',
     '[test] W wire services=identme,ipify,mullvad,onion,own,reach,torproject,wtfismyip own=true marker=0 origin=0 referer=0 cookie=0 named=0',
-    '[test] W lookups mullvad=true outside=0 direct=0'
+    '[test] W lookups named=true mullvad=true plain=true outside=0 direct=0'
   ]
   if (!on9050) expected.push('[test] SKIP 9050')
 

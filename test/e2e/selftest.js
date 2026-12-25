@@ -7,7 +7,7 @@
 // TEST_TUNNEL is set by a generated test-config.js: cases that need live
 // Mullvad relays are skipped without a tunnel, everything else runs anywhere.
 
-/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, NOTES_MAX, notesFloor:writable, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, assign, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS */
+/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, NOTES_MAX, notesFloor:writable, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, assign, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, relayTriedAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS */
 
 ;(() => {
   /** @param {string} line */
@@ -108,6 +108,8 @@
     // lands over the runner's own connection and seeds the cache case D
     // needs empty, so the trigger is parked here; the tunnel run asserts it.
     if (!TEST_TUNNEL) relayRecheckAt = Date.now()
+    // the refresh of a list over a day old would get there first on some runs
+    relayTriedAt = Math.max(relayTriedAt, Date.now())
     const firstMoved = tailMovedAt
     await browser.storage.local.set({ containers: { [deadId]: stored } })
     await waitFor(() => deadId in state.containers, 5000)

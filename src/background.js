@@ -201,6 +201,10 @@ let relayNotices = []
 let noticesAsked = false
 // the settings tab we open on install doesn't count
 let installOpened = false
+// up here, or a fault at load would leave the timers below without them
+const RELAY_RECHECK_MS = 60 * 60 * 1000
+let relayRecheckAt = 0
+let relayTriedAt = 0
 
 // Mirrored to stdout when browser.dom.window.dump.enabled is set, so the
 // e2e runner can capture decisions without a human at the Browser Console.
@@ -306,6 +310,7 @@ async function hydrate () {
     for (const id of stale) probe(id, { asked: true })
     Promise.all(Object.keys(containers).map(containerName)).then(updateAllBadges)
     checkAssignedOffline()
+    refreshWhenDue()
     checkDoh()
     for (const told of afterRead.splice(0)) told()
     syncWebRTC()
@@ -1591,27 +1596,59 @@ function recheck (id, key, startedAt, detail, second) {
 // it is visible to whoever answers for the ordinary connection. That is the
 // cost of the only detection the platform offers, which is why it runs on a
 // slow alarm rather than per request.
-//
-// Not an address from the checker table, so the local resolver hears no
-// name but Mullvad's.
 const DOH_CHECK_HOST = 'am.i.mullvad.net'
+// with nothing on Mullvad, a name every Firefox looks up by itself
+const DOH_CHECK_HOST_PLAIN = 'firefox.settings.services.mozilla.com'
+// Firefox tests DNS with this name itself (network.connectivity-service.DNSv4.domain)
+const DOH_CHECK_HOST_SECOND = 'example.org'
+
+// unspecified or loopback, what a hosts file blocks a name with
+/** @param {unknown} a @returns {boolean} */
+function sinkhole (a) {
+  if (typeof a !== 'string' || !/^[0-9a-f:.]+$/i.test(a)) return false
+  if (!a.includes(':')) return a === '0.0.0.0' || /^127(\.\d{1,3}){3}$/.test(a)
+  let host
+  try {
+    host = new URL(`http://[${a}]/`).hostname
+  } catch {
+    return false
+  }
+  if (host === '[::]' || host === '[::1]') return true
+  const mapped = host.match(/^\[::ffff:([0-9a-f]+):([0-9a-f]+)\]$/)
+  if (!mapped) return false
+  const [high, low] = mapped.slice(1).map(x => parseInt(x, 16))
+  return high >> 8 === 127 || high + low === 0
+}
+
+// undefined for an answer a hosts file could have given, since Firefox keeps those names off DoH
+/** @param {{ isTRR?: unknown, addresses?: unknown }} rec @returns {boolean | undefined} */
+function dohSeen (rec) {
+  // the dns schema declares isTRR a string while the runtime returns a
+  // boolean; accept both, so a correction either way does not quietly
+  // turn this check off
+  if (rec.isTRR === true || rec.isTRR === 'true') return true
+  const all = Array.isArray(rec.addresses) ? rec.addresses : []
+  return all.length && all.every(sinkhole) ? undefined : false
+}
 
 async function checkDoh () {
+  /** @type {boolean | undefined} */
+  let seen
   try {
-    const rec = await browser.dns.resolve(DOH_CHECK_HOST, ['bypass_cache'])
-    // the dns schema declares isTRR a string while the runtime returns a
-    // boolean; accept both, so a correction either way does not quietly
-    // turn this check off
-    const trr = /** @type {unknown} */ (rec.isTRR)
-    // A quiet answer is not proof DoH is off, but it is the only evidence
-    // there is that the user acted on the warning -- latching this on for the
-    // session would leave the setup card and the popup strip nagging about a
-    // pref they already changed, which is how a warning gets ignored.
-    if (trr !== true && trr !== 'true') {
-      state.dohActive = false
-      return
+    for (const name of [onMullvad() ? DOH_CHECK_HOST : DOH_CHECK_HOST_PLAIN, DOH_CHECK_HOST_SECOND]) {
+      seen = dohSeen(await browser.dns.resolve(name, ['bypass_cache']))
+      if (seen !== undefined) break
     }
   } catch {
+    return
+  }
+  if (seen === undefined) return
+  // A quiet answer is not proof DoH is off, but it is the only evidence
+  // there is that the user acted on the warning -- latching this on for the
+  // session would leave the setup card and the popup strip nagging about a
+  // pref they already changed, which is how a warning gets ignored.
+  if (!seen) {
+    state.dohActive = false
     return
   }
 
@@ -1724,7 +1761,7 @@ function scheduleProbe (id) {
 // leaving state.ready false and every request blocked for the session with
 // nothing on screen to explain it.
 hydrateWithRetry()
-loadRelayCache().catch(e => log('[bulkhead] relay cache load failed:', String(e)))
+const cacheRead = loadRelayCache().catch(e => log('[bulkhead] relay cache load failed:', String(e)))
 
 moveTail()
 setInterval(() => {
@@ -1734,14 +1771,10 @@ setInterval(() => {
 
 browser.alarms.create('tick', { periodInMinutes: 0.5 })
 browser.alarms.create('slow', { periodInMinutes: 10 })
-browser.alarms.create('relays', { periodInMinutes: 60 * 24 })
 browser.alarms.onAlarm.addListener((a) => {
   if (!state.ready) return
-  if (a.name === 'relays') {
-    refreshRelays(true).catch(e => log('[bulkhead] relay refresh failed:', String(e)))
-    return
-  }
   if (a.name === 'slow') {
+    refreshWhenDue()
     checkDoh()
     // onChange doesn't fire for a pref changed by hand
     syncWebRTC()
@@ -1958,9 +1991,9 @@ async function readCapped (res, maxBytes, tooLong) {
   return new Response(new Blob(chunks))
 }
 
-/** @param {boolean} force @param {boolean} [wait] wait for the status messages too @returns {Promise<typeof relayMemo>} */
-async function refreshRelays (force, wait = false) {
-  if (!force && relayMemo.relays.length && Date.now() - relayMemo.ts < RELAY_TTL_MS) return relayMemo
+/** @param {boolean} force @param {boolean} [wait] wait for the status messages too @param {boolean} [own] no page asked for it @returns {Promise<typeof relayMemo>} */
+async function refreshRelays (force, wait = false, own = false) {
+  if (!force && !listStale()) return relayMemo
 
   let relays
   try {
@@ -1994,7 +2027,12 @@ async function refreshRelays (force, wait = false) {
   checkAssignedOffline()
   // random delay so this can't be lined up with a relay check
   if (wait) await refreshNotices()
-  else setTimeout(refreshNotices, Math.random() * PROBE_SPREAD_MS)
+  else {
+    setTimeout(() => {
+      // the last container may have left Mullvad since
+      if (!own || onMullvad()) refreshNotices()
+    }, Math.random() * PROBE_SPREAD_MS)
+  }
   return relayMemo
 }
 
@@ -2020,7 +2058,7 @@ async function settingsOpened () {
   }
   // restored tab at browser start, don't fire with the startup checks
   if (performance.now() < PROBE_SPREAD_MS) await new Promise(resolve => setTimeout(resolve, Math.random() * PROBE_SPREAD_MS))
-  if (!noticesAsked) await refreshNotices()
+  if (!noticesAsked && onMullvad()) await refreshNotices()
 }
 
 // A relay failing may mean a retired server, which the daily refresh alone
@@ -2029,16 +2067,48 @@ async function settingsOpened () {
 // is when it can, so that signal only needs the list to be stale. With the
 // default context unmanaged the list is fetched bare from the user's own
 // address: the request the daily refresh already makes, now timed to the drop.
-const RELAY_RECHECK_MS = 60 * 60 * 1000
-let relayRecheckAt = 0
-
 /** @param {boolean} recovering */
 function refreshRelaysOnFailure (recovering) {
+  if (!onMullvad()) return
   const now = Date.now()
   if (now - relayMemo.ts < RELAY_RECHECK_MS) return
   if (!recovering && now - relayRecheckAt < RELAY_RECHECK_MS) return
   relayRecheckAt = now
-  refreshRelays(true).catch(() => null)
+  refreshRelays(true, false, true).catch(() => null)
+}
+
+// by the provider stored with each exit in force, never by its names
+/** @returns {boolean} */
+function onMullvad () {
+  return Object.values(state.containers).some(c => Boolean(c) && c.provider === 'mullvad' && usableProxy(c))
+}
+
+/** @returns {boolean} */
+function listStale () {
+  const age = Date.now() - relayMemo.ts
+  // dated ahead of the clock, it would never go stale
+  return !relayMemo.relays.length || age >= RELAY_TTL_MS || age < 0
+}
+
+/** @returns {boolean} */
+function listDue () {
+  return onMullvad() && listStale()
+}
+
+async function refreshWhenDue () {
+  await cacheRead
+  if (!listDue()) return
+  // random delay so this can't be lined up with a relay check
+  setTimeout(() => {
+    const def = state.containers['firefox-default']
+    // would only get blocked, the slow alarm asks again
+    if (!listDue() || (def && !exitState(def).open)) return
+    const now = Date.now()
+    // an hour after its own last try, and after the one a failing server made
+    if ([relayRecheckAt, relayTriedAt].some(at => now >= at && now - at < RELAY_RECHECK_MS)) return
+    relayTriedAt = now
+    refreshRelays(false, false, true).catch(e => log('[bulkhead] relay refresh failed:', String(e)))
+  }, Math.random() * PROBE_SPREAD_MS)
 }
 
 async function loadRelayCache () {

@@ -45,6 +45,7 @@
       looking: false,
       looked: false,
       asked: false,
+      listAsked: false,
       noticeGone: false,
       ask: '',
       /** @type {{ host: string, provider: string, label: string } | null} */
@@ -129,7 +130,7 @@
       if (fmt.mullvadAllDown(snap.containers)) return { text: 'no answer', level: 'bad' }
       const n = pk.relays ? pk.relays.filter(r => r.active).length : snap.relays.count
       // a list never fetched is not one that did not load
-      return { text: n || pk.relays ? `${n} servers` : 'loading…', level: '' }
+      return { text: n || pk.relays ? `${n} servers` : pk.listAsked ? 'loading…' : 'not loaded yet', level: '' }
     }
 
     /** @param {string} p @param {{ tab?: boolean, sel?: string, show?: boolean, initial?: boolean }} [focus] */
@@ -599,6 +600,7 @@
       snap = o.snapshot()
       // "Offer Tor" went off under an open Tor tab
       if (!offered().includes(pk.tab)) Object.assign(pk, { tab: 'mullvad', sel: '', touched: false, ports: false, circAsk: false, facts: false, leave: null, mute: false })
+      if (providers.wantsList(pk.tab, pk.listAsked)) loadList(focus.initial === true)
       const active = /** @type {HTMLElement | null} */ (document.activeElement)
       const inside = Boolean(active) && body.contains(active)
       const was = focus.keep && inside ? /** @type {HTMLElement} */ (active).dataset.k || '' : ''
@@ -672,15 +674,20 @@
     }
 
     const cur = current()
-    pk.tab = o.tab && offered().includes(o.tab) ? o.tab : cur && offered().includes(cur.provider) ? cur.provider : 'mullvad'
+    pk.tab = providers.openingTab(o.tab, cur && cur.provider, snap.containers, offered())
 
-    o.loadRelays().then(res => res && Array.isArray(res.relays) ? res.relays : null, () => null).then((relays) => {
-      if (closed) return
-      pk.relays = relays
-      servers = null
-      const waiting = pk.tab === 'mullvad' && !pk.leave && document.activeElement === byKey('tab:mullvad')
-      draw(waiting ? { initial: true } : { keep: true })
-    })
+    // asked for by the Mullvad tab alone, so a picker opened on Tor fetches nothing
+    /** @param {boolean} opening */
+    function loadList (opening) {
+      pk.listAsked = true
+      o.loadRelays().then(res => res && Array.isArray(res.relays) ? res.relays : null, () => null).then((relays) => {
+        if (closed) return
+        pk.relays = relays
+        servers = null
+        const waiting = opening && pk.tab === 'mullvad' && !pk.leave && document.activeElement === byKey('tab:mullvad')
+        draw(waiting ? { initial: true } : { keep: true })
+      })
+    }
 
     return {
       el,

@@ -4,7 +4,7 @@
 // loaded ahead of background.js, points the checker table at names the
 // runner's exits carry to it and refuses anything that would leave.
 
-/* global state, blockLog, assign, unassign, probe, checkNow, recheckAll, recheckJob, setCheck, saveCustomExit, deleteCustomExit, hydrate, route, issueCheck, releaseCheck, probesInFlight, nextProbeAt, lastErrorProbe, pageFails, routedAt, providers, relayMemo:writable, relayRecheckAt:writable, noticesAsked:writable, fetchJson:writable, log, TEST, testLookups, testOutside, UNROUTABLE_HOST, RECHECK_DELAY_MS */
+/* global state, blockLog, assign, unassign, probe, checkNow, recheckAll, recheckJob, setCheck, saveCustomExit, deleteCustomExit, hydrate, route, issueCheck, releaseCheck, probesInFlight, nextProbeAt, lastErrorProbe, pageFails, routedAt, providers, relayMemo:writable, relayRecheckAt:writable, onMullvad, testLookedOn, noticesAsked:writable, fetchJson:writable, log, TEST, testLookups, testOutside, UNROUTABLE_HOST, RECHECK_DELAY_MS */
 /* global lastBlockedPage, lastAsked, siteOfTab, addTorPort, removeTorPort, setTorEnabled, setLimitWebRTC, getHardening, getState, syncWebRTC, syncPrefetch, newCircuit, lookForTor, look, lookAfterError, looking, lookedAt, torLogins, torSeen, torPortList, tabSite, tail, tailMovedAt:writable, rerouted, scheduleProbe, exitState, TOR_USERNAME */
 
 ;(() => {
@@ -20,7 +20,9 @@
   relayMemo = { ts: Date.now(), relays: [], offline: [] }
   relayRecheckAt = Date.now()
   noticesAsked = true
+  let listAsks = 0
   fetchJson = async () => {
+    listAsks++
     throw new Error('e2e: no list in this suite')
   }
 
@@ -575,7 +577,8 @@
     const ownServer = all.filter((/** @type {any} */ r) => r.service === 'mullvad' && r.exit.startsWith('relay-')).length > 0
     t(`W wire services=${services} own=${ownServer} marker=${marked} origin=${sent(n => n === 'origin')} referer=${sent(n => n === 'referer')} cookie=${sent(n => n === 'cookie')} named=${named} n=${all.length}`)
     const meant = (/** @type {any} */ h) => h.url.includes('bulkhead-look-') || h.url.includes('bulkhead-direct-ok') || h.url === '/favicon.ico'
-    t(`W lookups mullvad=${testLookups.length > 0 && testLookups.every((/** @type {string} */ n) => n === 'am.i.mullvad.net')} outside=${testOutside.length} direct=${(await ctl('/leaks')).hits.filter((/** @type {any} */ h) => !meant(h)).length - spentDirect}${testOutside.length ? ` ${testOutside.join(' ')}` : ''}`)
+    const lookedOn = testLookedOn.filter(Boolean).length
+    t(`W lookups named=${testLookups.length > 0 && testLookups.every((/** @type {string} */ n, /** @type {number} */ i) => n === (testLookedOn[i] ? 'am.i.mullvad.net' : 'firefox.settings.services.mozilla.com'))} mullvad=${lookedOn > 0} plain=${lookedOn < testLookups.length} outside=${testOutside.length} direct=${(await ctl('/leaks')).hits.filter((/** @type {any} */ h) => !meant(h)).length - spentDirect}${testOutside.length ? ` ${testOutside.join(' ')}` : ''}`)
     t('done')
   }
 
@@ -649,9 +652,24 @@
     const inDlg = k => [...dlg().querySelectorAll('[data-k]')].find(e => e.dataset.k === k)
     const assignments = async () => canon((await browser.storage.local.get('containers')).containers)
     const second = /** @type {any} */ (torPortList.find(p => p.port === TEST.exits['tor-2']))
+    // off Mullvad for this case, or the dialog opens on Mullvad's tab and asks for the list
+    const allExits = (await browser.storage.local.get('containers')).containers
+    const onIt = Object.keys(allExits).filter(c => cfg(c) && cfg(c).provider === 'mullvad')
+    await browser.storage.local.set({ containers: Object.fromEntries(Object.entries(allExits).filter(([c]) => !onIt.includes(c))) })
+    await waitFor(() => !onMullvad(), 5000)
+    // the page reads the exits again every 5 s
+    await sleep(6500)
+    const askedBefore = listAsks
     by(`ch:${pickId}`).click()
     await waitFor(() => dlg().open && inDlg('tab:tor'), 5000)
     const held = await assignments()
+    await sleep(500)
+    const opened = `${dlg().querySelector('[role=tab][aria-selected=true]').dataset.k}/${onMullvad()}/${listAsks - askedBefore}`
+    const askedOpen = listAsks
+    inDlg('tab:mullvad').click()
+    await waitFor(() => listAsks > askedOpen, 3000)
+    await sleep(300)
+    const askedMullvad = listAsks - askedOpen
     const lookStart = Date.now()
     inDlg('tab:tor').click()
     await waitFor(() => inDlg('port'), 3000)
@@ -673,7 +691,10 @@
     inDlg('tor-yes').click()
     await waitFor(() => cfg(pickId), 5000)
     await waitFor(() => !dlg().open, 3000)
-    t(`G tor tab listed=${listed} arrowed=${arrowed} chosen=${chosen} stored=${untouched ? 'no' : 'CHANGED'} pressed=${cfg(pickId) && cfg(pickId).host === `tor:${second.id}`} closed=${!dlg().open}`)
+    t(`G tor tab opened=${opened} mullvad=${askedMullvad} listed=${listed} arrowed=${arrowed} chosen=${chosen} stored=${untouched ? 'no' : 'CHANGED'} pressed=${cfg(pickId) && cfg(pickId).host === `tor:${second.id}`} closed=${!dlg().open}`)
+    const after = (await browser.storage.local.get('containers')).containers
+    await browser.storage.local.set({ containers: { ...after, ...Object.fromEntries(onIt.map(c => [c, allExits[c]])) } })
+    for (const c of onIt) await settled(c)
 
     const noteOff = async () => (await browser.storage.local.get('cookieNoteOff')).cookieNoteOff === true
     await waitFor(() => by(`ch:${id}`), 9000)

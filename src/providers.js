@@ -570,6 +570,38 @@
     return record(torPortOf(c, list)) || list.find(p => p.found === true) || list.find(p => p.found === null) || list.find(p => p.found === undefined)
   }
 
+  // same test as onMullvad in background.js
+  /** @param {Record<string, unknown>} c @returns {boolean} */
+  function mullvadExit (c) {
+    const { ip, port, username, password } = c
+    return c.provider === 'mullvad'
+      && typeof ip === 'string' && ip !== '' && !/[\s/]/.test(ip)
+      && typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535
+      && (username == null || typeof username === 'string')
+      && (password == null || typeof password === 'string')
+  }
+
+  /**
+   * @param {unknown} asked the tab the opener named
+   * @param {unknown} mine the provider of this container's exit
+   * @param {unknown} containers
+   * @param {string[]} offered
+   * @returns {string}
+   */
+  function openingTab (asked, mine, containers, offered) {
+    for (const p of [asked, mine]) if (typeof p === 'string' && offered.includes(p)) return p
+    const all = Object.values(record(containers) || {}).map(c => record(c) || {})
+    if (all.some(mullvadExit)) return 'mullvad'
+    const used = all.map(c => c.provider)
+    // with nobody on Mullvad its tab would fetch the list for a user who came for Tor
+    return ['tor', 'custom'].find(p => used.includes(p) && offered.includes(p)) || 'mullvad'
+  }
+
+  /** @param {unknown} tab @param {unknown} asked @returns {boolean} */
+  function wantsList (tab, asked) {
+    return tab === 'mullvad' && asked !== true
+  }
+
   /**
    * @param {unknown} c
    * @param {unknown} ports
@@ -894,7 +926,7 @@
     return { record: { hosts }, convict: hosts.length >= PAGE_FAIL_HOSTS }
   }
 
-  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
+  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

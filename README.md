@@ -131,13 +131,21 @@ last wins:
   an app on 127.0.0.1.
 - **Retired servers.** If your server leaves Mullvad's list, you get a
   warning and a one-click move to an unused one in the same city or country.
-  The list refreshes after 24 hours of Firefox running, when you open the
-  server picker with a list over a day old, and when one of your servers
-  stops answering (at most once an hour).
+  While a container is on a Mullvad server or the Mullvad tunnel exit,
+  Bulkhead refreshes the list once it is a day old, restarts of Firefox
+  included, and tries again within the hour if that fails. The list is also
+  refreshed when one of your servers stops answering (at most once an hour).
+- **With no container on Mullvad**, Bulkhead asks Mullvad for nothing: it
+  fetches neither the server list nor the status messages and looks up no
+  Mullvad name. The list loads when you open the Mullvad tab of a picker or
+  press Refresh in settings, and the status messages with it. An exit you
+  chose to have checked with Mullvad still asks Mullvad's check, through
+  that exit.
 - **Notices from Mullvad**: settings shows Mullvad's status messages about
   its servers, labelled From Mullvad. They're fetched with each list refresh
-  and once a session when settings opens. Mullvad has no published API for
-  them, so they may stop appearing if its site changes.
+  and, while a container is on Mullvad, once a session when settings opens.
+  Mullvad has no published API for them, so they may stop appearing if its
+  site changes.
 - **Reset assignments.** If the saved list of which container uses which
   exit can't be read when Firefox starts, Bulkhead blocks everything, since
   any container may have had an exit. Reset assignments clears the list and
@@ -279,7 +287,15 @@ Nothing is preselected for a custom exit. These are the choices:
   leave outside that tab's exit, and Bulkhead cancels it.
 - **DNS-over-HTTPS.** Bulkhead can't switch it off for you. It notices
   within ten minutes when DoH starts answering lookups and marks the setup
-  incomplete, but it can't prove DoH is off.
+  incomplete, but it can't prove DoH is off. To notice, it has your
+  computer's resolver look up one name every ten minutes, and also when
+  Firefox starts, when you change an exit or a setting, and when the lookup
+  for a Mullvad server you pick fails or is refused. The name is
+  `am.i.mullvad.net` while a container is on Mullvad, and otherwise
+  `firefox.settings.services.mozilla.com`, which Firefox looks up by itself.
+  If your hosts file blocks the name, the answer says nothing about DoH, so
+  Bulkhead looks up `example.org` as well. If that is blocked too, Bulkhead
+  can't tell and keeps what it last saw.
 - **Exits nobody checks.** With No checks, or Tor on This computer only,
   traffic flows after a restart before anything has been checked, and
   Bulkhead can't tell if the exit starts sending it somewhere else. On This
@@ -416,7 +432,8 @@ webRequest.onError     hard proxy errors mark the exit down at once;
 
 alarms                 re-check failed exits every 30 s (60 s for an
                        outside service), healthy ones every 10 min,
-                       refresh the server list after 24 h.
+                       refresh a server list over a day old while a
+                       container is on Mullvad.
 ```
 
 The allow/block rules are pure functions in [`src/decide.js`](src/decide.js),

@@ -881,6 +881,545 @@ test('a server whose name is answered from outside the tunnel is refused, and on
   assert.ok((await exit()).includes('"host":"10.124.0.20"') && !(await exit()).includes('192.168.1.10'))
 })
 
+const LIST_URL = 'https://api.mullvad.net/www/relays/all/'
+const NOTES_URL = 'https://mullvad.net/en/__data.json'
+const API_LIST = JSON.stringify([{ hostname: 'se-got-wg-001', country_code: 'SE', country_name: 'Sweden', city_code: 'got', city_name: 'Gothenburg', fqdn: 'se-got-wg-001.relays.mullvad.net', active: true, owned: true, network_port_speed: 10, type: 'wireguard', status_messages: [], socks_name: 'se-got-wg-socks5-001.relays.mullvad.net', socks_port: 1080 }])
+const API_NOTES = '{"type":"data","nodes":[null,{"type":"data","data":[{"statusMessages":2},"en",[3],{"text":4,"display_area":5},"Upgrading.","SERVERS"]}]}'
+const STORED = [{ host: 'se-got-wg-001', socksName: 'se-got-wg-socks5-001.relays.mullvad.net', socksPort: 1080, socksHost: 'se-got-wg-socks5-001', city: 'Gothenburg', country: 'Sweden', cc: 'se', active: true, owned: true, messages: [] }]
+const T0 = 1_800_000_000_000
+const HOUR = 60 * 60 * 1000
+const SLOW = 10 * 60 * 1000
+
+/** @param {number} hours @returns {{ ts: number, relays: unknown[] }} */
+const listAged = hours => ({ ts: T0 - hours * HOUR, relays: STORED })
+
+// a Mullvad that answers its two addresses, and how often each was asked: [list, status messages]
+/** @param {any} w @param {() => any} [list] @returns {() => number[]} */
+function mullvad (w, list = () => ({ status: 200, body: API_LIST })) {
+  w.answer = (/** @type {{ url: string, via: string }} */ req) => req.url === LIST_URL ? list() : req.url === NOTES_URL ? { status: 200, body: API_NOTES } : named(req)
+  return () => [LIST_URL, NOTES_URL].map(url => w.fetches.filter((/** @type {{ url: string }} */ f) => f.url === url).length)
+}
+
+/** @param {any} w @param {number} ms */
+async function slowly (w, ms) {
+  for (let t = 0; t < ms; t += SLOW) {
+    w.fire('alarm', { name: 'slow' })
+    await w.advance(SLOW)
+  }
+}
+
+test('with only Tor and custom containers nothing is fetched from Mullvad, with Settings open, for two days, or when an exit fails', LIMIT, async () => {
+  for (const relayCache of [undefined, listAged(72)]) {
+    const label = relayCache ? 'a stored list' : 'no stored list'
+    // a server's name on a custom exit, which only a changed store can hold
+    const named = relayCache ? ON_EXIT : { ...ON_EXIT, socksHost: RELAY.socksHost }
+    const w = world({ containers: { [ID]: TOR, [OTHER]: named, 'firefox-default': ON_EXIT }, customExits: [EXIT], ...(relayCache ? { relayCache } : {}) })
+    /** @type {string[]} */
+    const notified = []
+    w.ctx.browser.notifications.create = (/** @type {string} */ id) => notified.push(id)
+    const asked = mullvad(w)
+    await w.advance(30_000)
+    assert.deepEqual(await w.message({ cmd: 'settingsOpened' }), { ok: true }, label)
+    await slowly(w, 49 * HOUR)
+    w.eval(`markHealth('${OTHER}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+    w.eval(`markHealth('${OTHER}', 'unchecked', '')`)
+    await w.advance(30_000)
+    assert.deepEqual(asked(), [0, 0], label)
+    const st = await w.message({ cmd: 'getState' })
+    assert.deepEqual([st.relays.count, st.relays.ts, st.relays.offline, st.relays.notices], relayCache ? [1, relayCache.ts, [], []] : [0, 0, [], []], label)
+    assert.deepEqual(notified, [], label)
+    assert.ok(!w.logs.some((/** @type {string} */ l) => /relay refresh failed|no status messages/.test(l)), label)
+    assert.deepEqual(w.store.relayCache, relayCache, label)
+  }
+})
+
+test('the list is fetched when a page asks for it, and the status messages come with it', LIMIT, async () => {
+  const w = world({ containers: { [ID]: TOR } })
+  const asked = mullvad(w)
+  await w.advance(30_000)
+  assert.deepEqual(asked(), [0, 0])
+  const first = await w.message({ cmd: 'getRelays' })
+  assert.deepEqual([first.relays.length, first.ts], [1, w.now])
+  assert.deepEqual(asked(), [1, 0])
+  await w.advance(30_000)
+  assert.deepEqual(asked(), [1, 1])
+  assert.deepEqual((await w.message({ cmd: 'getState' })).relays.notices, ['Upgrading.'])
+  assert.equal(w.store.relayCache.ts, first.ts)
+  assert.equal((await w.message({ cmd: 'getRelays' })).ts, first.ts)
+  await w.advance(30_000)
+  assert.deepEqual(asked(), [1, 1], 'a list under a day old is answered from the stored copy')
+  assert.equal((await w.message({ cmd: 'getRelays', force: true })).relays.length, 1)
+  assert.deepEqual(asked(), [2, 2], 'Refresh fetches both and waits for both')
+  await slowly(w, 49 * HOUR)
+  assert.deepEqual(await w.message({ cmd: 'settingsOpened' }), { ok: true })
+  assert.deepEqual(asked(), [2, 2], 'nothing since, with no container on Mullvad')
+  assert.equal((await w.message({ cmd: 'getRelays' })).relays.length, 1)
+  assert.deepEqual(asked(), [3, 2], 'asked for again once it is over a day old')
+})
+
+test('the first container put on Mullvad refreshes a list over a day old or absent, and leaves a newer one', LIMIT, async () => {
+  for (const [label, relayCache, host, expected] of /** @type {[string, any, string, number[]][]} */ ([
+    ['the tunnel exit, a list of 25 hours', listAged(25), 'mullvad-direct', [1, 1]],
+    ['the tunnel exit, no list', undefined, 'mullvad-direct', [1, 1]],
+    ['the tunnel exit, a list of 23 hours', listAged(23), 'mullvad-direct', [0, 0]],
+    ['a server, a list of 25 hours', listAged(25), 'se-got-wg-001', [1, 1]],
+    ['a server, a list of 23 hours', listAged(23), 'se-got-wg-001', [0, 0]]
+  ])) {
+    const w = world({ containers: { [OTHER]: TOR }, ...(relayCache ? { relayCache } : {}) })
+    w.ctx.browser.dns.resolve = async () => ({ addresses: ['10.124.0.20'], isTRR: false })
+    const asked = mullvad(w)
+    await w.advance(30_000)
+    assert.deepEqual(asked(), [0, 0], label)
+    assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: ID, host }), { ok: true }, label)
+    await w.advance(1000)
+    assert.deepEqual(asked(), host === 'mullvad-direct' ? [0, 0] : [expected[0], 0], label)
+    await w.advance(40_000)
+    assert.deepEqual(asked(), expected, label)
+    if (expected[0]) assert.equal(w.store.relayCache.ts > T0, true, label)
+    else assert.deepEqual(w.store.relayCache, relayCache, label)
+  }
+})
+
+test('the list is refreshed once a day while a container is on Mullvad, also across a restart within the day', LIMIT, async () => {
+  const first = world({ containers: { [ID]: RELAY, [OTHER]: TOR }, relayCache: listAged(1) })
+  const asked = mullvad(first)
+  await first.advance(30_000)
+  await slowly(first, 13 * HOUR)
+  assert.deepEqual(asked(), [0, 0])
+
+  const second = world({ ...first.store, relayCache: listAged(14) })
+  const again = mullvad(second)
+  await second.advance(30_000)
+  assert.deepEqual(again(), [0, 0], 'not at the start, the list is 14 hours old')
+  await slowly(second, 10 * HOUR - SLOW)
+  assert.deepEqual(again(), [0, 0], 'not before the day is over')
+  await slowly(second, 2 * SLOW)
+  assert.deepEqual(again(), [1, 1], 'ten hours into a session that began with a list of 14 hours')
+  const at = second.store.relayCache.ts
+  assert.ok(at > T0 + 10 * HOUR - SLOW && at < T0 + 10 * HOUR + 2 * SLOW)
+  await slowly(second, 24 * HOUR - 2 * SLOW)
+  assert.deepEqual(again(), [1, 1])
+  await slowly(second, 3 * SLOW)
+  assert.deepEqual(again(), [2, 2], 'and a day after that')
+
+  const third = world({ ...first.store, relayCache: listAged(30) })
+  const late = mullvad(third)
+  await third.advance(1)
+  assert.deepEqual(late(), [0, 0])
+  await third.advance(40_000)
+  assert.deepEqual(late(), [1, 1], 'at the start, when Firefox was closed past the day')
+  assert.ok(third.store.relayCache.ts > T0 && third.store.relayCache.ts <= T0 + 20_000)
+})
+
+test('a load that stops at the alarms still refreshes a list over a day old at the start', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(25) }, [], (browser) => {
+    browser.alarms.create = () => {
+      throw new Error('no alarms here')
+    }
+  })
+  const asked = mullvad(w)
+  assert.match(w.loadError, /no alarms here/)
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [1, 1])
+  w.eval(`markHealth('${ID}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+  assert.equal(w.eval(`state.containers['${ID}'].health`), 'down')
+})
+
+test('the stored list is read before a refresh is decided on', LIMIT, async () => {
+  let release = () => {}
+  const held = new Promise((resolve) => {
+    release = () => resolve(undefined)
+  })
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(1) }, [], (browser) => {
+    const get = browser.storage.local.get
+    browser.storage.local.get = async (/** @type {string | string[]} */ keys) => {
+      if (keys === 'relayCache') await held
+      return get(keys)
+    }
+  })
+  w.eval('Math.random = () => 0')
+  const asked = mullvad(w)
+  assert.equal(w.loadError, '')
+  await w.advance(5000)
+  assert.deepEqual(asked(), [0, 0])
+  release()
+  await w.advance(5000)
+  assert.deepEqual(asked(), [0, 0])
+  assert.equal(w.eval('relayMemo.relays.length'), 1)
+})
+
+test('when the last container leaves Mullvad the fetching stops, and the stored list is kept', LIMIT, async () => {
+  for (const leave of [{ cmd: 'unassign', cookieStoreId: ID }, { cmd: 'assign', cookieStoreId: ID, host: `custom:${EXIT.id}` }, { cmd: 'assign', cookieStoreId: ID, host: 'tor:tor' }]) {
+    const label = JSON.stringify(leave)
+    const w = world({ containers: { [ID]: TUNNEL, [OTHER]: TOR }, customExits: [EXIT], relayCache: listAged(25) })
+    const asked = mullvad(w)
+    await w.advance(40_000)
+    assert.deepEqual(asked(), [1, 1], label)
+    await slowly(w, 23 * HOUR)
+    assert.equal((await w.message(leave)).ok, true, label)
+    await slowly(w, 49 * HOUR)
+    assert.deepEqual(await w.message({ cmd: 'settingsOpened' }), { ok: true }, label)
+    await w.advance(40_000)
+    assert.deepEqual(asked(), [1, 1], label)
+    assert.equal(w.store.relayCache.relays.length, 1, label)
+    const st = await w.message({ cmd: 'getState' })
+    assert.deepEqual([st.relays.count, st.relays.ts], [1, w.store.relayCache.ts], label)
+    assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: 'firefox-container-3', host: 'mullvad-direct' }), { ok: true }, label)
+    await w.advance(40_000)
+    assert.deepEqual(asked(), [2, 2], `${label}, and it starts again with the next container`)
+  }
+
+  const w = world({ containers: { [ID]: TUNNEL }, relayCache: listAged(25) })
+  const asked = mullvad(w)
+  await w.advance(5000)
+  assert.equal((await w.message({ cmd: 'unassign', cookieStoreId: ID })).ok, true)
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [0, 0], 'it left while the refresh was waiting its turn')
+})
+
+test('a container counts as on Mullvad by the provider of its exit in the list in force, and by nothing else', LIMIT, async () => {
+  const mullvadChecked = { ...EXIT, check: 'mullvad' }
+  for (const [label, storage, expected] of /** @type {[string, Record<string, unknown>, number][]} */ ([
+    ['a server stored by 1.0.10', { containers: { [ID]: RELAY } }, 1],
+    ['a server', { containers: { [ID]: { ...RELAY, provider: 'mullvad' } } }, 1],
+    ['the tunnel exit', { containers: { [ID]: TUNNEL } }, 1],
+    ['the tunnel exit on private windows', { containers: { 'firefox-private': { ...TUNNEL, provider: 'mullvad' } } }, 1],
+    ['a server among others', { containers: { [ID]: TOR, [OTHER]: ON_EXIT, 'firefox-container-3': RELAY2 }, customExits: [EXIT] }, 1],
+    ['Tor', { containers: { [ID]: TOR } }, 0],
+    ['a custom exit', { containers: { [ID]: ON_EXIT }, customExits: [EXIT] }, 0],
+    ['a custom exit checked with Mullvad', { containers: { [ID]: { ...ON_EXIT, check: 'mullvad' } }, customExits: [mullvadChecked] }, 0],
+    ['a Tor port with a server\'s names on it', { containers: { [ID]: { ...TOR, socksHost: RELAY.socksHost, city: 'Gothenburg' } } }, 0],
+    ['a custom exit at a server\'s address', { containers: { [ID]: { ...ON_EXIT, ip: RELAY.ip, socksHost: RELAY.socksHost } }, customExits: [EXIT] }, 0],
+    ['a Tor port stored under a server\'s name', { containers: { [ID]: { ...TOR, host: RELAY.host } } }, 0],
+    ['the tunnel exit\'s name on a Tor port', { containers: { [ID]: { ...TOR, host: TUNNEL.host } } }, 0],
+    ['an entry that is no exit', { containers: { [ID]: 'x' } }, 0],
+    ['an empty entry', { containers: { [ID]: {} } }, 0],
+    ['a server beside an empty entry', { containers: { [ID]: RELAY, [OTHER]: {} } }, 1],
+    ['an entry that names Mullvad and has no address', { containers: { [ID]: { provider: 'mullvad', host: RELAY.host, socksHost: RELAY.socksHost } } }, 0],
+    ['a server left by a container Firefox no longer lists', { containers: { 'firefox-container-99': RELAY } }, 1],
+    ['no exits', { containers: {} }, 0],
+    ['a list of exits that cannot be read', { containers: 'x' }, 0]
+  ])) {
+    const w = world({ ...storage, relayCache: listAged(25) })
+    const asked = mullvad(w)
+    await w.advance(40_000)
+    await slowly(w, 2 * HOUR)
+    assert.deepEqual(asked(), [expected, expected], label)
+  }
+
+  const gone = world({ containers: { [ID]: RELAY }, relayCache: listAged(23) })
+  const asked = mullvad(gone)
+  await gone.advance(1000)
+  gone.fire('identityRemoved', { contextualIdentity: { cookieStoreId: ID } })
+  await gone.advance(1000)
+  await gone.set({ containers: { [ID]: RELAY } })
+  await slowly(gone, 3 * HOUR)
+  assert.deepEqual(asked(), [0, 0], 'a container on record as removed, its exit stored again')
+
+  const blocked = world({ containers: { [ID]: RELAY }, relayCache: listAged(25) })
+  const still = mullvad(blocked)
+  const up = blocked.answer
+  blocked.answer = (/** @type {{ url: string, via: string }} */ req) => req.url.startsWith('https://am.i.mullvad.net') ? { status: 200, body: JSON.stringify({ mullvad_exit_ip: false }) } : up(req)
+  await blocked.advance(40_000)
+  assert.equal(blocked.eval(`exitState(state.containers['${ID}']).open`), false)
+  assert.deepEqual(still(), [1, 1], 'a blocked container is still on Mullvad')
+})
+
+test('while No container is on an exit that is not open the list is not asked for, and it is once the exit is', LIMIT, async () => {
+  const w = world({ containers: { 'firefox-default': RELAY }, relayCache: listAged(25) })
+  const asked = mullvad(w)
+  const up = w.answer
+  w.answer = (/** @type {{ url: string, via: string }} */ req) => req.url.startsWith('https://am.i.mullvad.net') ? { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' } : up(req)
+  await w.advance(40_000)
+  await slowly(w, 2 * HOUR)
+  assert.equal(w.eval('exitState(state.containers[\'firefox-default\']).open'), false)
+  const lists = () => w.fetches.filter((/** @type {{ url: string }} */ f) => f.url === LIST_URL)
+  assert.deepEqual(asked(), [1, 0], 'the one try a failing server makes, as before')
+  assert.equal(lists()[0].gate, 'cancelled')
+  w.answer = up
+  await w.message({ cmd: 'probe', cookieStoreId: 'firefox-default' })
+  assert.equal(w.eval('exitState(state.containers[\'firefox-default\']).open'), true)
+  w.fire('alarm', { name: 'slow' })
+  await w.advance(15_000)
+  assert.deepEqual(asked(), [2, 0])
+  assert.deepEqual([lists()[1].via, lists()[1].gate], [`${RELAY.ip}:1080`, 'allowed'])
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [2, 1])
+})
+
+test('a list that does not load is asked for again an hour later, and a page that asks is not held to that', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(25) })
+  const asked = mullvad(w, () => ({ status: 503, body: '' }))
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [1, 0])
+  await slowly(w, 5 * SLOW)
+  assert.deepEqual(asked(), [1, 0])
+  await slowly(w, 2 * SLOW)
+  assert.deepEqual(asked(), [2, 0])
+  await slowly(w, 6 * SLOW)
+  assert.deepEqual(asked(), [3, 0])
+  assert.equal(w.store.relayCache.ts, listAged(25).ts)
+  assert.equal((await w.message({ cmd: 'getRelays' })).relays.length, 1)
+  assert.deepEqual(asked(), [4, 0])
+  w.eval(`markHealth('${ID}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+  await w.advance(1000)
+  assert.deepEqual(asked(), [5, 0], 'a failing server asks at once, whatever the daily try did')
+  await slowly(w, 6 * SLOW)
+  assert.deepEqual(asked(), [5, 0], 'and the daily try waits out the hour after that one too, past its own')
+  await slowly(w, SLOW)
+  assert.deepEqual(asked(), [6, 0])
+})
+
+test('the status messages do not follow a list the background fetched once the last container has left', LIMIT, async () => {
+  for (const how of ['daily', 'failing']) {
+    const w = world({ containers: { [ID]: RELAY, [OTHER]: TOR }, relayCache: listAged(how === 'daily' ? 25 : 5) })
+    let arrive = () => {}
+    const held = new Promise((resolve) => {
+      arrive = () => resolve({ status: 200, body: API_LIST })
+    })
+    const asked = mullvad(w, () => held)
+    await w.advance(how === 'daily' ? 15_000 : 1000)
+    if (how === 'failing') w.eval(`markHealth('${ID}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+    await w.advance(100)
+    assert.deepEqual(asked(), [1, 0], how)
+    assert.equal((await w.message({ cmd: 'unassign', cookieStoreId: ID })).ok, true, how)
+    arrive()
+    await w.advance(60_000)
+    assert.deepEqual(asked(), [1, 0], how)
+    assert.ok(w.store.relayCache.ts > T0, how)
+  }
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(25) })
+  const asked = mullvad(w)
+  await w.advance(12_000)
+  assert.deepEqual(asked(), [1, 0])
+  assert.equal((await w.message({ cmd: 'unassign', cookieStoreId: ID })).ok, true)
+  await w.advance(60_000)
+  assert.deepEqual(asked(), [1, 0], 'it left between the list and its status messages')
+})
+
+test('a list dated ahead of the clock is due, for the daily refresh and for a page that asks', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(25) })
+  const asked = mullvad(w)
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [1, 1])
+  w.lag = 30 * 24 * HOUR
+  assert.ok(w.eval('relayMemo.ts > Date.now()'))
+  await slowly(w, 2 * SLOW)
+  assert.deepEqual(asked(), [2, 2], 'the clock was set back a month while Firefox ran')
+  assert.ok(w.eval('relayMemo.ts <= Date.now()'))
+  w.lag = 60 * 24 * HOUR
+  assert.equal((await w.message({ cmd: 'getRelays' })).relays.length, 1)
+  assert.deepEqual(asked(), [3, 2])
+})
+
+test('DNS-over-HTTPS is looked for under a name that is not Mullvad\'s while no container is on Mullvad', LIMIT, async () => {
+  const PLAIN = 'firefox.settings.services.mozilla.com'
+  const MULLVAD = 'am.i.mullvad.net'
+  for (const [label, storage, expected] of /** @type {[string, Record<string, unknown>, string][]} */ ([
+    ['no exits', {}, PLAIN],
+    ['Tor and a custom exit', { containers: { [ID]: TOR, [OTHER]: ON_EXIT }, customExits: [EXIT] }, PLAIN],
+    ['a custom exit checked with Mullvad', { containers: { [ID]: { ...ON_EXIT, check: 'mullvad' } }, customExits: [{ ...EXIT, check: 'mullvad' }] }, PLAIN],
+    ['a server', { containers: { [ID]: RELAY, [OTHER]: TOR } }, MULLVAD],
+    ['the tunnel exit', { containers: { 'firefox-private': TUNNEL } }, MULLVAD]
+  ])) {
+    const w = world({ ...storage, prefsAck: true, relayCache: listAged(1) })
+    /** @type {string[]} */
+    const names = []
+    /** @type {string[]} */
+    const notified = []
+    let trr = false
+    w.ctx.browser.dns.resolve = async (/** @type {string} */ name) => {
+      names.push(name)
+      return { addresses: ['192.0.2.1'], isTRR: trr }
+    }
+    w.ctx.browser.notifications.create = (/** @type {string} */ id) => notified.push(id)
+    mullvad(w)
+    await w.advance(30_000)
+    await slowly(w, 3 * SLOW)
+    await w.set({ strict: false })
+    await w.advance(1000)
+    assert.ok(names.length >= 5, label)
+    assert.deepEqual([...new Set(names)], [expected], label)
+    assert.deepEqual([(await w.message({ cmd: 'getState' })).dohActive, w.store.prefsAck, notified], [false, true, []], label)
+    trr = true
+    await slowly(w, SLOW)
+    assert.deepEqual([(await w.message({ cmd: 'getState' })).dohActive, w.store.prefsAck, notified], [true, false, ['bulkhead-doh']], label)
+    trr = false
+    await slowly(w, SLOW)
+    assert.equal((await w.message({ cmd: 'getState' })).dohActive, false, label)
+    assert.deepEqual([...new Set(names)], [expected], label)
+  }
+
+  const w = world({ containers: { [ID]: TOR } })
+  /** @type {string[]} */
+  const names = []
+  w.ctx.browser.dns.resolve = async (/** @type {string} */ name) => {
+    names.push(name)
+    return { addresses: ['10.124.0.20'], isTRR: false }
+  }
+  mullvad(w)
+  await w.advance(1000)
+  const joined = names.length
+  assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: OTHER, host: 'mullvad-direct' }), { ok: true })
+  await slowly(w, 2 * SLOW)
+  assert.deepEqual([...new Set(names.slice(0, joined))], [PLAIN])
+  assert.deepEqual([...new Set(names.slice(joined))], [MULLVAD], 'from the settings read that put a container on Mullvad')
+  const left = names.length
+  assert.equal((await w.message({ cmd: 'unassign', cookieStoreId: OTHER })).ok, true)
+  await slowly(w, 2 * SLOW)
+  assert.deepEqual([...new Set(names.slice(left))], [PLAIN])
+})
+
+test('an answer made only of unspecified or loopback addresses says nothing about DNS-over-HTTPS', LIMIT, async () => {
+  const w = await started({})
+  const seen = w.eval('dohSeen')
+  for (const [answer, verdict] of /** @type {[Record<string, unknown>, boolean | undefined][]} */ ([
+    [{ isTRR: true, addresses: ['192.0.2.1'] }, true],
+    [{ isTRR: 'true', addresses: ['192.0.2.1'] }, true],
+    [{ isTRR: true, addresses: ['127.0.0.1'] }, true],
+    [{ isTRR: true, addresses: ['0.0.0.0', '::'] }, true],
+    [{ isTRR: true, addresses: [] }, true],
+    [{ isTRR: true }, true],
+    [{ isTRR: false, addresses: ['192.0.2.1'] }, false],
+    [{ isTRR: 'false', addresses: ['192.0.2.1'] }, false],
+    [{ isTRR: 1, addresses: ['192.0.2.1'] }, false],
+    [{ addresses: ['192.0.2.1'] }, false],
+    [{ isTRR: false, addresses: [] }, false],
+    [{ isTRR: false }, false],
+    [{}, false],
+    [{ isTRR: false, addresses: '127.0.0.1' }, false],
+    [{ isTRR: false, addresses: null }, false],
+    ...['0.0.0.0', '::', '127.0.0.1', '127.0.0.53', '127.1.2.3', '127.255.255.254', '::1', '::ffff:0.0.0.0', '::ffff:127.0.0.1', '::ffff:127.9.9.9', '::FFFF:127.0.0.1', '::ffff:7f00:1', '::ffff:0:0', '0:0:0:0:0:0:0:0', '0:0:0:0:0:0:0:1', '0:0:0:0:0:ffff:7f00:1']
+      .map(a => /** @type {[Record<string, unknown>, undefined]} */ ([{ isTRR: false, addresses: [a] }, undefined])),
+    [{ isTRR: false, addresses: ['0.0.0.0', '::'] }, undefined],
+    [{ isTRR: false, addresses: ['127.0.0.1', '::1'] }, undefined],
+    [{ isTRR: 'false', addresses: ['::1', '::ffff:127.0.0.1', '0.0.0.0'] }, undefined],
+    [{ addresses: ['127.0.0.1'] }, undefined],
+    ...['192.0.2.1', '128.0.0.1', '126.255.255.255', '0.0.0.1', '1.0.0.0', '10.0.0.127', '1.127.0.0', '1127.0.0.1', '1.127.0.0.1', '::2', '1::', '1::1', 'fe80::1', '2001:db8::1', '::ffff:128.0.0.1', '::ffff:126.0.0.1', '::ffff:0.0.0.1', '::ffff:1.0.0.0', '::ffff:10.0.0.127', '::ffff:10.127.0.1', '::ffff:8000:1', '::ffff:0:1', '::ffff:1:0', '::fffe:7f00:1', '64:ff9b::7f00:1', '::7f00:1', '127.0.0.1.example.org', 'localhost', '127.0.0.1/8', '127.0.0', '', ' 127.0.0.1', '[::1]', '::1%lo', '::1]/[::', '::1]#', '::]?[::1']
+      .flatMap(a => /** @type {[Record<string, unknown>, boolean][]} */ ([[{ isTRR: false, addresses: [a] }, false], [{ isTRR: false, addresses: ['127.0.0.1', a, '::1'] }, false]])),
+    [{ isTRR: false, addresses: ['0.0.0.0', 7] }, false],
+    [{ isTRR: false, addresses: [null] }, false],
+    [{ isTRR: false, addresses: [['127.0.0.1']] }, false]
+  ])) assert.equal(seen(answer), verdict, JSON.stringify(answer))
+})
+
+test('a lookup answered with an address that goes nowhere is followed by one for a second name, and nothing is concluded from two of them', LIMIT, async () => {
+  const PLAIN = 'firefox.settings.services.mozilla.com'
+  const MULLVAD = 'am.i.mullvad.net'
+  const SECOND = 'example.org'
+  const REAL = { addresses: ['192.0.2.1'], isTRR: false }
+  const REAL_DOH = { addresses: ['192.0.2.1'], isTRR: true }
+  const HOSTS = { addresses: ['0.0.0.0'], isTRR: false }
+  const FAILS = new Error('NS_ERROR_UNKNOWN_HOST')
+  for (const [label, storage, first] of /** @type {[string, Record<string, unknown>, string][]} */ ([
+    ['only Tor', { containers: { [ID]: TOR } }, PLAIN],
+    ['no exits', {}, PLAIN],
+    ['a server', { containers: { [ID]: RELAY, [OTHER]: TOR } }, MULLVAD]
+  ])) {
+    const w = world({ ...storage, prefsAck: true, relayCache: listAged(1) })
+    /** @type {string[]} */
+    let names = []
+    /** @type {string[]} */
+    const notified = []
+    /** @type {Record<string, unknown>} */
+    let answers = { [first]: REAL, [SECOND]: REAL }
+    w.ctx.browser.dns.resolve = async (/** @type {string} */ name, /** @type {string[]} */ flags) => {
+      names.push(name)
+      assert.deepEqual([...flags], ['bypass_cache'], label)
+      if (answers[name] instanceof Error) throw answers[name]
+      return answers[name]
+    }
+    w.ctx.browser.notifications.create = (/** @type {string} */ id) => notified.push(id)
+    mullvad(w)
+    await w.advance(30_000)
+    /** @param {unknown} one @param {unknown} two @param {'alarm' | 'call'} [by] */
+    const check = async (one, two, by = 'call') => {
+      answers = { [first]: one, [SECOND]: two }
+      names = []
+      if (by === 'alarm') w.fire('alarm', { name: 'slow' })
+      else await w.eval('checkDoh()')
+      await w.advance(1000)
+      return [names, (await w.message({ cmd: 'getState' })).dohActive, w.store.prefsAck, notified.length]
+    }
+    const say = (/** @type {string} */ what) => `${label}: ${what}`
+
+    assert.deepEqual(await check(REAL, REAL_DOH, 'alarm'), [[first], false, true, 0], say('one lookup at an alarm'))
+    assert.deepEqual(await check(REAL, REAL_DOH), [[first], false, true, 0], say('a real address is believed, and the second name is not asked'))
+    assert.deepEqual(await check({ addresses: [], isTRR: false }, REAL_DOH), [[first], false, true, 0], say('an empty answer means what it did'))
+    assert.deepEqual(await check(FAILS, REAL_DOH), [[first], false, true, 0], say('a lookup that fails means what it did'))
+    assert.deepEqual(await check({ addresses: ['127.0.0.1', '192.0.2.1'], isTRR: false }, REAL_DOH), [[first], false, true, 0], say('one real address among loopbacks'))
+
+    assert.deepEqual(await check(HOSTS, HOSTS), [[first, SECOND], false, true, 0], say('never known, and still not'))
+    assert.deepEqual(await check(HOSTS, FAILS), [[first, SECOND], false, true, 0], say('never known, the second failing'))
+
+    assert.deepEqual(await check(HOSTS, REAL_DOH, 'alarm'), [[first, SECOND], true, false, 1], say('seen through the second name'))
+    assert.deepEqual(await check({ addresses: ['::1', '127.0.0.1'], isTRR: false }, { addresses: ['::', '0.0.0.0'], isTRR: false }), [[first, SECOND], true, false, 1], say('known on, and two answers that say nothing leave it on'))
+    assert.deepEqual(await check(HOSTS, FAILS), [[first, SECOND], true, false, 1], say('known on, the second failing'))
+    assert.deepEqual(await check(HOSTS, { isTRR: false }), [[first, SECOND], false, false, 1], say('off by a second answer that holds no address'))
+    assert.deepEqual(await check({ addresses: ['127.0.0.1'], isTRR: true }, REAL), [[first], true, false, 2], say('a loopback answer that came over DNS-over-HTTPS'))
+    assert.deepEqual(await check(HOSTS, REAL), [[first, SECOND], false, false, 2], say('off through the second name'))
+    assert.deepEqual(await check(HOSTS, { addresses: ['127.0.0.1'], isTRR: 'true' }), [[first, SECOND], true, false, 3], say('on again, by a second answer that is itself loopback'))
+    assert.deepEqual(await check(REAL, REAL_DOH), [[first], false, false, 3], say('the first name decides when it can'))
+  }
+
+  const w = world({ containers: { [ID]: TOR, [OTHER]: ON_EXIT }, customExits: [EXIT] })
+  /** @type {string[]} */
+  const names = []
+  w.ctx.browser.dns.resolve = async (/** @type {string} */ name) => {
+    names.push(name)
+    return HOSTS
+  }
+  mullvad(w)
+  await w.advance(30_000)
+  await slowly(w, 3 * SLOW)
+  await w.set({ strict: false })
+  await w.advance(1000)
+  assert.ok(names.length >= 10)
+  assert.deepEqual([...new Set(names)], [PLAIN, SECOND])
+  assert.deepEqual(names.filter((_, i) => i % 2 === 0).every(n => n === PLAIN), true)
+})
+
+test('a server that fails refreshes a list over an hour old at once, whatever the daily refresh last did', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY }, relayCache: listAged(5) })
+  const asked = mullvad(w)
+  await w.advance(30_000)
+  await slowly(w, 3 * SLOW)
+  assert.deepEqual(asked(), [0, 0])
+  w.eval(`markHealth('${ID}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+  await w.advance(100)
+  assert.deepEqual(asked(), [1, 0])
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [1, 1])
+})
+
+test('Settings asks for the status messages once a session, and only while a container is on Mullvad', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY, [OTHER]: TOR }, relayCache: listAged(1) })
+  const asked = mullvad(w)
+  await w.advance(30_000)
+  assert.deepEqual(asked(), [0, 0])
+  assert.deepEqual(await w.message({ cmd: 'settingsOpened' }), { ok: true })
+  assert.deepEqual(asked(), [0, 1])
+  assert.deepEqual((await w.message({ cmd: 'getState' })).relays.notices, ['Upgrading.'])
+  assert.deepEqual(await w.message({ cmd: 'settingsOpened' }), { ok: true })
+  assert.deepEqual(asked(), [0, 1])
+})
+
+test('a server that left the list is still warned about and refused, and only for a container on Mullvad', LIMIT, async () => {
+  const w = world({ containers: { [ID]: RELAY2, [OTHER]: { ...TOR, host: 'se-sto-wg-001' } }, relayCache: listAged(25) })
+  /** @type {string[]} */
+  const notified = []
+  w.ctx.browser.notifications.create = (/** @type {string} */ id) => notified.push(id)
+  const asked = mullvad(w)
+  await w.advance(40_000)
+  assert.deepEqual(asked(), [1, 1])
+  const st = await w.message({ cmd: 'getState' })
+  assert.deepEqual(st.relays.offline.map((/** @type {{ cookieStoreId: string, host: string, listed: boolean }} */ o) => [o.cookieStoreId, o.host, o.listed]), [[ID, 'se-sto-wg-001', false]])
+  assert.deepEqual(notified, ['bulkhead-offline-se-sto-wg-001'])
+  const out = await w.message({ cmd: 'assign', cookieStoreId: 'firefox-container-3', host: 'se-sto-wg-001' })
+  assert.deepEqual(out, { ok: false, error: 'Unknown server se-sto-wg-001.' })
+  assert.deepEqual(asked(), [1, 1])
+})
+
 test('the settings page is sent to a place from a fixed list, kept in memory and taken once', LIMIT, async () => {
   const added = { id: 'aaaaaaaaaaaa', port: 9060, label: 'second', check: 'local' }
   const w = await started({ customExits: [EXIT], torPorts: [{ id: 'tor', check: 'local' }, added] })

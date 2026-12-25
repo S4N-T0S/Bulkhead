@@ -2,7 +2,7 @@
 const test = require('node:test')
 const assert = require('node:assert')
 const providers = require('../../src/providers.js')
-const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, CHECKERS, CHECKS_FOR } = providers
+const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, CHECKERS, CHECKS_FOR } = providers
 const { usableProxy, opensWith, startingHealth, exitState } = require('../../src/decide.js')
 
 const RELAY = { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
@@ -1474,4 +1474,89 @@ test('the port the Tor tab opens on follows what is known, and a later answer do
   assert.equal(torPick('', false, { ...TOR, host: 'tor:ffffffffffff', port: 9999 }, seenPorts(false, true)), 'browser')
   assert.equal(torPick('tor', true, none, []), '')
   assert.equal(torPick('', false, none, 'x'), '')
+})
+
+test('a picker opens on the tab it was asked for, then on the container\'s own, then on what the other containers use', () => {
+  const ALL = ['mullvad', 'tor', 'custom']
+  const on = (/** @type {string[]} */ ...list) => Object.fromEntries(list.map((provider, i) => [`firefox-container-${i + 1}`, { provider, ip: '10.124.0.20', port: 1080 }]))
+  for (const [asked, mine, containers, offered, tab] of /** @type {[unknown, unknown, unknown, string[], string][]} */ ([
+    ['tor', 'custom', on('mullvad'), ALL, 'tor'],
+    ['custom', undefined, on('tor'), ALL, 'custom'],
+    ['mullvad', 'tor', on('tor'), ALL, 'mullvad'],
+    ['tor', 'custom', on('tor', 'custom'), ['mullvad', 'custom'], 'custom'],
+    ['', 'tor', on('tor', 'mullvad'), ALL, 'tor'],
+    [undefined, 'custom', on('custom', 'mullvad'), ALL, 'custom'],
+    [undefined, 'mullvad', on('mullvad', 'tor'), ALL, 'mullvad'],
+    [undefined, 'tor', on('tor'), ['mullvad', 'custom'], 'mullvad'],
+    [undefined, undefined, {}, ALL, 'mullvad'],
+    [undefined, undefined, undefined, ALL, 'mullvad'],
+    [undefined, undefined, 'x', ALL, 'mullvad'],
+    [undefined, undefined, on('mullvad'), ALL, 'mullvad'],
+    [undefined, undefined, on('tor', 'mullvad', 'custom'), ALL, 'mullvad'],
+    [undefined, undefined, on('tor'), ALL, 'tor'],
+    [undefined, undefined, on('custom'), ALL, 'custom'],
+    [undefined, undefined, on('custom', 'tor'), ALL, 'tor'],
+    [undefined, undefined, on('custom', 'tor'), ['mullvad', 'custom'], 'custom'],
+    [undefined, undefined, on('tor'), ['mullvad', 'custom'], 'mullvad'],
+    [undefined, undefined, on('', 'unknown'), ALL, 'mullvad'],
+    [undefined, undefined, { a: null, b: 'x', c: 7 }, ALL, 'mullvad'],
+    ['unknown', 'unknown', on('tor'), ALL, 'tor']
+  ])) assert.equal(openingTab(asked, mine, containers, offered), tab, JSON.stringify([asked, mine, containers, offered]))
+})
+
+test('a container that says Mullvad and has no usable address does not open a picker on Mullvad', () => {
+  const { usableProxy } = require('../../src/decide.js')
+  const ALL = ['mullvad', 'tor', 'custom']
+  const SERVER = { provider: 'mullvad', ip: '10.124.0.20', port: 1080 }
+  const TOR = { provider: 'tor', ip: '127.0.0.1', port: 9050 }
+  const CUSTOM = { provider: 'custom', ip: '203.0.113.5', port: 1080 }
+  for (const [entry, counts] of /** @type {[any, boolean][]} */ ([
+    [SERVER, true],
+    [{ ...SERVER, port: 1 }, true],
+    [{ ...SERVER, port: 65535 }, true],
+    [{ ...SERVER, ip: 'se-got-wg-socks5-001.relays.mullvad.net' }, true],
+    [{ ...SERVER, username: 'u', password: 'p', health: 'down' }, true],
+    [{ ...SERVER, username: null, password: undefined }, true],
+    [{ provider: 'mullvad' }, false],
+    [{ provider: 'mullvad', host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001' }, false],
+    [{ ...SERVER, ip: '' }, false],
+    [{ ...SERVER, ip: undefined }, false],
+    [{ ...SERVER, ip: null }, false],
+    [{ ...SERVER, ip: 7 }, false],
+    [{ ...SERVER, ip: '10.124.0.20 ' }, false],
+    [{ ...SERVER, ip: '10.124.0.20/8' }, false],
+    [{ ...SERVER, port: undefined }, false],
+    [{ ...SERVER, port: 0 }, false],
+    [{ ...SERVER, port: 65536 }, false],
+    [{ ...SERVER, port: 1080.5 }, false],
+    [{ ...SERVER, port: '1080' }, false],
+    [{ ...SERVER, username: 7 }, false],
+    [{ ...SERVER, password: 7 }, false],
+    [{ ...SERVER, provider: 'Mullvad' }, false],
+    [{ ...SERVER, provider: '' }, false],
+    [{ ip: '10.124.0.20', port: 1080 }, false],
+    [null, false],
+    ['mullvad', false]
+  ])) {
+    const label = JSON.stringify(entry)
+    assert.equal(Boolean(entry) && entry.provider === 'mullvad' && usableProxy(entry), counts, label)
+    assert.equal(openingTab(undefined, undefined, { a: TOR, b: entry }, ALL), counts ? 'mullvad' : 'tor', label)
+    assert.equal(openingTab(undefined, undefined, { a: entry, b: CUSTOM }, ALL), counts ? 'mullvad' : 'custom', label)
+    assert.equal(openingTab(undefined, undefined, { a: entry, b: TOR, c: SERVER }, ALL), 'mullvad', label)
+    assert.equal(openingTab(undefined, undefined, { a: entry }, ALL), 'mullvad', label)
+    assert.equal(openingTab(undefined, undefined, { a: entry, b: TOR }, ['mullvad', 'custom']), 'mullvad', label)
+    assert.equal(openingTab('tor', 'mullvad', { a: entry, b: CUSTOM }, ALL), 'tor', label)
+    assert.equal(openingTab(undefined, 'mullvad', { a: entry, b: TOR }, ALL), 'mullvad', label)
+  }
+  assert.equal(openingTab(undefined, undefined, { a: { provider: 'tor' }, b: { provider: 'custom' } }, ALL), 'tor')
+  assert.equal(openingTab(undefined, undefined, { a: { provider: 'custom' } }, ALL), 'custom')
+})
+
+test('the list is asked for by the Mullvad tab alone, and once', () => {
+  assert.equal(wantsList('mullvad', false), true)
+  assert.equal(wantsList('mullvad', undefined), true)
+  assert.equal(wantsList('mullvad', true), false)
+  for (const tab of ['tor', 'custom', '', undefined, 'Mullvad', 'mullvad ']) {
+    for (const asked of [false, true]) assert.equal(wantsList(tab, asked), false, String(tab))
+  }
 })

@@ -313,6 +313,8 @@ declare var providers: {
   torPortOf(c: unknown, ports: unknown): TorPortView | undefined
   torCaption(c: unknown, ports: unknown): { text: string, level: '' | 'warn' }
   torPick(sel: unknown, touched: unknown, c: unknown, ports: unknown): string
+  openingTab(asked: unknown, mine: unknown, containers: unknown, offered: string[]): string
+  wantsList(tab: unknown, asked: unknown): boolean
   isIp(text: unknown): boolean
   parseCheckUrl(text: unknown): { url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' }
   readOwn(raw: unknown): OwnCheck | undefined

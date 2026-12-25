@@ -506,7 +506,9 @@
       const replaySince = await stamp()
       /** @param {string} url */
       const from = url => view.fetch(url, { cache: 'no-store' }).then(() => 'answered', () => 'failed')
-      const before = `${await from(replayed)}/${routeOf(replayed)}/${blockReason(replayed)}`
+      const first = await from(replayed)
+      await waitFor(() => routeOf(replayed) !== 'unseen', 2000)
+      const before = `${first}/${routeOf(replayed)}/${blockReason(replayed)}`
       state.issued.get(replay).used = true
       routes.delete(replayed)
       const after = `${await from(replayed)}/${routeOf(replayed)}`

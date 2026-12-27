@@ -2812,6 +2812,33 @@ async function unassign (cookieStoreId, gone = false) {
   return wrote ? inForce(out) : out
 }
 
+// false if Firefox's list lacks it, null if Firefox won't say
+/** @param {string} id @returns {Promise<boolean | null>} */
+async function firefoxLists (id) {
+  try {
+    const list = await browser.contextualIdentities.query({})
+    return Array.isArray(list) ? list.some(i => i && i.cookieStoreId === id) : null
+  } catch {
+    return null
+  }
+}
+
+/** @returns {{ ok: false, code: string, error: string }} */
+function unsaid () {
+  return { ok: false, code: 'unsaid', error: fmt.UNSAID }
+}
+
+// An id Firefox doesn't list is closed instead of freed, or a tab still open
+// in it would go direct.
+/** @param {unknown} id @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function takeOff (id) {
+  if (typeof id !== 'string') return { ok: false, error: 'bad assignment' }
+  if (!CONTAINER_ID.test(id)) return unassign(id)
+  const here = await firefoxLists(id)
+  if (here === null) return unsaid()
+  return unassign(id, !here)
+}
+
 /** @param {unknown} assignments @returns {Promise<string[]>} */
 async function torHolders (assignments) {
   const called = await Promise.all(onTor(assignments).map(containerName))
@@ -3230,7 +3257,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     case 'assign':
       return assign(msg.cookieStoreId, msg.host)
     case 'unassign':
-      return unassign(msg.cookieStoreId)
+      return takeOff(msg.cookieStoreId)
     // A passing check leaves the takeover flags alone: it carries no tab, so
     // it cannot see a takeover. A page loading on the exit clears them.
     case 'probe':

@@ -330,6 +330,7 @@
   const ui = {
     stopAsk: '',
     stopMute: false,
+    failed: { id: '', text: '' },
     askedAt: 0,
     legend: false,
     /** @type {Record<string, boolean>} */
@@ -404,13 +405,24 @@
 
   /** @param {string} id @param {boolean} mute */
   async function stop (id, mute) {
+    ui.failed = { id: '', text: '' }
     const out = await send({ cmd: 'unassign', cookieStoreId: id })
-    if (!out || !out.ok) return
+    if (!out || !out.ok) return refused(id, out)
     if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
     ui.stopAsk = ''
     ui.stopMute = false
     await refresh()
     focusTable(`ch:${id}`, 'ch:firefox-default')
+  }
+
+  /** @param {string} id @param {any} out */
+  async function refused (id, out) {
+    if (out && out.damaged === true) return
+    ui.failed = { id, text: fmt.failed('remove', out) }
+    ui.stopAsk = ''
+    await refresh()
+    sayTable(ui.failed.text)
+    focusTable(`st:${id}`)
   }
 
   /** @param {string} id @param {string} who */
@@ -448,6 +460,7 @@
     // windows are the one place traffic would otherwise always go direct
     const rows = fmt.tableRows(identities, st0.containers, listed)
     if (ui.stopAsk && !containerOf(ui.stopAsk)) ui.stopAsk = ''
+    if (ui.failed.id && !rows.some(r => r.cookieStoreId === ui.failed.id)) ui.failed = { id: '', text: '' }
     let primaryUsed = false
     /** @type {HTMLElement[]} */
     const out = []
@@ -522,12 +535,13 @@
             dataPress: 'takes',
             ariaLabel: `${fmt.REMOVE} for ${who}`,
             ariaExpanded: st0.cookieNoteOff ? null : String(ui.stopAsk === id),
-            title: fmt.STOP_TIP,
+            title: ident.gone ? fmt.GONE.stopTip : fmt.STOP_TIP,
             text: fmt.REMOVE,
             onclick: (/** @type {MouseEvent} */ e) => {
               if (snapshot && snapshot.cookieNoteOff) return stop(id, false)
               ui.stopAsk = ui.stopAsk === id ? '' : id
               ui.stopMute = false
+              ui.failed = { id: '', text: '' }
               ui.askedAt = performance.now()
               renderContainers()
               if (ui.stopAsk) focusQuiet(() => inTable('leave-stay'), e.detail > 0)
@@ -557,6 +571,9 @@
 
       if (c && port && Object.hasOwn(ui.circ, id)) {
         out.push(h('tr', { class: 'askrow' }, h('td', { colSpan: 5 }, h('span', { class: 'sub', text: fmt.circuitsAsked(who, st0.torPerSite) }))))
+      }
+      if (ui.failed.id === id) {
+        out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner danger', text: ui.failed.text }))))
       }
       if (c && !locked && ui.stopAsk === id) {
         const w = fmt.stopWords(id, who, c, false, ident.gone === true)

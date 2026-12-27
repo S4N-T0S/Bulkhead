@@ -164,6 +164,7 @@
     setting: 'Could not change this setting.'
   }
   const NO_CONTAINER = 'This container no longer exists, so it cannot be given an exit.'
+  const UNSAID = 'Nothing was changed. Bulkhead could not find out whether this container still exists.'
 
   /**
    * @param {'assign' | 'circuit' | 'remove' | 'setting'} what
@@ -461,7 +462,7 @@
    * @returns {{ group: string, name: string, text: string, go: string, stay: string }}
    */
   function stopWords (id, name, c, short, gone) {
-    if (gone) return { group: 'Remove the deleted container\'s exit?', name: `${REMOVE} for ${name}`, text: 'This container was deleted, but its exit is still set. Remove it?', go: REMOVE, stay: 'Keep it' }
+    if (gone) return { group: 'Remove the deleted container\'s exit?', name: `${REMOVE} for ${name}`, text: 'This container was deleted, but its exit is still set. If you remove it, tabs still open in the container will be blocked.', go: REMOVE, stay: 'Keep it' }
     const builtin = !id.startsWith('firefox-container-')
     const it = short && plain(name).length > 18 ? 'this container' : name
     const who = id === 'firefox-private' ? 'private windows' : builtin ? (short ? 'these tabs' : 'tabs outside any container') : it
@@ -603,7 +604,7 @@
       ? ' Tor cannot carry calls, so a call would show your real or VPN address.'
       : ' With prefetching on, Firefox can look up the name of a link outside Tor.'
     if (by.names.length) return [`Locked on while ${nameList(by.names)} ${by.names.length === 1 ? 'is' : 'are'} on Tor.`, why]
-    if (by.stored) return ['Locked on while a deleted container is still set to use Tor.', ` Remove its exit in the table above.${why}`]
+    if (by.stored) return ['Locked on while a deleted container is still set to use Tor.', ` Remove its exit in the table above, and the lock ends when Firefox or Bulkhead next restarts.${why}`]
     return ['Locked on until Firefox or Bulkhead restarts, because a deleted container was on Tor.', why]
   }
 
@@ -877,6 +878,7 @@
     name: 'Deleted container',
     pill: 'Blocked: container deleted',
     badge: 'Blocked: container deleted. Close this tab.',
+    stopTip: 'Tabs still open in this container will be blocked.',
     text: 'This container was deleted. Bulkhead blocks the tabs that are still open in it, so close them.'
   }
 
@@ -1187,7 +1189,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, UNSAID, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

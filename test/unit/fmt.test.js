@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, checkedNow
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, UNSAID, checkedNow
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -520,11 +520,13 @@ test('the question before an exit is removed names who is asked about', () => {
     assert.deepEqual(stopWords('firefox-container-7', GONE.name, /** @type {any} */ (TOR), short, true), {
       group: 'Remove the deleted container\'s exit?',
       name: 'Remove exit for Deleted container',
-      text: 'This container was deleted, but its exit is still set. Remove it?',
+      text: 'This container was deleted, but its exit is still set. If you remove it, tabs still open in the container will be blocked.',
       go: 'Remove exit',
       stay: 'Keep it'
     })
   }
+  assert.equal(GONE.stopTip, 'Tabs still open in this container will be blocked.')
+  assert.doesNotMatch(`${GONE.stopTip} ${stopWords('firefox-container-7', GONE.name, /** @type {any} */ (TOR), false, true).text}`, /ordinary connection/)
   assert.match(stopWords('firefox-container-7', GONE.name, /** @type {any} */ (TOR), false, false).text, /^With no exit, Deleted container uses /)
 })
 
@@ -1135,8 +1137,8 @@ test('a switch that containers on Tor hold on says who holds it and why', () => 
   assert.deepEqual(lockWords('webrtc', { names: [], stored: false, gone: true }), [record, calls])
   assert.deepEqual(lockWords('prefetch', { names: [], stored: false, gone: true }), [record, links])
   const stored = 'Locked on while a deleted container is still set to use Tor.'
-  assert.deepEqual(lockWords('webrtc', { names: [], stored: true, gone: false }), [stored, ` Remove its exit in the table above.${calls}`])
-  assert.deepEqual(lockWords('prefetch', { names: [], stored: true, gone: true }), [stored, ` Remove its exit in the table above.${links}`])
+  assert.deepEqual(lockWords('webrtc', { names: [], stored: true, gone: false }), [stored, ` Remove its exit in the table above, and the lock ends when Firefox or Bulkhead next restarts.${calls}`])
+  assert.deepEqual(lockWords('prefetch', { names: [], stored: true, gone: true }), [stored, ` Remove its exit in the table above, and the lock ends when Firefox or Bulkhead next restarts.${links}`])
   for (const by of [{ names: ['Research'], stored: true, gone: true }, { names: ['Research'], stored: false, gone: true }, { names: ['Research'], stored: true, gone: false }]) {
     assert.deepEqual(lockWords('webrtc', by), ['Locked on while Research is on Tor.', calls])
   }
@@ -1675,6 +1677,11 @@ test('what is said of a service that hears from another exit follows who it hear
   assert.deepEqual(sharedLines('tor', 'mullvad', { exits: [], mullvad: true, tor: false }), ['Your Mullvad containers are already checked with Mullvad. It can tell your Tor containers belong to the same browser.'])
   assert.deepEqual(sharedLines('tor', 'wtfismyip', { exits: ['VPS Helsinki'], mullvad: false, tor: false }), ['VPS Helsinki is checked with wtfismyip too. It can tell that exit and your Tor containers belong to one browser.'])
   assert.deepEqual(sharedLines('tor', 'wtfismyip', { exits: ['VPS Helsinki', 'home'], mullvad: false, tor: false }), ['VPS Helsinki and home are checked with wtfismyip too. It can tell those exits and your Tor containers belong to one browser.'])
+})
+
+test('a press refused because Firefox gave no list of its containers says that nothing was changed', () => {
+  assert.equal(UNSAID, 'Nothing was changed. Bulkhead could not find out whether this container still exists.')
+  for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'unsaid', error: UNSAID }, inTab), UNSAID)
 })
 
 test('the containers a new check starts with are named once each, and deleted ones are counted', () => {

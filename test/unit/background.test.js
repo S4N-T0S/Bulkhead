@@ -2629,12 +2629,11 @@ test('an exit stored for a container that memory has not taken up yet goes on re
 
 test('an exit left for a container Firefox does not list can be taken off, and none is given to such a container', LIMIT, async () => {
   const ours = { value: 'proxy_only', levelOfControl: 'controlled_by_this_extension' }
-  const free = { value: 'default', levelOfControl: 'controllable_by_this_extension' }
   const off = { value: false, levelOfControl: 'controlled_by_this_extension' }
   const on = { value: true, levelOfControl: 'controllable_by_this_extension' }
   const DEAD = 'firefox-container-7'
   const ON_PORT = { ...TOR, host: `tor:${PORT.id}`, port: PORT.port }
-  const LOCKED = /^Locked on while a deleted container is still set to use Tor\. Remove its exit in the table above\. Tor cannot carry calls/
+  const LOCKED = /^Locked on while a deleted container is still set to use Tor\. Remove its exit in the table above, and the lock ends when Firefox or Bulkhead next restarts\. Tor cannot carry calls/
 
   let store = { containers: { [DEAD]: ON_PORT, [ID]: RELAY }, torPorts: [PORT], limitWebRTC: false }
   for (const start of [1, 2]) {
@@ -2662,12 +2661,12 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   await w.advance(8000)
   assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: DEAD }), { ok: true })
   await w.advance(50)
-  assert.deepEqual([Object.keys(w.store.containers), w.eval(`'${DEAD}' in state.containers`), w.eval('state.removed.size + state.removedOn.size')], [[ID], false, 0])
+  assert.deepEqual([Object.keys(w.store.containers), w.eval(`'${DEAD}' in state.containers`), w.eval('[...state.removed]'), w.eval('[...state.removedOn]')], [[ID], false, [DEAD], [[DEAD, 'tor']]])
   assert.ok(!(DEAD in (await w.message({ cmd: 'getState' })).containers))
-  assert.deepEqual([w.webrtc, w.prediction], [free, on])
+  assert.deepEqual([w.webrtc, w.prediction], [ours, off])
   let h = await w.message({ cmd: 'getHardening' })
-  assert.deepEqual([h.webRTC.on, h.webRTC.assigned, h.webRTC.lockedBy, h.prediction.lockedBy], [false, true, [], []])
-  assert.deepEqual(h.heldBy, { names: [], stored: false, gone: false })
+  assert.deepEqual([h.webRTC.on, h.webRTC.assigned, h.webRTC.lockedBy, h.prediction.lockedBy], [true, true, ['Deleted container'], ['Deleted container']])
+  assert.deepEqual(h.heldBy, { names: [], stored: false, gone: true })
   const blind = world({ containers: { [DEAD]: ON_PORT }, torPorts: [PORT] })
   blind.identities = null
   await blind.advance(8000)
@@ -2677,14 +2676,14 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   h = await w.message({ cmd: 'setLimitWebRTC', on: true })
   assert.deepEqual([h.ok === false, h.webRTC.on, w.webrtc], [false, true, ours])
   h = await w.message({ cmd: 'setLimitWebRTC', on: false })
-  assert.deepEqual([h.ok === false, h.webRTC.on, w.webrtc], [false, false, free])
+  assert.deepEqual([h.ok === false, h.webRTC.on, w.webrtc], [true, true, ours])
   assert.equal((await w.message({ cmd: 'removeTorPort', id: PORT.id })).ok, true)
   assert.equal((await w.message({ cmd: 'setTorEnabled', on: false })).ok, true)
-  assert.deepEqual(w.route(w.request({ cookieStoreId: DEAD })), { type: 'direct' })
+  assert.ok(nowhere(w.route(w.request({ cookieStoreId: DEAD }))))
   const next = world(w.store)
   next.identities = [ID, OTHER]
   await next.advance(8000)
-  assert.deepEqual([Object.keys(next.eval('state.containers')), next.webrtc, next.prediction], [[ID], free, on])
+  assert.deepEqual([Object.keys(next.eval('state.containers')), next.eval('state.removedOn.size'), next.webrtc, next.prediction], [[ID], 0, ours, on])
 
   const plain = world({ containers: { [DEAD]: ON_EXIT, 'firefox-container-8': RELAY }, customExits: [EXIT] })
   plain.identities = []
@@ -2694,7 +2693,7 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   assert.equal((await plain.message({ cmd: 'customDelete', id: EXIT.id })).ok, false)
   for (const cookieStoreId of [DEAD, 'firefox-container-8']) assert.deepEqual(await plain.message({ cmd: 'unassign', cookieStoreId }), { ok: true })
   await plain.advance(50)
-  assert.deepEqual([plain.store.containers, plain.webrtc], [{}, free])
+  assert.deepEqual([plain.store.containers, plain.webrtc], [{}, ours])
   assert.equal((await plain.message({ cmd: 'customDelete', id: EXIT.id })).ok, true)
 
   const a = world({ customExits: [EXIT] })
@@ -2742,6 +2741,109 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   mute.fire('identityRemoved', { contextualIdentity: { cookieStoreId: DEAD } })
   await mute.advance(50)
   assert.deepEqual(await mute.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, POPUP), { ok: false, error: 'bad assignment', code: 'gone' })
+})
+
+test('"Remove exit" for a container Firefox does not list closes its number, so a tab still open in it goes nowhere', LIMIT, async () => {
+  const ours = { value: 'proxy_only', levelOfControl: 'controlled_by_this_extension' }
+  const off = { value: false, levelOfControl: 'controlled_by_this_extension' }
+  const DEAD = 'firefox-container-7'
+  const BARE = 'firefox-container-8'
+  const TYPES = ['main_frame', 'sub_frame', 'xmlhttprequest', 'websocket', 'beacon', 'image']
+  /** @param {any} w @param {object} over */
+  const judged = async (w, over) => {
+    const d = w.request(over)
+    const a = await w.route(d)
+    return [nowhere(a) ? 'nowhere' : Array.isArray(a) ? a[0].host : a === null ? 'null' : a.type, w.gate({ ...d, proxyInfo: w.via(a) }).cancel === true]
+  }
+  /** @param {string[] | null | undefined} identities @param {object} [had] */
+  const left = async (identities, had = ON_EXIT) => {
+    const w = world({ containers: { [DEAD]: had, [ID]: RELAY, 'firefox-default': TUNNEL, 'firefox-private': RELAY2 }, customExits: [EXIT] })
+    if (identities === undefined) w.ctx.browser.contextualIdentities.query = async () => /** @type {any} */ (undefined)
+    else w.identities = identities
+    w.answer = named
+    w.tabs = [{ id: 4, cookieStoreId: DEAD, url: 'https://example.com/' }]
+    await w.advance(50)
+    return w
+  }
+
+  for (const [name, identities] of /** @type {[string, null | undefined][]} */ ([['no list', null], ['an answer that is no list', undefined]])) {
+    for (const sender of [POPUP, SETTINGS]) {
+      const w = await left(identities)
+      const before = kept(w)
+      for (const cookieStoreId of [DEAD, ID, BARE]) assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId }, sender), { ok: false, code: 'unsaid', error: fmt.UNSAID }, name)
+      await w.advance(50)
+      assert.deepEqual([await judged(w, { cookieStoreId: DEAD }), await judged(w, { cookieStoreId: ID }), kept(w), w.eval('state.removed.size')], [[EXIT.host, false], [RELAY.ip, false], before, 0], name)
+      for (const cookieStoreId of ['firefox-default', 'firefox-private']) assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId }, sender), { ok: true }, name)
+    }
+  }
+
+  // some of these turn into a real id as text
+  const odd = await left([ID, OTHER])
+  const untouched = kept(odd)
+  for (const cookieStoreId of [[DEAD], [ID], ['firefox-default'], { toString: () => DEAD }, 7, null, undefined]) {
+    for (const sender of [POPUP, SETTINGS]) assert.deepEqual(await odd.message({ cmd: 'unassign', cookieStoreId }, sender), { ok: false, error: 'bad assignment' }, JSON.stringify(cookieStoreId))
+  }
+  await odd.advance(50)
+  assert.deepEqual([kept(odd), await judged(odd, { cookieStoreId: DEAD }), await judged(odd, { cookieStoreId: ID })], [untouched, [EXIT.host, false], [RELAY.ip, false]])
+
+  for (const [name, identities] of /** @type {[string, string[]][]} */ ([['a list without it', [ID, OTHER]], ['an empty list', []]])) {
+    for (const sender of [POPUP, SETTINGS]) {
+      const w = await left(identities)
+      assert.deepEqual(await judged(w, { cookieStoreId: DEAD }), [EXIT.host, false], name)
+      assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: DEAD }, sender), { ok: true }, name)
+      for (const type of TYPES) {
+        for (const tabId of [4, -1]) assert.deepEqual(await judged(w, { cookieStoreId: DEAD, type, tabId }), ['nowhere', true], `${name} ${type} ${tabId}`)
+      }
+      assert.deepEqual([DEAD in w.store.containers, w.eval(`'${DEAD}' in state.containers`), w.eval('[...state.removed]')], [false, false, [DEAD]], name)
+      assert.equal((await w.message({ cmd: 'getState', tabId: 4 }, POPUP)).removed, true, name)
+      await w.advance(50)
+      assert.equal(w.badges[4].title, 'Blocked: container deleted. Close this tab.', name)
+      assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, sender), { ok: false, error: 'bad assignment', code: 'gone' }, name)
+      await w.advance(24 * 60 * 60 * 1000)
+      assert.deepEqual(await judged(w, { cookieStoreId: DEAD }), ['nowhere', true], name)
+      assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).ok, true, name)
+      for (const cookieStoreId of ['firefox-default', 'firefox-private', BARE]) assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId }, sender), { ok: true }, name)
+      await w.advance(50)
+      assert.deepEqual([Object.keys(w.store.containers), w.eval('[...state.removed]')], [[ID], [DEAD]], name)
+      for (const [cookieStoreId, tabId] of [['firefox-default', 6], ['firefox-private', 7], [BARE, 8]]) assert.deepEqual(await judged(w, { cookieStoreId, tabId }), ['direct', false], `${name} ${cookieStoreId}`)
+    }
+  }
+
+  const live = await left([ID, OTHER, DEAD])
+  assert.deepEqual(await live.message({ cmd: 'unassign', cookieStoreId: DEAD }, POPUP), { ok: true })
+  await live.advance(50)
+  assert.deepEqual([await judged(live, { cookieStoreId: DEAD }), live.eval('state.removed.size')], [['direct', false], 0])
+  assert.deepEqual(await live.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, POPUP), { ok: true })
+
+  const ON_TOR = { ...TOR }
+  for (const [name, tabs] of /** @type {[string, { id: number, cookieStoreId: string, url: string }[]][]} */ ([
+    ['a tab open in it', [{ id: 4, cookieStoreId: DEAD, url: 'https://example.com/' }]],
+    ['no tab in it', [{ id: 5, cookieStoreId: ID, url: 'https://example.org/' }]],
+    ['no tab at all', []]
+  ])) {
+    const w = world({ containers: { [DEAD]: ON_TOR }, limitWebRTC: false })
+    w.identities = [ID]
+    w.tabs = tabs
+    await w.advance(50)
+    assert.deepEqual([w.webrtc, w.prediction], [ours, off], name)
+    assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: DEAD }), { ok: true }, name)
+    await w.advance(24 * 60 * 60 * 1000)
+    assert.deepEqual([w.webrtc, w.prediction, w.eval(`state.removedOn.get('${DEAD}')`)], [ours, off, 'tor'], name)
+    const h = await w.message({ cmd: 'getHardening' })
+    assert.deepEqual([h.heldBy, h.webRTC.lockedBy], [{ names: [], stored: false, gone: true }, ['Deleted container']], name)
+    assert.equal((await w.message({ cmd: 'setLimitWebRTC', on: false })).ok, false, name)
+    assert.ok(nowhere(await w.route(w.request({ cookieStoreId: DEAD }))), name)
+  }
+  // the write fails, but the id is closed for the session anyway
+  const stuck = world({ containers: { [DEAD]: ON_TOR }, limitWebRTC: false })
+  stuck.identities = [ID]
+  await stuck.advance(50)
+  stuck.ctx.browser.storage.local.set = async () => {
+    throw new Error('disk full')
+  }
+  assert.equal(await stuck.message({ cmd: 'unassign', cookieStoreId: DEAD }).then(() => 'answered', () => 'failed'), 'failed')
+  await stuck.advance(50)
+  assert.deepEqual([stuck.webrtc, stuck.prediction, stuck.eval(`state.removedOn.get('${DEAD}')`), nowhere(await stuck.route(stuck.request({ cookieStoreId: DEAD })))], [ours, off, 'tor', true])
 })
 
 test('a container Firefox does not list is named as its row in the table is, never after its exit', LIMIT, async () => {

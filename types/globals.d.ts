@@ -354,10 +354,11 @@ declare var fmt: {
   knownReason(reason: unknown): boolean
   refusal(out: unknown, fallback: string): string
   failed(what: 'assign' | 'circuit' | 'remove' | 'setting', out: unknown, inTab?: boolean): string
+  UNSAID: string
   REMOVE: string
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
-  GONE: { name: string, pill: string, badge: string, text: string }
+  GONE: { name: string, pill: string, badge: string, stopTip: string, text: string }
   goneName(id: string, listed: boolean): string
   tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean }[]
   nameList(names: string[], gone?: number): string

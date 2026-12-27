@@ -31,6 +31,8 @@
   /** @type {{ el: HTMLElement, open(): void, update(): void, close(): void } | null} */
   let picker = null
   let gone = false
+  // Firefox no longer lists the tab's container
+  let left = false
 
   // the view is rebuilt on a timer, so none of this lives in the view
   const ui = {
@@ -67,6 +69,7 @@
       // cookieStoreId, so fall back to managing it by id rather than
       // pretending there is nothing here
       const listed = Boolean(got) || await browser.contextualIdentities.query({}).then(() => true, () => false)
+      left = !got && listed
       identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: fmt.goneName(cookieStoreId, listed), colorCode: '' }
     }
     await refresh()
@@ -475,7 +478,7 @@
       locked ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
       locked
         ? null
-        : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
+        : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: left ? fmt.GONE.stopTip : fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
             if (/** @type {StateSnapshot} */ (snapshot).cookieNoteOff) return stop(false)
             Object.assign(ui, { stopAsk: true, stopMute: false, circAsk: false, askedAt: performance.now() })
             renderMain()
@@ -497,12 +500,14 @@
   // it takes the exit away and leaves the cookies, so it asks first
   /** @param {ContainerView} c */
   function stopQuestion (c) {
-    const w = fmt.stopWords(cookieStoreId, who(), c, true)
+    const w = fmt.stopWords(cookieStoreId, who(), c, true, left)
     return h('div', { class: 'banner warn', role: 'group', ariaLabel: w.group },
       h('div', { text: w.text }),
-      muteBox('leave-mute', ui.stopMute, (on) => {
-        ui.stopMute = on
-      }, fmt.MUTE),
+      left
+        ? null
+        : muteBox('leave-mute', ui.stopMute, (on) => {
+            ui.stopMute = on
+          }, fmt.MUTE),
       h('div', { class: 'row wrap asks' },
         h('button', { type: 'button', class: 'danger', dataK: 'leave-go', dataPress: 'takes', ariaLabel: w.name, text: w.go, onclick: (/** @type {MouseEvent} */ e) => {
           if (fmt.bounced(e.detail, ui.askedAt, performance.now())) return

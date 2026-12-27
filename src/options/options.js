@@ -391,12 +391,15 @@
     const ck = fmt.checksCell(c, port)
     let at = ''
     let name = ''
+    let shared = ''
     if (port && port.id) {
       at = `checks:tor:${port.id}`
-      name = `Change how ${fmt.torName(c)} on port ${c.port} is checked, for ${who}`
+      name = `Change check for ${fmt.torName(c)} on port ${c.port}, used by ${who}`
+      shared = 'Every container on this Tor shares its check.'
     } else if (c.provider === 'custom' && snapshot && snapshot.customExits.some(e => `custom:${e.id}` === c.host)) {
       at = `checks:${c.host}`
-      name = `Change who checks ${fmt.exitName(c)}, for ${who}`
+      name = `Change check for ${fmt.exitName(c)}, used by ${who}`
+      shared = 'Every container on this exit shares its check.'
     }
     return h('td', { class: 'checkscell' },
       ck.fixed
@@ -404,7 +407,7 @@
         : h('span', { class: ck.warn ? 'who warnword' : 'who', text: ck.who }),
       ck.when ? h('span', { class: 'sub', text: ck.when }) : null,
       // dataAt, since the words can stay the same while the target changes
-      at && !locked ? h('button', { type: 'button', class: 'linkbtn', dataK: `ck:${id}`, dataAt: at, ariaLabel: name, text: 'Change', onclick: () => providerCards.land(at) }) : null)
+      at && !locked ? h('button', { type: 'button', class: 'linkbtn', dataK: `ck:${id}`, dataAt: at, ariaLabel: name, title: shared, text: 'Change check', onclick: () => providerCards.land(at) }) : null)
   }
 
   /** @param {string} id @param {boolean} mute @param {{ gone: boolean, name: string }} row as the page showed it */
@@ -448,7 +451,8 @@
       renderContainers()
     }
     sayTable(ui.failed.text)
-    focusTable(`st:${id}`, `al:${id}`)
+    if (what === 'remove') focusTable(`ch:${id}`, `re:${id}`, `ck:${id}`, 'ch:firefox-default')
+    else focusTable(`al:${id}`, `ch:${id}`)
   }
 
   /** @param {string} id @param {string} who */
@@ -480,6 +484,7 @@
     const starting = !st0.ready && !unknown
     const blind = unknown || starting
     const locked = Boolean(st0.damaged) || starting
+    const asking = ui.stopAsk || ui.allowAsk
 
     // the two built-in contexts first: the default one covers every tab
     // outside a container plus the extension's own requests, and private
@@ -553,7 +558,7 @@
             await refresh()
           } }))
         }
-        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, text: 'Change', onclick: () => openPicker(id) }))
+        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, text: 'Change exit', onclick: () => openPicker(id) }))
         if (port && port.found !== false) {
           const words = fmt.circuitWords({ perSite: st0.torPerSite, scope: 'all', name: who, now: Date.now() })
           actions.append(h('button', { type: 'button', class: 'quiet', dataK: `nc:${id}`, ariaLabel: words.name, title: words.tip, text: words.button, onclick: () => newCircuits(id, who) }))
@@ -561,7 +566,7 @@
         if (!locked) {
           actions.append(h('button', {
             type: 'button',
-            class: 'quiet danger',
+            class: ui.stopAsk === id ? 'quiet danger away' : 'quiet danger',
             dataK: `st:${id}`,
             dataPress: 'takes',
             ariaLabel: `${fmt.REMOVE} for ${who}`,
@@ -570,15 +575,14 @@
             text: fmt.REMOVE,
             onclick: (/** @type {MouseEvent} */ e) => {
               if (snapshot && snapshot.cookieNoteOff) return stop(id, false, { gone: ident.gone === true, name: who })
-              ui.stopAsk = ui.stopAsk === id ? '' : id
+              ui.stopAsk = id
               ui.stopMute = false
               ui.allowAsk = ''
               ui.asked = { gone: ident.gone === true, name: who }
               ui.failed = { id: '', text: '', of: '' }
               ui.askedAt = performance.now()
               renderContainers()
-              if (ui.stopAsk) focusQuiet(() => inTable('leave-stay'), e.detail > 0)
-              else focusTable(`st:${id}`)
+              focusQuiet(() => inTable('leave-stay'), e.detail > 0)
             }
           }))
         }
@@ -658,7 +662,7 @@
             ui.stopAsk = ''
             ui.stopMute = false
             renderContainers()
-            focusTable(`st:${id}`)
+            focusTable(`ch:${id}`, `re:${id}`, `ck:${id}`, 'ch:firefox-default')
           } })))))
       }
     }
@@ -694,7 +698,9 @@
     }
 
     if (keep && !$('overview-card').contains(document.activeElement)) {
-      focusTable(keep, ...(keep.startsWith('re:') ? [`ch:${keep.slice(3)}`] : []))
+      // a question that closed by itself puts the focus where "Keep it" would
+      const closed = asking && /^(leave|allow)-/.test(keep)
+      focusTable(keep, ...(keep.startsWith('re:') ? [`ch:${keep.slice(3)}`] : closed ? [`ch:${asking}`, `re:${asking}`, `ck:${asking}`, 'ch:firefox-default'] : []))
     }
   }
 

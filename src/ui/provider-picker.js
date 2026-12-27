@@ -423,7 +423,7 @@
       const checkRow = labelRow('Check',
         [h('b', { class: ck.warn ? 'warnword' : null, text: ck.who }), ck.when && !local ? [' ', h('span', { class: 'when', text: ck.when })] : null],
         chosen.id
-          ? tact(`chk:tor:${chosen.id}`, 'Change', 'out', () => o.toSettings(`checks:tor:${chosen.id}`), { ariaLabel: `Change how ${fmt.torName({ host: `tor:${chosen.id}` })} on port ${chosen.port} is checked, in Settings` })
+          ? tact(`chk:tor:${chosen.id}`, 'Change', 'out', () => o.toSettings(`checks:tor:${chosen.id}`), { ariaLabel: `Change check for ${fmt.torName({ host: `tor:${chosen.id}` })} on port ${chosen.port}, in Settings` })
           : null,
         under)
 

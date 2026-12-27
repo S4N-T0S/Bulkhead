@@ -416,7 +416,7 @@
       labelRow('Check',
         [h('b', { class: ck.warn ? 'warnword' : null, text: ck.who }), local ? null : ck.when],
         port && port.id && !locked
-          ? h('button', { type: 'button', class: 'linkbtn', dataK: 'ck', dataAt: port.id, ariaLabel: `Change how ${fmt.torName(c)} on port ${c.port} is checked, in Settings`, text: 'Change', onclick: () => toSettings(`checks:tor:${port.id}`) })
+          ? h('button', { type: 'button', class: 'linkbtn', dataK: 'ck', dataAt: port.id, ariaLabel: `Change check for ${fmt.torName(c)} on port ${c.port}, in Settings`, text: 'Change', onclick: () => toSettings(`checks:tor:${port.id}`) })
           : null),
       ui.circAsk && !locked
         ? circQuestion(st0.torPerSite, e => setCircuits(!st0.torPerSite, e), () => {

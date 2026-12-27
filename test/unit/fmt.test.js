@@ -1320,8 +1320,8 @@ test('the card\'s first row says where the exit is, by its provider', () => {
 
 test('the card names who checks an exit, and offers a change only where there is a choice', () => {
   assert.deepEqual(cardCheck(view(RELAY, { health: 'down' })), { text: 'Checked with Mullvad.', warn: false, link: '', name: '' })
-  assert.deepEqual(cardCheck(view(OWN, { health: 'checkfail' })), { text: 'Checked with wtfismyip.', warn: false, link: 'Change in Settings', name: 'Change who checks ssh box, in Settings' })
-  assert.deepEqual(cardCheck(view(OWN, { check: 'off', health: 'unchecked' })), { text: 'Checks are off.', warn: true, link: 'Change in Settings', name: 'Change who checks ssh box, in Settings' })
+  assert.deepEqual(cardCheck(view(OWN, { health: 'checkfail' })), { text: 'Checked with wtfismyip.', warn: false, link: 'Change in Settings', name: 'Change check for ssh box, in Settings' })
+  assert.deepEqual(cardCheck(view(OWN, { check: 'off', health: 'unchecked' })), { text: 'Checks are off.', warn: true, link: 'Change in Settings', name: 'Change check for ssh box, in Settings' })
   assert.equal(cardCheck(view(OWN, { check: 'reach', health: 'reachable' })).text, 'Checked for reachability only, with Mozilla.')
   assert.equal(cardCheck(view(OWN, { check: 'own', health: 'unknown' })).text, 'Checked with your own URL.')
   assert.equal(cardCheck(view(OWN, { check: 'torproject', health: 'unknown' })).text, 'Checked with the Tor Project.')

@@ -313,7 +313,7 @@
     const out = await send({ cmd: 'removeTorPort', id: port.id })
     if (!out || !out.ok) {
       ui.flash[key] = (out && typeof out.error === 'string' && out.error) || 'Could not remove this port.'
-      draw({ sel: `del:${key}` })
+      draw({ sel: `chk:${key}` })
       return
     }
     if (ui.tor === key) closeTor()
@@ -335,7 +335,7 @@
         p.user ? h('button', { type: 'button', class: 'quiet danger', dataK: `del:${key}`, dataPress: 'takes', ariaLabel: `Remove the Tor on port ${p.port}`, text: 'Remove', onclick: () => removePort(key) }) : null),
       h('div', { class: 'sub' }, foundWords(p)),
       h('div', { class: 'checkline' }, h('span', { class: line.warn ? 'warnword' : '', text: line.text }),
-        h('button', { type: 'button', dataK: `chk:${key}`, ariaExpanded: String(open), ariaLabel: `Change how ${name} on port ${p.port} is checked`, text: 'Change', onclick: () => {
+        h('button', { type: 'button', dataK: `chk:${key}`, ariaExpanded: String(open), ariaLabel: `Change check for ${name} on port ${p.port}`, text: 'Change check', onclick: () => {
           const was = ui.tor === key
           closeTor()
           if (!was) ui.tor = key
@@ -440,7 +440,12 @@
           ui.edit.delete(key)
           choosers.delete(key)
         }
-        await changed({ cx: true, sel: fresh ? `chk:custom:${id}` : `ed:${key}` })
+        await changed({ cx: true, sel: fresh ? `ed:custom:${id}` : [`chksel:${key}`, `ed:${key}`] })
+      },
+      refused: () => {
+        if (!ui.edit.has(key) || !ui.checks.has(key)) return
+        closeChooser(key)
+        draw({ cx: true })
       },
       cancelled: () => {
         forms.delete(key)
@@ -451,6 +456,13 @@
     })
     forms.set(key, form)
     return form
+  }
+
+  /** @param {string} key */
+  function closeChooser (key) {
+    choosers.delete(key)
+    ui.checks.delete(key)
+    delete ui.drafts[key]
   }
 
   /** @param {string} key @param {{ label: string }} exit */
@@ -466,11 +478,10 @@
       world,
       send,
       done: async (applied) => {
-        choosers.delete(key)
-        ui.checks.delete(key)
-        delete ui.drafts[key]
-        if (applied) await changed({ cx: true, sel: `chk:${key}` })
-        else draw({ cx: true, sel: `chk:${key}` })
+        closeChooser(key)
+        const sel = [`chk:${key}`, `ed:${key}`]
+        if (applied) await changed({ cx: true, sel })
+        else draw({ cx: true, sel })
       }
     })
     choosers.set(key, c)
@@ -484,7 +495,7 @@
     const out = await send({ cmd: 'customDelete', id: exit.id })
     if (!out || !out.ok) {
       ui.flash[key] = (out && typeof out.error === 'string' && out.error) || 'Could not delete this exit.'
-      draw({ cx: true, sel: `del:${key}` })
+      draw({ cx: true, sel: `ed:${key}` })
       return
     }
     forget(key)
@@ -503,32 +514,32 @@
       h('div', { class: 'row' },
         unnamed ? h('code', { class: 'name', text: address }) : [h('strong', { class: 'name', text: e.label }), h('code', { class: 'sub', text: address })],
         h('span', { class: 'grow' }),
-        h('button', { type: 'button', class: 'quiet', dataK: `ed:${key}`, ariaExpanded: String(editing), ariaLabel: `Edit ${e.label}`, text: 'Edit', onclick: () => {
-          if (ui.edit.has(key)) {
+        h('button', { type: 'button', class: 'quiet', dataK: `ed:${key}`, ariaExpanded: String(editing && !checking), ariaLabel: `Edit ${e.label}`, text: 'Edit', onclick: () => {
+          if (ui.edit.has(key) && !ui.checks.has(key)) {
             forms.delete(key)
             ui.edit.delete(key)
             draw({ cx: true, sel: `ed:${key}` })
           } else {
+            closeChooser(key)
             ui.edit.add(key)
             draw({ cx: true, sel: `cx:${key}:host`, show: true })
           }
         } }),
         h('button', { type: 'button', class: 'quiet danger', dataK: `del:${key}`, dataPress: 'takes', ariaLabel: `Delete ${e.label}`, text: 'Delete', onclick: () => deleteExit(key) })),
       flashLine(key),
-      editing ? formFor(key, e).el : null,
       h('div', { class: 'checkline' }, h('span', { class: line.warn ? 'warnword' : '', text: line.text }),
-        h('button', { type: 'button', dataK: `chk:${key}`, ariaExpanded: String(checking), ariaLabel: `Change who checks ${e.label}`, text: 'Change', onclick: () => {
-          if (ui.checks.has(key)) {
-            choosers.delete(key)
-            ui.checks.delete(key)
-            delete ui.drafts[key]
-            draw({ cx: true, sel: `chk:${key}` })
-          } else {
-            ui.checks.add(key)
-            draw({ cx: true, sel: `chksel:${key}`, show: true })
-          }
-        } })),
-      checking ? chooserFor(key, e).el : null)
+        editing || checking || line.warn
+          ? h('button', { type: 'button', dataK: `chk:${key}`, ariaExpanded: String(checking), ariaLabel: `Change check for ${e.label}`, text: 'Change check', onclick: () => {
+              if (ui.checks.has(key)) {
+                closeChooser(key)
+                draw({ cx: true, sel: [`chk:${key}`, `ed:${key}`] })
+              } else {
+                ui.checks.add(key)
+                draw({ cx: true, sel: `chksel:${key}`, show: true })
+              }
+            } })
+          : null),
+      checking ? chooserFor(key, e).el : editing ? formFor(key, e).el : null)
   }
 
   function cardCustom () {

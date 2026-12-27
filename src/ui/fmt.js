@@ -1036,7 +1036,7 @@
   function cardCheck (c) {
     if (c.provider === 'mullvad') return { text: 'Checked with Mullvad.', warn: false, link: '', name: '' }
     const words = checkWords('custom', c)
-    return { text: `${words.text}.`, warn: words.warn, link: 'Change in Settings', name: `Change who checks ${exitName(c)}, in Settings` }
+    return { text: `${words.text}.`, warn: words.warn, link: 'Change in Settings', name: `Change check for ${exitName(c)}, in Settings` }
   }
 
   /** @type {Record<string, string>} */

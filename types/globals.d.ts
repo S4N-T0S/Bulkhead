@@ -486,7 +486,7 @@ interface CardEditor {
 }
 declare var cardForms: {
   chooser(o: { kind: 'tor' | 'custom', key: string, label: string, target: () => any, draft: any, world: () => CardWorld, send: (msg: object) => Promise<any>, done: (changed: boolean) => void, refused?: () => void }): CardEditor
-  exitForm(o: { key: string, exit: Omit<CustomExit, 'password'> | null, world: () => CardWorld, send: (msg: object) => Promise<any>, saved: (id: string) => void, cancelled: () => void }): CardEditor
+  exitForm(o: { key: string, exit: Omit<CustomExit, 'password'> | null, world: () => CardWorld, send: (msg: object) => Promise<any>, saved: (id: string) => void, refused: () => void, cancelled: () => void }): CardEditor
   torForm(o: { draft: { label: string, port: string, error: string, busy: boolean }, send: (msg: object) => Promise<any>, redraw: (key: string) => void, added: (id: string) => void, cancelled: () => void }): HTMLElement
   checkLine(kind: string, target: { check?: unknown, found?: boolean | null }): { text: string, warn: boolean }
   checkDraft(target: any): { value: string, url: string, rule: string, field: string, error: string, busy: boolean }

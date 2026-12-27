@@ -309,7 +309,7 @@
   // built once per opening and only patched after, so what was typed, the
   // caret and the undo history outlive every redraw
   /**
-   * @param {{ key: string, exit: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string, goneOf: (id: string) => boolean }, send: (msg: object) => Promise<any>, saved: (id: string) => void, cancelled: () => void }} o
+   * @param {{ key: string, exit: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string, goneOf: (id: string) => boolean }, send: (msg: object) => Promise<any>, saved: (id: string) => void, refused: () => void, cancelled: () => void }} o
    * @returns {{ el: HTMLElement, patch: () => void }}
    */
   function exitForm (o) {
@@ -388,7 +388,7 @@
     }
     const cost = h('div', { id: id('cost'), role: 'status' })
     let costs = ''
-    const go = h('button', { type: 'submit', dataK: k('go'), text: exit ? 'Save' : 'Add exit' })
+    const go = h('button', { type: 'submit', dataK: k('go'), dataPress: exit ? 'acts' : null, text: exit ? 'Save' : 'Add exit' })
     const foot = h('div', { role: 'alert' })
 
     function patch () {
@@ -429,6 +429,7 @@
 
     /** @param {any} out */
     function refused (out) {
+      o.refused()
       const said = (out && typeof out.error === 'string' && out.error) || 'Could not save this exit.'
       if (out && (out.field === 'user' || out.field === 'pass')) {
         d.login = true

@@ -73,7 +73,8 @@ summary { cursor: pointer; }
 /* Mullvad's own check is not a choice, so lighter and with the reason on hover */
 #containers .checkscell .who.fixed { color: var(--muted); cursor: help; }
 #containers .checkscell .sub { white-space: nowrap; }
-#containers .checkscell .linkbtn { display: block; font-size: 12px; }
+#containers .checkscell .linkbtn { display: block; font-size: 12px; color: var(--muted); }
+#containers .rowacts .away { visibility: hidden; }
 #containers .askrow td { padding-top: 0; white-space: normal; width: auto; max-width: none; }
 #containers .askrow .banner { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 #containers .askrow .banner button { font-size: 12px; padding: 4px 9px; }
@@ -252,5 +253,5 @@ dialog::backdrop { background: rgb(0 0 0 / 0.45); }
 .cxf-hint { font-size: 12px; color: var(--muted); }
 .cxf button { font-size: 12.5px; padding: 4px 11px; }
 .cxf .linkbtn { padding: 0 2px; margin-left: -2px; font-size: 12px; }
-.exit-item .cxf { padding: 6px 0 4px; }
+.exit-item .cxf { border-top: 1px solid var(--line); margin-top: 3px; padding: 10px 0 4px; }
 .exit-item .cxf-f :is(input, select) { background: var(--panel); }

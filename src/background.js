@@ -1774,6 +1774,7 @@ setInterval(() => {
   if (Object.keys(state.containers).length || removed.size) moveTail()
 }, TAIL_PERIOD_MS)
 
+let drawnOn = new Date(Date.now()).toDateString()
 browser.alarms.create('tick', { periodInMinutes: 0.5 })
 browser.alarms.create('slow', { periodInMinutes: 10 })
 browser.alarms.onAlarm.addListener((a) => {
@@ -1788,6 +1789,11 @@ browser.alarms.onAlarm.addListener((a) => {
   if (a.name !== 'tick') return
 
   const now = Date.now()
+  const today = new Date(now).toDateString()
+  if (drawnOn !== today) {
+    drawnOn = today
+    updateAllBadges()
+  }
   for (const id of Object.keys(state.containers)) {
     const due = nextProbeAt.get(id)
     // also drops a due time left from before the exit's check was changed

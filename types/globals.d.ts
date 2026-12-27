@@ -557,6 +557,9 @@ type TorPortView = TorPort & { found?: boolean | null, askedAt?: number }
 /** What a page knows beside the container when it asks for its status */
 interface StatusContext {
   now: number
+  /** For the clock time in a title. Left out, it is the user's own */
+  locale?: string
+  zone?: string
   /** The Tor port the container is on */
   port?: TorPortView
   /** "A circuit per site" is on */

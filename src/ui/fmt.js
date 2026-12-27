@@ -15,6 +15,16 @@
     return `${Math.floor(h / 24)}d ago`
   }
 
+  // a title stays as it was drawn, so an age in it would go wrong
+  /** @param {number | undefined} ts @param {StatusContext} x @returns {string} */
+  function clockTime (ts, x) {
+    if (!ts || !Number.isFinite(ts) || Math.abs(ts) > 8.64e15) return ''
+    const day = new Intl.DateTimeFormat(x.locale, { timeZone: x.zone, day: 'numeric', month: 'short' })
+    const time = new Intl.DateTimeFormat(x.locale, { timeZone: x.zone, timeStyle: 'short' }).format(ts)
+    const on = day.format(ts)
+    return on === day.format(x.now) ? `at ${time}` : `on ${on} at ${time}`
+  }
+
   // Gecko error constants are for the issue tracker, not for someone whose
   // browsing just stopped. The code is kept, but demoted. Hedged, too: a
   // refused connection also covers a drained server or a closed port, and
@@ -302,18 +312,20 @@
       // said only for a check made from this tab's site
       const site = x.perSite === true && x.forSite === true
       if (!c.exitIp) return flowing('neutral tor seen', 'On Tor', `new circuit${site ? ' for this site' : ''} · its address has not been seen`, title)
-      const seen = `address ${site ? 'for this site ' : ''}last seen ${c.exitIp}${when ? ` · ${when}` : ''}`
+      const seen = `address ${site ? 'for this site ' : ''}last seen ${c.exitIp}`
+      const at = clockTime(c.healthAt, x)
       const stale = x.now - (c.healthAt || 0) > SEEN_STALE_MS
-      const line = `${seen}${c.check === 'torproject' ? ' · listed as a Tor exit' : ''}${stale ? ' · may have changed' : ''}`
-      return flowing('neutral tor seen', 'On Tor', line, `${title} · ${seen}`, c.exitIp)
+      const line = `${seen}${when ? ` · ${when}` : ''}${c.check === 'torproject' ? ' · listed as a Tor exit' : ''}${stale ? ' · may have changed' : ''}`
+      return flowing('neutral tor seen', 'On Tor', line, `${title} · ${seen}${at ? ` ${at}` : ''}`, c.exitIp)
     }
 
     // green is a check through the exit that returned its address, and
     // Mullvad's own answer names the server instead
     const by = c.provider === 'mullvad' ? 'Mullvad' : c.provider === 'custom' && c.exitIp ? service(c) : ''
     if (why === 'ok' && c.health === 'up' && by) {
+      const at = clockTime(c.healthAt, x)
       const verified = `verified by ${by}${when ? ` ${when}` : ''}`
-      return flowing('up', 'Protected', c.exitIp ? `address ${c.exitIp} · ${verified}` : verified, `Protected: ${name}${when ? ` · checked ${when}` : ''}`, c.exitIp || '')
+      return flowing('up', 'Protected', c.exitIp ? `address ${c.exitIp} · ${verified}` : verified, `Protected: ${name}${c.exitIp ? ` · address ${c.exitIp}` : ''}${at ? ` · checked ${at}` : ''}`, c.exitIp || '')
     }
     if (why === 'unchecked') return flowing('neutral', 'Routed: not checked', 'checks are off · nothing has been verified since Firefox started', `Routed, not checked: ${name}`)
     return flowing('neutral', 'Routed: reachable', `traffic passes · where it comes out is not known${when ? ` · checked ${when}` : ''}`, `Routed, reachable: ${name}`)

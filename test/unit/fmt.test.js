@@ -49,7 +49,7 @@ const view = (base, over = {}) => {
 }
 
 /** @param {object} base @param {object} [over] @param {object} [x] */
-const read = (base, over, x = {}) => status(view(base, over), { now: NOW, ...x })
+const read = (base, over, x = {}) => status(view(base, over), { now: NOW, locale: 'en-GB', zone: 'UTC', ...x })
 
 /** @param {ReturnType<typeof status>} st */
 const words = st => [st.pill, st.line, st.note, st.short, st.badge.title].join('\n')
@@ -224,16 +224,18 @@ test('the badge says what the pill says', () => {
   /** @type {[ReturnType<typeof status>, string, string][]} */
   const rows = [
     [status(undefined, { now: NOW }), '', 'Not protected: no exit set here'],
-    [read(RELAY, { health: 'up', exitIp: '185.213.154.68' }), '', 'Protected: gb-lon-wg-002 · checked 11s ago'],
-    [read(TUNNEL, { health: 'up', exitIp: '185.213.154.68' }), '', 'Protected: Mullvad tunnel exit · checked 11s ago'],
-    [read(OWN, { label: 'VPS Helsinki', health: 'up', exitIp: '203.0.113.9', healthAt: NOW }), '', 'Protected: VPS Helsinki · checked just now'],
+    [read(RELAY, { health: 'up', exitIp: '185.213.154.68' }), '', 'Protected: gb-lon-wg-002 · address 185.213.154.68 · checked at 22:13'],
+    [read(TUNNEL, { health: 'up', exitIp: '185.213.154.68' }), '', 'Protected: Mullvad tunnel exit · address 185.213.154.68 · checked at 22:13'],
+    [read(OWN, { label: 'VPS Helsinki', health: 'up', exitIp: '203.0.113.9', healthAt: NOW }), '', 'Protected: VPS Helsinki · address 203.0.113.9 · checked at 22:13'],
+    [read(RELAY, { health: 'up', exitIp: '' }), '', 'Protected: gb-lon-wg-002 · checked at 22:13'],
+    [read(RELAY, { health: 'up', exitIp: '2a03:1b20:5:f011::a09f', healthAt: undefined }), '', 'Protected: gb-lon-wg-002 · address 2a03:1b20:5:f011::a09f'],
     [read(OWN, { check: 'off', health: 'unchecked' }), '', 'Routed, not checked: ssh box'],
     [read(OWN, { check: 'reach', health: 'reachable' }), '', 'Routed, reachable: ssh box'],
     [read(TOR, { health: 'unchecked' }, { port: port(true) }), '', 'Sent to Tor, port 9050'],
     [read(TOR, { health: 'unchecked' }, { port: port(null) }), '', 'Sent to port 9050'],
     [read(TBB, { health: 'unchecked' }, { port: port(null, { id: 'browser', port: 9150 }) }), '', 'Sent to port 9150'],
-    [read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 }, { perSite: true, forSite: true }), '', 'On Tor, port 9050 · address for this site last seen 185.220.101.34 · 1m ago'],
-    [read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 }), '', 'On Tor, port 9050 · address last seen 185.220.101.34 · 1m ago'],
+    [read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 }, { perSite: true, forSite: true }), '', 'On Tor, port 9050 · address for this site last seen 185.220.101.34 at 22:12'],
+    [read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 }), '', 'On Tor, port 9050 · address last seen 185.220.101.34 at 22:12'],
     [read(TOR, { check: 'onion', health: 'reachable' }), '', 'On Tor, port 9050'],
     [read(TOR, { check: 'torproject', health: 'up', exitIp: '' }), '', 'On Tor, port 9050'],
     [read(TOR, { health: 'down' }, { port: port(false) }), '!', 'Blocked: Tor is not running. Nothing is listening on port 9050.'],
@@ -248,6 +250,52 @@ test('the badge says what the pill says', () => {
   for (const [st, text, title] of rows) {
     assert.equal(st.badge.title, title)
     assert.equal(st.badge.text, text, title)
+  }
+})
+
+test('the toolbar title of a protected exit has the address the table and the popup show, and no country', () => {
+  for (const base of [RELAY, TUNNEL, OWN]) {
+    const st = read(base, { health: 'up', exitIp: '185.213.154.68' })
+    assert.equal(st.ip, '185.213.154.68')
+    assert.ok(st.line.startsWith('address 185.213.154.68 · '), st.line)
+    assert.match(st.badge.title, /^Protected: [^·]+ · address 185\.213\.154\.68 · checked at 22:13$/)
+    assert.doesNotMatch(st.badge.title, /London|UK/)
+  }
+  const tor = read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 })
+  const own = read(OWN, { health: 'up', exitIp: '185.220.101.34', healthAt: NOW - 60_000 })
+  const facts = (/** @type {string} */ title) => title.replace(/(last seen \S+) at/, '$1 · at').split(' · ').map(part => part.replace(/^(On|Protected:) .*/, 'name').replace(/^address (last seen )?\S+$/, 'address').replace(/^(checked )?at 22:12$/, 'when'))
+  assert.deepEqual(facts(own.badge.title), facts(tor.badge.title))
+  assert.deepEqual(facts(own.badge.title), ['name', 'address', 'when'])
+})
+
+test('the toolbar title has the time of the check, with the day once it was not today', () => {
+  const at = (/** @type {string} */ s) => Date.parse(s)
+  const own = (/** @type {number} */ healthAt, /** @type {object} */ x) => read(OWN, { health: 'up', exitIp: '203.0.113.9', healthAt }, x).badge.title.replace('Protected: ssh box · address 203.0.113.9 · ', '')
+  const tor = (/** @type {number} */ healthAt, /** @type {object} */ x) => read(TOR, { check: 'torproject', health: 'up', exitIp: '185.220.101.34', healthAt }, x).badge.title.replace('On Tor, port 9050 · address last seen ', '')
+  const now = at('2026-12-27T00:30:00Z')
+  assert.equal(own(at('2026-12-27T00:05:59Z'), { now }), 'checked at 00:05')
+  assert.equal(own(at('2026-12-26T23:59:59Z'), { now }), 'checked on 26 Dec at 23:59')
+  assert.equal(tor(at('2026-12-27T00:05:59Z'), { now }), '185.220.101.34 at 00:05')
+  assert.equal(tor(at('2026-12-26T23:59:59Z'), { now }), '185.220.101.34 on 26 Dec at 23:59')
+  // the day is the user's, and so is the way a time is written
+  assert.equal(own(at('2026-12-26T23:59:59Z'), { now, zone: 'Europe/Zurich' }), 'checked at 00:59')
+  assert.equal(own(at('2026-12-26T14:05:00Z'), { now, locale: 'en-US' }).replace('\u202f', ' '), 'checked on Dec 26 at 2:05 PM')
+  const later = read(OWN, { health: 'up', exitIp: '203.0.113.9' }, { now: NOW + 3_600_000 })
+  assert.equal(later.badge.title, read(OWN, { health: 'up', exitIp: '203.0.113.9' }).badge.title)
+  assert.equal(later.line, 'address 203.0.113.9 · verified by wtfismyip 1h ago')
+})
+
+test('a time that cannot be written leaves the title without one', () => {
+  const none = read(OWN, { health: 'up', exitIp: '203.0.113.9', healthAt: 0 }).badge.title
+  for (const healthAt of [NaN, Infinity, -Infinity, 9e15, -9e15, '1700000000000', {}]) {
+    assert.equal(read(OWN, { health: 'up', exitIp: '203.0.113.9', healthAt }).badge.title, none, String(healthAt))
+  }
+  assert.doesNotMatch(none, /checked|at \d/)
+})
+
+test('no toolbar title has an age in it', () => {
+  for (const c of everyView()) {
+    for (const x of CONTEXTS) assert.doesNotMatch(status(c, { now: NOW, locale: 'en-GB', zone: 'UTC', ...x }).badge.title, /\bago\b|just now/)
   }
 })
 

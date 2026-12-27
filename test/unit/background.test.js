@@ -2923,7 +2923,7 @@ test('a container Firefox does not list is named as its row in the table is, nev
   assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).error, `A deleted container uses this exit. ${lone}`)
   w.eval(`markHealth('${DEAD}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
   await w.advance(50)
-  assert.match(w.badges[5].title, /^Protected: se-got-wg-001 · checked \S+( \S+)? · blocked elsewhere: Deleted container$/)
+  assert.match(w.badges[5].title, /^Protected: se-got-wg-001 · checked at \S[^·]* · blocked elsewhere: Deleted container$/)
   assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container')
 
   await w.set({ containers: { [DEAD]: ON_EXIT, [ID]: ON_EXIT, [DEAD2]: ON_PORT } })
@@ -3768,6 +3768,27 @@ test('a container made on a number that was seen unlisted is not counted as a de
   for (const id of [DEAD, DEAD2]) w.eval(`markHealth('${id}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
   await w.advance(50)
   assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Deleted container')
+})
+
+test('a title left alone past midnight gets the day of its check', LIMIT, async () => {
+  const w = world({ containers: { [ID]: { ...TOR, check: 'torproject' } }, torPorts: [{ id: 'tor', check: 'torproject' }] })
+  w.answer = () => ({ status: 200, body: JSON.stringify({ IsTor: true, IP: '185.220.101.34' }) })
+  w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+  await w.advance(2000)
+  const today = /^On Tor, port 9050 · address last seen 185\.220\.101\.34 at \S[^·]*$/
+  assert.match(w.badges[4].title, today)
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(50)
+  assert.match(w.badges[4].title, today)
+  await w.advance(24 * 3_600_000)
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(50)
+  assert.match(w.badges[4].title, /^On Tor, port 9050 · address last seen 185\.220\.101\.34 on \S[^·]* at \S[^·]*$/)
+  // once a day, not on every tick
+  w.badges[4].title = 'as it was'
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(50)
+  assert.equal(w.badges[4].title, 'as it was')
 })
 
 test('a container\'s name is drawn in a refusal and in the notice as the pages draw it', LIMIT, async () => {

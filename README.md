@@ -319,12 +319,26 @@ Nothing is preselected for a custom exit. These are the choices:
   circuits. Firefox's four default containers get their numbers back after
   every such reset, so they keep their exits. Look over the table in
   Settings afterwards.
-- **Tabs left open in a deleted container.** They stay blocked until
-  Bulkhead or Firefox restarts, and use your ordinary connection after that,
-  so close them. If the container still had an exit when it was deleted,
-  WebRTC leaks stay blocked until that restart as they were before, and
-  prefetching stays off if it was on Tor. Removing the exit before you
-  delete the container avoids that.
+- **Tabs left open in a deleted container.** If the container had an exit
+  and Bulkhead was running when it was deleted, its tabs are blocked, also
+  after a restart, so close them. WebRTC leaks stay blocked as they were
+  until Bulkhead or Firefox restarts, and prefetching stays off if the
+  container was on Tor. After that restart only the tabs are blocked.
+  Removing the exit before you delete the container avoids the hold on
+  WebRTC and prefetching, but tabs left open then use your ordinary
+  connection. So do tabs of a deleted container that had no exit.
+- **Deleted containers that still have an exit.** A container deleted while
+  Bulkhead was off keeps its exit. Settings lists it as "Deleted container".
+  Its tabs use that exit until you remove it there, and are blocked
+  afterwards. The hold on WebRTC, and on prefetching if it was on Tor, lasts
+  until Bulkhead or Firefox restarts after you remove the exit.
+- **A new container on a blocked number.** If a new container gets the
+  number of a deleted one that is blocked, it is blocked too, until you
+  choose an exit for it in Settings or allow it without one. Bulkhead
+  keeps up to 1,000 deleted containers blocked, and forgets them if its
+  saved settings are found damaged at a start and you reset them. While one
+  is blocked, Bulkhead refuses preconnects the same way it does while a
+  container has an exit.
 - **WebRTC controlled by something else.** An extension installed later or
   a policy can hold Firefox's WebRTC setting. Bulkhead can't change it
   then, and the settings page and the popup say so.

@@ -496,7 +496,7 @@
     await sleep(2000)
     const goneNow = await goneSeen()
     const goneHit = blockLog.find(b => b.container === goneId && b.url.includes('bulkhead-removed'))
-    t(`S removed open=${goneOpen} ticked=${goneTicked} slow=${goneSlow} late=${goneNow.ticks - goneAt} hop=${goneNow.hop} nav=${goneNow.nav} direct=${goneNow.direct - goneDirect} blocked=${goneHit ? goneHit.reason : 'NONE-LEAKED'} stored=${goneId in ((await browser.storage.local.get('containers')).containers || {})} listed=${goneId in state.containers}`)
+    t(`S removed open=${goneOpen} ticked=${goneTicked} slow=${goneSlow} late=${goneNow.ticks - goneAt} hop=${goneNow.hop} nav=${goneNow.nav} direct=${goneNow.direct - goneDirect} blocked=${goneHit ? goneHit.reason : 'NONE-LEAKED'} stored=${JSON.stringify(((await browser.storage.local.get('containers')).containers || {})[goneId])} listed=${goneId in state.containers}`)
     await browser.tabs.remove(goneTab).catch(() => null)
 
     // Trackers Firefox cancels reach the gate routed with no proxy, the shape

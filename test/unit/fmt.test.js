@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, UNSAID, checkedNow
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, UNSAVED, allowWords, checkedNow
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -1733,6 +1733,78 @@ test('a press refused because Firefox gave no list of its containers says that n
   for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'unsaid', error: UNSAID }, inTab), UNSAID)
 })
 
+test('a container Bulkhead keeps closed reads as blocked with a way out, in the same words on every screen', () => {
+  assert.equal(HELD.pill, 'Blocked: no exit chosen')
+  assert.equal(HELD.line, 'Bulkhead cannot tell this container from a deleted one that had an exit. It stays blocked until you choose.')
+  assert.equal(HELD.popup, 'Bulkhead cannot tell this container from a deleted one that had an exit, so it is blocked until you choose in Settings.')
+  assert.equal(HELD.badge, 'Blocked: no exit chosen. Choose one in Settings.')
+  assert.ok(HELD.badge.startsWith(`${HELD.pill}. `))
+  assert.equal(liveLine('Work', undefined, status(undefined, { now: NOW }), 'held'), 'Work. Blocked: no exit chosen. Bulkhead does not use your ordinary connection instead.')
+  assert.equal(reasonLabel('container-held'), 'No exit chosen')
+  assert.ok(HELD.pill.endsWith(reasonLabel('container-held').toLowerCase()))
+  for (const container of [true, false]) {
+    const w = blockedWords('container-held', undefined, { container })
+    assert.equal(w.advice, 'Open Settings and choose what this container uses. Bulkhead cannot tell it from a deleted one that had an exit, so it is blocked until you choose.')
+    assert.deepEqual([w.label, w.retry, w.gone, w.load, w.damaged, w.circuit, w.amber], ['No exit chosen', '', false, false, false, false, false])
+    const freed = blockedWords('container-freed', undefined, { container })
+    assert.equal(freed.advice, 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.')
+    assert.deepEqual([freed.label, freed.retry, freed.gone, freed.load, freed.damaged, freed.circuit, freed.amber], ['No exit set', '', false, true, false, false, false])
+  }
+  // neither can come from the page's address
+  for (const state of ['container-held', 'container-freed']) assert.equal(knownReason(state), false, state)
+  for (const text of [...Object.values(HELD), blockedWords('container-held', undefined, { container: true }).advice]) assert.doesNotMatch(text, /number|\u2014|\u2013|Deleted container/, text)
+})
+
+test('the Settings table marks a listed container whose id is closed, and asks before it is allowed without an exit', () => {
+  const NONE = { cookieStoreId: 'firefox-default', name: 'No container', colorCode: '' }
+  const PRIVATE = { cookieStoreId: 'firefox-private', name: 'Private windows', colorCode: '' }
+  const work = { cookieStoreId: 'firefox-container-1', name: 'Work', colorCode: '#37adff' }
+  const play = { cookieStoreId: 'firefox-container-2', name: 'Play', colorCode: '#ff613d' }
+  assert.deepEqual(tableRows([work, play], {}, true, ['firefox-container-2', 'firefox-container-9']), [NONE, PRIVATE, work, { ...play, held: true }])
+  // closed but not listed has no row
+  assert.deepEqual(tableRows([work], { 'firefox-container-7': TOR }, true, ['firefox-container-9', 'firefox-default', 'firefox-private']),
+    [NONE, PRIVATE, work, { cookieStoreId: 'firefox-container-7', name: 'Deleted container', colorCode: '', gone: true }])
+  assert.equal(tableRows([play, work], {}, true, [])[2], play)
+  for (const odd of [undefined, null, 'firefox-container-1', 7, {}, true]) assert.deepEqual(tableRows([work], {}, true, /** @type {any} */ (odd)), [NONE, PRIVATE, work], String(odd))
+  const list = [work]
+  tableRows(list, {}, true, ['firefox-container-1'])
+  assert.deepEqual(list, [work])
+
+  assert.deepEqual(allowWords('Work'), {
+    group: 'Allow Work without an exit?',
+    name: 'Allow Work without an exit',
+    text: `Without an exit, Work uses ${ORDINARY}. A tab restored from the deleted container would use it too.`,
+    go: 'Allow without an exit',
+    stay: 'Keep blocked'
+  })
+  assert.deepEqual([HELD.allow, HELD.keep], ['Allow without an exit', 'Keep blocked'])
+})
+
+test('a press refused at the limit, or because Firefox gave no list, says so and what stays', () => {
+  assert.equal(FULL, 'Bulkhead already keeps 1,000 deleted containers blocked and has no room for another. This exit stays set, and tabs still open in the container keep using it.')
+  for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'full', error: FULL }, inTab), FULL)
+  assert.equal(UNSAID, 'Nothing was changed. Bulkhead could not find out whether this container still exists.')
+  for (const what of /** @type {('assign' | 'remove' | 'allow')[]} */ (['assign', 'remove', 'allow'])) assert.equal(failed(what, { ok: false, code: 'unsaid', error: UNSAID }, true), UNSAID)
+  assert.equal(LISTED, 'Nothing was changed. Firefox now lists a container here.')
+  for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'listed', error: LISTED }, inTab), LISTED)
+  assert.equal(CHANGED, 'Nothing was changed. Firefox now lists a container with another name here.')
+  for (const what of /** @type {('assign' | 'remove' | 'allow')[]} */ (['assign', 'remove', 'allow'])) assert.equal(failed(what, { ok: false, code: 'changed', error: CHANGED }, true), CHANGED)
+  assert.equal(UNSAVED, 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.')
+  assert.equal(failed('allow', { ok: false }), 'Could not allow this container without an exit.')
+  assert.equal(failed('allow', { ok: false, error: 'bad assignment', code: 'gone' }), 'Could not allow this container without an exit.')
+  assert.equal(failed('allow', { ok: false, damaged: true, code: 'damaged', error: DAMAGE.refusal }), DAMAGE.refusal)
+})
+
+test('an exit in use by a deleted container is not sent to "Remove exit" while there is no room to close one more', () => {
+  const room = 'Bulkhead already keeps 1,000 deleted containers blocked and has no room for another, so'
+  assert.equal(inUseWords([], 1, 'exit', true), `A deleted container uses this exit. ${room} its exit stays set.`)
+  assert.equal(inUseWords([], 2, 'port', true), `2 deleted containers use this Tor. ${room} their exits stay set.`)
+  assert.equal(inUseWords(['Work'], 1, 'tor', true), `Work and a deleted container are on Tor. ${room} the deleted container's exit stays set.`)
+  assert.equal(inUseWords(['Work', 'Banking'], 2, 'exit', true), `Work, Banking and 2 deleted containers use this exit. ${room} the deleted containers' exits stay set.`)
+  // the limit only matters for deleted ones
+  assert.equal(inUseWords(['Work'], 0, 'exit', true), inUseWords(['Work'], 0, 'exit'))
+})
+
 test('the containers a new check starts with are named once each, and deleted ones are counted', () => {
   assert.equal(checkedNow(['Work'], 0), 'Work is checked when you press the button.')
   assert.equal(checkedNow(['Work', 'Banking'], 0), 'Work and Banking are checked one at a time when you press the button.')
@@ -1744,6 +1816,7 @@ test('the containers a new check starts with are named once each, and deleted on
 
 test('the blocked page tells of "Load without an exit" only where it has the button', () => {
   for (const [reason, container, without] of /** @type {[string, boolean, string][]} */ ([
+    ['container-freed', true, 'This container is now allowed without an exit. Open the page again to load it over your ordinary connection.'],
     ['no-exit-since-reset', false, 'Open the page again. This request had no container, so there is no exit to choose for it.']
   ])) {
     assert.equal(blockedWords(reason, undefined, { container, target: false }).advice, without)

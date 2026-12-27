@@ -2,7 +2,7 @@
 const test = require('node:test')
 const assert = require('node:assert')
 const providers = require('../../src/providers.js')
-const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, CHECKERS, CHECKS_FOR } = providers
+const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isGone, goneMark, CHECKERS, CHECKS_FOR } = providers
 const { usableProxy, opensWith, startingHealth, exitState } = require('../../src/decide.js')
 
 const RELAY = { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
@@ -1559,4 +1559,19 @@ test('the list is asked for by the Mullvad tab alone, and once', () => {
   for (const tab of ['tor', 'custom', '', undefined, 'Mullvad', 'mullvad ']) {
     for (const asked of [false, true]) assert.equal(wantsList(tab, asked), false, String(tab))
   }
+})
+
+test('the mark left for a container deleted with an exit is known by its flag, and routes nowhere', () => {
+  assert.deepEqual(goneMark(), { provider: '', gone: true })
+  assert.notEqual(goneMark(), goneMark())
+  assert.equal(isGone(goneMark()), true)
+  assert.equal(isGone(JSON.parse(JSON.stringify(goneMark()))), true)
+  // a full config with the flag counts too, to err on blocking
+  assert.equal(isGone({ ...TOR, gone: true }), true)
+  for (const raw of [undefined, null, '', 'gone', 0, 1, true, false, [], [true], {}, { gone: false }, { gone: 'true' }, { gone: 1 }, { provider: '' }, RELAY, TOR, CUSTOM, Object.create({ gone: true })]) {
+    assert.equal(isGone(raw), false, JSON.stringify(raw))
+  }
+  const read = /** @type {any} */ (readContainer(goneMark()))
+  assert.equal(usableProxy(read), false)
+  assert.equal(exitState({ ...read, health: 'up' }).open, false)
 })

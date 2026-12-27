@@ -113,7 +113,7 @@
       if (pk.busy) return
       pk.busy = true
       setError('')
-      const out = await o.send({ cmd: 'assign', cookieStoreId: o.store, host: next.host })
+      const out = await o.send({ cmd: 'assign', cookieStoreId: o.store, host: next.host, name: o.name })
       pk.busy = false
       if (closed) return
       if (!out || !out.ok) {

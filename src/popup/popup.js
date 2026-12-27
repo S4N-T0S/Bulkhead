@@ -33,6 +33,8 @@
   let gone = false
   // Firefox no longer lists the tab's container
   let left = false
+  // Firefox still lists it
+  let here = false
 
   // the view is rebuilt on a timer, so none of this lives in the view
   const ui = {
@@ -59,19 +61,22 @@
     window.close()
   })
 
+  async function named () {
+    const got = await browser.contextualIdentities.get(cookieStoreId).catch(() => null)
+    // a container tab whose identity cannot be read still has a routable
+    // cookieStoreId, so fall back to managing it by id rather than
+    // pretending there is nothing here
+    const listed = Boolean(got) || await browser.contextualIdentities.query({}).then(() => true, () => false)
+    left = !got && listed
+    here = Boolean(got)
+    identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: fmt.goneName(cookieStoreId, listed), colorCode: '' }
+  }
+
   async function init () {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true })
     cookieStoreId = tab?.cookieStoreId || 'firefox-default'
     tabId = tab?.id
-    if (cookieStoreId.startsWith('firefox-container-')) {
-      const got = await browser.contextualIdentities.get(cookieStoreId).catch(() => null)
-      // a container tab whose identity cannot be read still has a routable
-      // cookieStoreId, so fall back to managing it by id rather than
-      // pretending there is nothing here
-      const listed = Boolean(got) || await browser.contextualIdentities.query({}).then(() => true, () => false)
-      left = !got && listed
-      identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: fmt.goneName(cookieStoreId, listed), colorCode: '' }
-    }
+    if (cookieStoreId.startsWith('firefox-container-')) await named()
     await refresh()
     // keep the health pill honest while the popup sits open
     refreshTimer = window.setInterval(() => refresh().catch(lost), 3000)
@@ -104,6 +109,9 @@
   async function load (mine) {
     const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
     if (mine !== asked) return latest
+    // it can be deleted while the popup is open
+    if (st.removed === true && identity) await named()
+    if (mine !== asked) return latest
     const was = snapshot
     snapshot = st
     gone = st.removed === true
@@ -117,7 +125,7 @@
     announce()
   }
 
-  const who = () => gone ? fmt.GONE.name : identity ? identity.name : contextLabel()
+  const who = () => gone && !here ? fmt.GONE.name : identity ? identity.name : contextLabel()
 
   /** @returns {ContainerView | undefined} */
   const own = () => snapshot && Object.hasOwn(snapshot.containers, cookieStoreId) ? snapshot.containers[cookieStoreId] : undefined
@@ -128,7 +136,7 @@
   function announce () {
     if (!snapshot) return
     const c = own()
-    const line = fmt.liveLine(who(), c, statusOf(c), snapshot.ready ? (gone ? 'gone' : '') : snapshot.damaged ? 'damaged' : 'starting')
+    const line = fmt.liveLine(who(), c, statusOf(c), snapshot.ready ? (gone ? (here ? 'held' : 'gone') : '') : snapshot.damaged ? 'damaged' : 'starting')
     if (line === announced) return
     announced = line
     const el = document.getElementById('status-line')
@@ -224,7 +232,18 @@
     if (!identity && cookieStoreId !== 'firefox-default' && cookieStoreId !== 'firefox-private') {
       return [msg('Nothing to manage here. This page sits outside the container system.')]
     }
-    if (gone) return [containerRow({ look: 'down', pill: fmt.GONE.pill }), h('p', { text: fmt.GONE.text }), ...strips()]
+    if (gone && here) {
+      return [
+        containerRow({ look: 'down', pill: fmt.HELD.pill }),
+        h('p', { text: fmt.HELD.popup }),
+        h('button', { type: 'button', class: 'primary', dataK: 'to-settings', text: fmt.DAMAGE.open, onclick: () => {
+          browser.runtime.openOptionsPage()
+          window.close()
+        } }),
+        ...strips()
+      ]
+    }
+    if (gone) return [containerRow({ look: 'down', pill: fmt.GONE.pill }), h('p', { text: fmt.GONE.text }), ui.error === fmt.UNSAVED && st0.unsaved.length ? errorLine() : null, ...strips()]
     const c = own()
     return [...(c ? managed(c) : unassigned()), ...strips()]
   }
@@ -475,7 +494,7 @@
     const unasked = c.provider === 'custom' && c.check === 'off' && !st.retry
     return h('div', { class: 'row wrap' },
       unasked ? null : h('button', { type: 'button', dataK: 'recheck', ariaDisabled: ui.busy ? 'true' : null, text: ui.busy ? 'Checking…' : st.retry || 'Re-check', onclick: recheck }),
-      locked ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
+      locked || left ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
       locked
         ? null
         : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: left ? fmt.GONE.stopTip : fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
@@ -524,11 +543,18 @@
   async function stop (mute) {
     ui.error = ''
     say('')
-    const out = await send({ cmd: 'unassign', cookieStoreId })
+    const out = await send({ cmd: 'unassign', cookieStoreId, gone: left, name: identity && !left ? identity.name : undefined })
     Object.assign(ui, { stopAsk: false, stopMute: false })
     if (!out || !out.ok) {
+      if (out && (out.code === 'listed' || out.code === 'changed')) await named()
       refused(out, 'remove')
       await refresh()
+      // closed, but the write failed
+      if (gone && !(out && out.code)) {
+        ui.error = fmt.UNSAVED
+        say(ui.error)
+        renderMain()
+      }
       return
     }
     if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })

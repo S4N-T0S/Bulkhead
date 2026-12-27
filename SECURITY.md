@@ -24,6 +24,10 @@ Concretely:
 - Making `proxy.onRequest` return `direct`, or an unusable `ProxyInfo`, for a
   context that has an exit.
 - Traffic from one container leaving via another container's exit.
+- A request from a container that was deleted while it had an exit, or from
+  a new container Firefox gave its number, leaving on the ordinary
+  connection before the user chose an exit for it, allowed it without one,
+  or reset settings that were found damaged at a start.
 - Two containers on Tor, or two sites with A circuit per site on, reaching
   Tor with the same login because of something Bulkhead did. Requests with
   no tab are the stated exception (see the README's Limits).
@@ -61,8 +65,9 @@ signs releases.
   launched outside the tunnel, a request another proxy extension holds
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
-  tabs left open in a deleted container after Bulkhead or Firefox restarts,
-  a new container on the exit of an old one whose number Firefox gave it,
+  tabs left open in a deleted container that had no exit, a new container
+  on the exit of an old one whose number Firefox gave it, WebRTC in a page
+  of a deleted container once Bulkhead or Firefox has restarted,
   exits nobody checks, what a check service can learn, the gaps of a
   circuit per site, pages already open when a Tor lock is lost, and the
   extension being disabled.

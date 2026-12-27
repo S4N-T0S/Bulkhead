@@ -62,6 +62,18 @@
     return /** @type {any} */ ({ ...r, provider: custom ? 'custom' : 'mullvad' })
   }
 
+  // stored in place of a deleted container's exit
+  /** @returns {{ provider: '', gone: true }} */
+  function goneMark () {
+    return { provider: '', gone: true }
+  }
+
+  /** @param {unknown} raw @returns {boolean} */
+  function isGone (raw) {
+    const r = record(raw)
+    return r ? Object.hasOwn(r, 'gone') && r.gone === true : false
+  }
+
   // storage decides only how a built-in port is checked
   /**
    * @param {unknown} raw
@@ -926,7 +938,7 @@
     return { record: { hosts }, convict: hosts.length >= PAGE_FAIL_HOSTS }
   }
 
-  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
+  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

@@ -139,7 +139,7 @@ interface KillswitchState {
   torEnabled?: boolean
   torPerSite?: boolean
   containers: Record<string, ContainerConfig>
-  /** Ids of containers Firefox reported removed in this session. Each is judged as an exit nothing can route */
+  /** Ids of containers deleted while they had an exit, in this session or an earlier one. Each is judged as an exit nothing can route */
   removed?: Set<string>
   /** What each of those had: 'tor', 'exit' for any other, 'unread' where nobody could say. One that had no exit is not here */
   removedOn?: Map<string, string>
@@ -285,6 +285,8 @@ interface SharedChecks {
 // providers.js
 declare var providers: {
   readContainer(raw: unknown): ContainerConfig | undefined
+  goneMark(): { provider: '', gone: true }
+  isGone(raw: unknown): boolean
   assignments(raw: unknown): Record<string, unknown> | undefined
   records(list: unknown): Record<string, unknown>[]
   strings(list: unknown): string[]
@@ -353,14 +355,20 @@ declare var fmt: {
   likeBuiltin(id: unknown, name: unknown): boolean
   knownReason(reason: unknown): boolean
   refusal(out: unknown, fallback: string): string
-  failed(what: 'assign' | 'circuit' | 'remove' | 'setting', out: unknown, inTab?: boolean): string
+  failed(what: 'assign' | 'circuit' | 'remove' | 'setting' | 'allow', out: unknown, inTab?: boolean): string
+  FULL: string
   UNSAID: string
+  LISTED: string
+  CHANGED: string
+  UNSAVED: string
   REMOVE: string
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
   GONE: { name: string, pill: string, badge: string, stopTip: string, text: string }
+  HELD: { pill: string, badge: string, line: string, popup: string, allow: string, keep: string }
+  allowWords(name: string): { group: string, name: string, text: string, go: string, stay: string }
   goneName(id: string, listed: boolean): string
-  tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean }[]
+  tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean, closed?: unknown): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean, held?: boolean }[]
   nameList(names: string[], gone?: number): string
   frontClock(): { see(front: boolean, now: number): void, settled(now: number): boolean }
   pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean }): boolean
@@ -396,7 +404,7 @@ declare var fmt: {
   blockedNext(reason: string, st: { ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
   noExitWords(id: string, gone?: boolean): string
   providerRows(o: { torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean }): { id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]
-  liveLine(who: string, c: ContainerView | undefined, st: Status, early: '' | 'starting' | 'damaged' | 'gone'): string
+  liveLine(who: string, c: ContainerView | undefined, st: Status, early: '' | 'starting' | 'damaged' | 'gone' | 'held'): string
   damagePopup(id: string, name: string): { text: string }
   cardHead(c: ContainerView): { place: string, addr: string, cc: string }
   cardCheck(c: ContainerView): { text: string, warn: boolean, link: string, name: string }
@@ -404,7 +412,7 @@ declare var fmt: {
   blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
   blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
-  inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor'): string
+  inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor', full?: boolean): string
   checkedNow(names: string[], gone: number): string
   usedBy(assigned: Map<string, string[]>, names: Record<string, string>): Record<string, string[]>
 }
@@ -640,8 +648,12 @@ interface StateSnapshot {
   circuits: Record<string, number>
   /** For the tab that asked, if its page has a site: whether the exit on show was seen from it, and when its circuit was started */
   tab?: { forSite: boolean, since?: number }
-  /** The asking tab's container is one Firefox reported removed, and is blocked for the session */
+  /** The asking tab's container id is closed, so the tab is blocked */
   removed: boolean
+  /** Every closed id. Empty in the popup */
+  closed: string[]
+  /** Closed ids with no mark in storage. The popup only gets its own tab's */
+  unsaved: string[]
   torNoticeDone: boolean
   torAboutFolded: boolean
   cookieNoteOff: boolean

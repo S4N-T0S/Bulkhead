@@ -250,8 +250,8 @@
 
   // A removed container's id still comes, on a request under way or from a
   // page another extension left open. Read as unmanaged those would leave
-  // direct, so for the rest of the session the id goes nowhere. Firefox never
-  // gives the id to a later container.
+  // direct, so the id goes nowhere until the user gives it an exit or allows
+  // it without one. Firefox can reuse the id for a later container.
   /** @param {KillswitchState} state @param {string} id @returns {ContainerConfig | undefined} */
   function configOf (state, id) {
     if (state.removed instanceof Set && state.removed.has(id)) return REMOVED
@@ -470,13 +470,15 @@
   // For the router, since a preconnect never reaches the gate. Firefox makes
   // none on a proxy answer. A preconnect's label can't be trusted: tabs.update
   // and tabs.create give the caller's context, and the URL bar on a system page
-  // gives the default one. With nothing assigned this stays out of the way.
+  // gives the default one. With nothing assigned or closed this stays out of
+  // the way.
   /** @param {KillswitchState} state @param {{ type: string, tabId: number, cookieStoreId?: string }} req @returns {boolean} */
   function refusesPreconnect (state, req) {
     if (req.type !== 'speculative') return false
     if (!state.ready) return true
     if (req.cookieStoreId && configOf(state, req.cookieStoreId)) return true
-    if (Object.keys(state.containers).length === 0) return false
+    const closed = state.removed instanceof Set && state.removed.size > 0
+    if (Object.keys(state.containers).length === 0 && !closed) return false
     return state.strict || req.tabId >= 0
   }
 

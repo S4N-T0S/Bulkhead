@@ -1494,7 +1494,28 @@ test('a removed container\'s id is an exit nothing can route, whatever the assig
   const only = gone({ containers: {} })
   assert.equal(limitsWebRTC(only), false)
   assert.equal(refusesPreview(only, { type: 'main_frame', tabId: -1, requestHeaders: [{ name: 'X-Firefox-Ai' }] }), false)
-  assert.equal(refusesPreconnect(only, { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), false)
+  assert.equal(refusesPreconnect(only, { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), true)
+})
+
+test('a preconnect under another label is refused while a number is closed, as while one has an exit', () => {
+  const GONE = 'firefox-container-9'
+  for (const containers of [{}, { 'firefox-container-2': { provider: 'mullvad', check: 'mullvad', ip: '10.124.0.1', port: 1080, health: 'up' } }]) {
+    for (const removed of [new Set([GONE]), new Set([GONE, 'firefox-container-8'])]) {
+      const closed = (/** @type {boolean} */ strict) => /** @type {any} */ ({ ready: true, strict, containers, removed, removedOn: new Map() })
+      for (const cookieStoreId of ['firefox-default', 'firefox-private', 'firefox-container-3', undefined]) {
+        assert.equal(refusesPreconnect(closed(true), { type: 'speculative', tabId: -1, cookieStoreId }), true, String(cookieStoreId))
+        assert.equal(refusesPreconnect(closed(true), { type: 'speculative', tabId: 3, cookieStoreId }), true, String(cookieStoreId))
+        assert.equal(refusesPreconnect(closed(false), { type: 'speculative', tabId: 3, cookieStoreId }), true, String(cookieStoreId))
+        // allowed with Strict off and no tab, same as with an exit set
+        assert.equal(refusesPreconnect(closed(false), { type: 'speculative', tabId: -1, cookieStoreId }), false, String(cookieStoreId))
+        assert.equal(refusesPreconnect(closed(true), { type: 'main_frame', tabId: 3, cookieStoreId }), false, String(cookieStoreId))
+      }
+    }
+  }
+  // nothing assigned or closed, some of it malformed
+  for (const removed of [new Set(), undefined, null, [GONE], { size: 1 }, GONE]) {
+    assert.equal(refusesPreconnect(/** @type {any} */ ({ ready: true, strict: true, containers: {}, removed }), { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), false, String(removed))
+  }
 })
 
 test('what a removed container had goes on holding WebRTC and Link Preview while it is on record', () => {
@@ -1529,7 +1550,7 @@ test('what a removed container had goes on holding WebRTC and Link Preview while
     assert.deepEqual(removedHold(s), { any: false, tor: false })
   }
   for (const had of ['tor', 'exit', 'unread']) {
-    assert.equal(refusesPreconnect(left(had), { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), false)
+    assert.equal(refusesPreconnect(left(had), { type: 'speculative', tabId: 3, cookieStoreId: 'firefox-default' }), true)
     assert.equal(refusesStatus(left(had), { tabId: -1, method: 'POST', type: 'other', cookieStoreId: 'firefox-default', requestHeaders: [{ name: 'Content-Type', value: 'application/ocsp-request' }] }), false)
     assert.deepEqual(decide(left(had), rq({ cookieStoreId: GONE, proxyInfo: null })), { verdict: 'block', reason: R.NO_PROXY })
   }

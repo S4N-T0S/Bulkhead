@@ -131,6 +131,8 @@
     // states of the blocked page, not ones the gate gives
     'no-exit-since-reset': 'No exit since the reset',
     'container-gone': 'Container deleted',
+    'container-held': 'No exit chosen',
+    'container-freed': 'No exit set',
     'unattributed': 'No container given',
     'speculative': 'Speculative connection',
     'preview': 'Link preview',
@@ -151,7 +153,7 @@
     return REASON_LABEL[reason] || reason
   }
 
-  const PAGE_STATES = new Set(['no-exit-since-reset', 'container-gone'])
+  const PAGE_STATES = new Set(['no-exit-since-reset', 'container-gone', 'container-held', 'container-freed'])
 
   // anyone can write the page's address, and the reason comes from it
   /** @param {unknown} reason @returns {boolean} */
@@ -171,13 +173,18 @@
     assign: 'Could not set this exit. Try again.',
     circuit: 'Could not start a new circuit. Try again.',
     remove: 'Could not remove this exit. Try again.',
+    allow: 'Could not allow this container without an exit.',
     setting: 'Could not change this setting.'
   }
   const NO_CONTAINER = 'This container no longer exists, so it cannot be given an exit.'
+  const FULL = 'Bulkhead already keeps 1,000 deleted containers blocked and has no room for another. This exit stays set, and tabs still open in the container keep using it.'
   const UNSAID = 'Nothing was changed. Bulkhead could not find out whether this container still exists.'
+  const LISTED = 'Nothing was changed. Firefox now lists a container here.'
+  const CHANGED = 'Nothing was changed. Firefox now lists a container with another name here.'
+  const UNSAVED = 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.'
 
   /**
-   * @param {'assign' | 'circuit' | 'remove' | 'setting'} what
+   * @param {'assign' | 'circuit' | 'remove' | 'setting' | 'allow'} what
    * @param {unknown} out
    * @param {boolean} [inTab]
    * @returns {string}
@@ -894,6 +901,26 @@
     text: 'This container was deleted. Bulkhead blocks the tabs that are still open in it, so close them.'
   }
 
+  const HELD = {
+    pill: 'Blocked: no exit chosen',
+    badge: 'Blocked: no exit chosen. Choose one in Settings.',
+    line: 'Bulkhead cannot tell this container from a deleted one that had an exit. It stays blocked until you choose.',
+    popup: 'Bulkhead cannot tell this container from a deleted one that had an exit, so it is blocked until you choose in Settings.',
+    allow: 'Allow without an exit',
+    keep: 'Keep blocked'
+  }
+
+  /** @param {string} name @returns {{ group: string, name: string, text: string, go: string, stay: string }} */
+  function allowWords (name) {
+    return {
+      group: `Allow ${name} without an exit?`,
+      name: `Allow ${name} without an exit`,
+      text: `Without an exit, ${name} uses ${ORDINARY}. A tab restored from the deleted container would use it too.`,
+      go: HELD.allow,
+      stay: HELD.keep
+    }
+  }
+
   // without Firefox's list it may still exist, so show the id
   /** @param {string} id @param {boolean} listed @returns {string} */
   function goneName (id, listed) {
@@ -906,15 +933,17 @@
    * @param {{ cookieStoreId: string, name: string, colorCode: string }[]} identities
    * @param {unknown} assigned
    * @param {boolean} listed
-   * @returns {{ cookieStoreId: string, name: string, colorCode: string, gone?: boolean }[]}
+   * @param {unknown} [closed] ids Bulkhead keeps closed
+   * @returns {{ cookieStoreId: string, name: string, colorCode: string, gone?: boolean, held?: boolean }[]}
    */
-  function tableRows (identities, assigned, listed) {
+  function tableRows (identities, assigned, listed, closed) {
     const known = new Set(['firefox-default', 'firefox-private', ...identities.map(i => i.cookieStoreId)])
     const left = assigned && typeof assigned === 'object' && !Array.isArray(assigned) ? Object.keys(assigned).filter(id => !known.has(id)) : []
+    const shut = new Set(Array.isArray(closed) ? closed : [])
     return [
       { cookieStoreId: 'firefox-default', name: 'No container', colorCode: '' },
       { cookieStoreId: 'firefox-private', name: 'Private windows', colorCode: '' },
-      ...identities,
+      ...identities.map(i => shut.has(i.cookieStoreId) ? { ...i, held: true } : i),
       ...left.map(id => listed === true ? { cookieStoreId: id, name: goneName(id, true), colorCode: '', gone: true } : { cookieStoreId: id, name: goneName(id, false), colorCode: '' })
     ]
   }
@@ -954,12 +983,13 @@
    * @param {string} who
    * @param {ContainerView | undefined} c
    * @param {Status} st
-   * @param {'' | 'starting' | 'damaged' | 'gone'} early
+   * @param {'' | 'starting' | 'damaged' | 'gone' | 'held'} early
    * @returns {string}
    */
   function liveLine (who, c, st, early) {
     if (early === 'damaged') return `${who}: blocked, Bulkhead's saved settings are damaged. Nothing is being sent direct.`
     if (early === 'gone') return `${who}. ${GONE.pill}. ${NO_FALLBACK}`
+    if (early === 'held') return `${who}. ${HELD.pill}. ${NO_FALLBACK}`
     if (early) return 'Bulkhead is starting up. All traffic is blocked until it finishes.'
     if (!c) return `${who}: not protected. No exit is set.`
     if (st.reason === 'rerouted') return `${who}: blocked, another proxy tried to take this tab's traffic.`
@@ -1024,6 +1054,8 @@
     'tor-webrtc': 'Switch off whatever else controls WebRTC in Firefox, most likely another extension. This page then loads by itself. Tor cannot carry calls, so a call from this container would show your real or VPN address, and Bulkhead blocks the container until it can keep WebRTC to proxies again.',
     'tor-prefetch': 'Switch off whatever keeps prefetching on in Firefox, most likely another extension. This page then loads by itself. With prefetching on, Firefox can look up the name of a link outside Tor, so Bulkhead blocks this container until prefetching is off again.',
     'container-gone': 'Close this tab. This container was deleted, so Bulkhead blocks the tabs that are still open in it.',
+    'container-held': 'Open Settings and choose what this container uses. Bulkhead cannot tell it from a deleted one that had an exit, so it is blocked until you choose.',
+    'container-freed': 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.',
     'error': 'Press Re-check and retry. Something went wrong inside Bulkhead, so it blocked the request rather than let it through. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
   })
   const UNRECORDED = 'Press Re-check and retry. Bulkhead blocked this request but did not record why.'
@@ -1032,6 +1064,7 @@
   // for a blocked page with no address to load
   /** @type {Record<string, string>} */
   const NO_TARGET = {
+    'container-freed': 'This container is now allowed without an exit. Open the page again to load it over your ordinary connection.',
     'no-exit-since-reset': 'Open the page again. This request had no container, so there is no exit to choose for it.'
   }
   // a page opened on one of these loads by itself, so its box is no alarm
@@ -1081,15 +1114,16 @@
     const reset = reason === 'no-exit-since-reset'
     const damaged = reason === 'assignments-damaged'
     const gone = reason === 'container-gone'
-    const retry = reset || damaged || gone ? '' : TRY_AGAIN.has(reason) ? 'Try again' : 'Re-check and retry'
+    const freed = reason === 'container-freed'
+    const retry = reset || damaged || gone || freed || reason === 'container-held' ? '' : TRY_AGAIN.has(reason) ? 'Try again' : 'Re-check and retry'
     const own = exitAdvice(reason, c, x.port)
     let advice = own === undefined ? EXPLAIN[reason] || UNRECORDED : own || `Press ${retry}.`
     if (reset) advice = x.container ? AFTER_RESET : AFTER_RESET_BARE
-    if (x.target === false && reset && !x.container) advice = NO_TARGET[reason]
+    if (x.target === false && (freed || (reset && !x.container))) advice = NO_TARGET[reason]
     if (reason === 'rerouted' && x.via !== undefined) advice += ` The other route: ${x.via || 'no proxy at all'}.`
     // the port answers again, so what stops the container is a check nobody has run
     const label = own !== undefined && own.startsWith('Press Re-check and retry. Something is listening') ? 'Tor check not run yet' : reasonLabel(reason)
-    return { label, advice, amber: AMBER.has(reason), retry, circuit: reason === 'tor-not-exit' && Boolean(c) && /** @type {ContainerView} */ (c).provider === 'tor', damaged, load: reset, gone }
+    return { label, advice, amber: AMBER.has(reason), retry, circuit: reason === 'tor-not-exit' && Boolean(c) && /** @type {ContainerView} */ (c).provider === 'tor', damaged, load: reset || freed, gone }
   }
 
   /**
@@ -1189,14 +1223,16 @@
    * @param {string[]} names
    * @param {number} gone how many more are deleted containers
    * @param {'exit' | 'port' | 'tor'} what
+   * @param {boolean} [full] no room to close one more
    * @returns {string}
    */
-  function inUseWords (names, gone, what) {
+  function inUseWords (names, gone, what, full) {
     const many = names.length + gone > 1
     const holds = what === 'tor' ? `${many ? 'are' : 'is'} on Tor` : `${many ? 'use' : 'uses'} this ${what === 'port' ? 'Tor' : 'exit'}`
     const said = `${withGone(names, gone)} ${holds}.`
     if (!gone) return `${said} Move ${many ? 'them' : 'it'} to another exit first.`
     const theirs = gone > 1 ? 'the deleted containers\' exits' : 'the deleted container\'s exit'
+    if (full) return `${said} Bulkhead already keeps 1,000 deleted containers blocked and has no room for another, so ${names.length ? theirs : gone > 1 ? 'their exits' : 'its exit'} ${gone > 1 ? 'stay' : 'stays'} set.`
     if (!names.length) return `${said} Remove ${many ? 'their exits' : 'its exit'} in the table above first.`
     return `${said} Move ${nameList(names)} to another exit first, and remove ${theirs} in the table above.`
   }
@@ -1208,7 +1244,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, UNSAID, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

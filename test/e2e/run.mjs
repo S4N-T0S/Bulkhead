@@ -328,7 +328,7 @@ async function mainBench () {
     '[test] L fallback carried=0 completed=false health=down',
     '[test] L recheck soon=true',
     '[test] L later control=true hops=socks,direct blocked=rerouted completed=false direct=0',
-    '[test] S removed open=true ticked=true slow=true late=0 hop=false nav=false direct=0 blocked=no-proxy stored=false listed=false',
+    '[test] S removed open=true ticked=true slow=true late=0 hop=false nav=false direct=0 blocked=no-proxy stored={"provider":"","gone":true} listed=false',
     '[test] K flood ids=true kept=true swept=true dropped=true stopped=not-ready completed=false',
     '[test] M tracker early=true completed=false logged=false flagged=false ws=NS_ERROR_ABORT',
     '[test] N preconnect direct=0 pages=2 page=true',

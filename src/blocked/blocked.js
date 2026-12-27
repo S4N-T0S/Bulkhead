@@ -148,6 +148,8 @@
   // for its tab and nothing loads by itself.
   let foreign = false
   let gone = false
+  // blocked as deleted, but Firefox lists the container
+  let here = false
   /** @param {string} mine */
   const settle = (mine) => {
     if (!container || container === mine) return
@@ -169,16 +171,21 @@
     const was = gone
     gone = st.removed === true
     if (gone) {
-      opened = shown = 'container-gone'
+      const state = here ? 'container-held' : 'container-gone'
+      if (here && shown !== state) nameIt()
+      if (!here) {
+        name = fmt.GONE.name
+        write($('container'), name)
+      }
+      opened = shown = state
       back = false
-      name = fmt.GONE.name
-      write($('container'), name)
       draw()
       write($('status'), '')
       return 'wait'
     }
     if (was) {
-      opened = shown = foreign ? 'unknown' : reason
+      // allowed without an exit, so it only loads on a press
+      opened = shown = foreign ? 'unknown' : own(st) ? reason : 'container-freed'
       moved = false
       nameIt()
     }
@@ -317,6 +324,7 @@
   async function tick () {
     await ownTab
     const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
+    if (st.removed === true && container) here = await browser.contextualIdentities.get(container).then(() => true, () => false)
     if (leaving || busy) return
     const next = follow(st)
     hint(st)
@@ -335,7 +343,7 @@
     }
     if (next === 'stop') {
       // a page that was waiting must not go on promising to load
-      write($('status'), 'This container no longer has an exit set.')
+      write($('status'), shown === 'container-freed' ? '' : 'This container no longer has an exit set.')
       return
     }
     if (!managed) return

@@ -119,9 +119,9 @@ let marksRead = new Set()
 // closed ids Firefox lists again, only for the toolbar title
 /** @type {Set<string>} */
 let reused = new Set()
-// closed ids a press found listed, dropped when Firefox reports a change
-/** @type {Set<string>} */
-const openable = new Set()
+// cookieStoreId -> token for a press on it, dropped when Firefox reports a change
+/** @type {Map<string, object>} */
+const openable = new Map()
 
 // token -> the proxy the gate saw carrying that probe, or null for a request
 // that travelled direct. A probe answers "did this reach the network", and
@@ -2290,11 +2290,12 @@ async function assign (cookieStoreId, host, shown) {
   const here = assignable(cookieStoreId) && typeof host === 'string' && await (closed ? firefoxLists : listed)(cookieStoreId)
   if (here === null) return unsaid()
   if (here && closed && shown !== undefined && !sameName(here, shown)) return changed()
-  if (here && closed) openable.add(cookieStoreId)
   if (!here) {
     const gone = typeof cookieStoreId === 'string' && cookieStoreId.startsWith('firefox-container-') && typeof host === 'string'
     return gone ? { ok: false, error: 'bad assignment', code: 'gone' } : { ok: false, error: 'bad assignment' }
   }
+
+  const since = closed ? watch(cookieStoreId) : undefined
 
   /** @type {ContainerConfig} */
   let config
@@ -2310,7 +2311,7 @@ async function assign (cookieStoreId, host, shown) {
       cc: ''
     }
   } else if (host.startsWith('tor:')) {
-    return assignTor(cookieStoreId, host, closed)
+    return assignTor(cookieStoreId, host, shown, since)
   } else if (host.startsWith('custom:')) {
     const s = await browser.storage.local.get('customExits')
     const exit = storedExits(s.customExits).find(e => `custom:${e.id}` === host)
@@ -2381,7 +2382,12 @@ async function assign (cookieStoreId, host, shown) {
     const s = await browser.storage.local.get(['containers', 'recents'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
-    if (removed.has(cookieStoreId) && !(closed && openable.has(cookieStoreId))) return NOT_THERE
+    if (removed.has(cookieStoreId) && !closed) return NOT_THERE
+    if (since) {
+      const { here, no } = await lookAgain(cookieStoreId, shown, since)
+      if (no || !here) return no || NOT_THERE
+    }
+    const was = { ...containers }
     containers[cookieStoreId] = config
     const recents = providers.strings(s.recents)
     // Quick picks are drawn from the relay list, so anything that is not a
@@ -2392,6 +2398,10 @@ async function assign (cookieStoreId, host, shown) {
       containers,
       recents: listed ? [config.host, ...recents.filter(h => h !== config.host)].slice(0, 6) : recents
     })
+    if (since && openable.get(cookieStoreId) !== since) {
+      await browser.storage.local.set({ containers: was, recents })
+      return NOT_THERE
+    }
     if (closed) reopen(cookieStoreId)
     return { ok: true }
   })
@@ -2426,7 +2436,6 @@ const NOT_THERE = Object.freeze({ ok: false, error: 'bad assignment', code: 'gon
 function reopen (id) {
   removed.delete(id)
   reused.delete(id)
-  openable.delete(id)
   holdShut(id)
 }
 
@@ -2448,16 +2457,16 @@ const PREFETCH_HELD = 'Another extension or a policy keeps prefetching on here, 
 // Tor carries no UDP, so a call from such a container would leave beside it.
 // The WebRTC policy has to be in force before the container routes anything,
 // and where something else holds it the container is not put on Tor.
-/** @param {string} cookieStoreId @param {string} host @param {boolean} closed @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
-async function assignTor (cookieStoreId, host, closed) {
+/** @param {string} cookieStoreId @param {string} host @param {unknown} shown @param {object} [since] only for a closed id @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function assignTor (cookieStoreId, host, shown, since) {
   /** @type {Promise<boolean> | undefined} */
   let read
   // read inside the queue, so "Offer Tor" going off in another page can't race this
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled'])
+    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled', 'limitWebRTC', 'torNoticeDone'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
-    if (removed.has(cookieStoreId) && !(closed && openable.has(cookieStoreId))) return NOT_THERE
+    if (removed.has(cookieStoreId) && !since) return NOT_THERE
     if (s.torEnabled === false) return { ok: false, error: TOR_OFF }
     const port = providers.torPorts(s.torPorts).find(p => `tor:${p.id}` === host)
     if (!port) return { ok: false, error: PORT_GONE }
@@ -2470,12 +2479,21 @@ async function assignTor (cookieStoreId, host, closed) {
       await Promise.all([syncWebRTC(), syncPrefetch()])
       // read again after both, as the gate will
       const now = await readLocks()
+      if (since) {
+        const { here, no } = await lookAgain(cookieStoreId, shown, since)
+        if (no || !here) return no || NOT_THERE
+      }
       if (!now || locks.webrtc !== true) return { ok: false, error: WEBRTC_HELD }
       if (locks.prefetch !== true) return { ok: false, error: PREFETCH_HELD }
+      const was = { ...containers }
       containers[cookieStoreId] = config
       await browser.storage.local.set({ containers, limitWebRTC: true, torNoticeDone: true })
+      if (since && openable.get(cookieStoreId) !== since) {
+        await browser.storage.local.set({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true })
+        return NOT_THERE
+      }
       stored = true
-      if (closed) reopen(cookieStoreId)
+      if (since) reopen(cookieStoreId)
       return { ok: true }
     } finally {
       const release = () => {
@@ -2900,9 +2918,10 @@ async function deleteCustomExit (id) {
  * @param {string} cookieStoreId
  * @param {boolean} [gone]
  * @param {boolean} [still] only if the id is still closed when its turn comes
+ * @param {{ host?: unknown, gone?: boolean, name?: unknown, since?: object }} [press] what the page showed, and the id's token from watch()
  * @returns {Promise<{ ok: boolean, error?: string, code?: string }>}
  */
-async function unassign (cookieStoreId, gone = false, still = false) {
+async function unassign (cookieStoreId, gone = false, still = false, press = {}) {
   let wrote = false
   const out = await serialize(async () => {
     const s = await browser.storage.local.get('containers')
@@ -2910,13 +2929,27 @@ async function unassign (cookieStoreId, gone = false, still = false) {
     if (!containers) return refusedDamaged()
     if (still && !removed.has(cookieStoreId)) return { ok: true }
     if (Object.hasOwn(containers, cookieStoreId) && !marked(cookieStoreId, containers[cookieStoreId])) {
+      const was = { ...containers }
+      const exit = providers.readContainer(was[cookieStoreId]) || NO_EXIT
+      if (fmt.otherExit(press.host, exit.host)) return { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+      if (press.since) {
+        const { here, no } = await lookAgain(cookieStoreId, press.name, press.since)
+        if (here && press.gone) return listedAgain()
+        if (no) return no
+        gone = gone || !here
+      }
       // it can be removed while the press waits
       if (removed.has(cookieStoreId)) gone = true
       // its id goes on record first, or the assignment stays
-      if (gone && !markRemoved(cookieStoreId, providers.readContainer(containers[cookieStoreId]) || NO_EXIT)) return { ok: false, code: 'full', error: fmt.FULL }
+      if (gone && !markRemoved(cookieStoreId, exit)) return { ok: false, code: 'full', error: fmt.FULL }
       if (gone) containers[cookieStoreId] = providers.goneMark()
       else delete containers[cookieStoreId]
       await browser.storage.local.set({ containers })
+      if (press.since && !gone && openable.get(cookieStoreId) !== press.since) {
+        await browser.storage.local.set({ containers: was })
+        // a removal is queued behind this and stores the mark
+        if (!removed.has(cookieStoreId)) return NOT_THERE
+      }
       wrote = true
     }
     return { ok: true }
@@ -2941,7 +2974,29 @@ function sameName (here, shown) {
   return typeof shown === 'string' && typeof here === 'object' && fmt.shown(here.name) === shown
 }
 
+/** @param {string} id @returns {object} */
+function watch (id) {
+  const since = openable.get(id) || {}
+  openable.set(id, since)
+  return since
+}
+
 const LOOK_MS = 5000
+
+// holds the write queue, so it can't wait on a Firefox that never answers
+/** @param {string} id @param {unknown} shown @param {object} since @returns {Promise<{ here: boolean, no?: { ok: false, code: string, error: string } }>} */
+async function lookAgain (id, shown, since) {
+  const here = await Promise.race([firefoxLists(id), new Promise(resolve => setTimeout(() => resolve(null), LOOK_MS))])
+  if (here === null) return { here: false, no: unsaid() }
+  if (!here) return { here: false }
+  if (shown !== undefined && !sameName(here, shown)) return { here: true, no: changed() }
+  return openable.get(id) === since ? { here: true } : { here: true, no: NOT_THERE }
+}
+
+/** @returns {{ ok: false, code: string, error: string }} */
+function listedAgain () {
+  return { ok: false, code: 'listed', error: fmt.LISTED }
+}
 
 /** @returns {{ ok: false, code: string, error: string }} */
 function changed () {
@@ -2955,16 +3010,16 @@ function unsaid () {
 
 // An id Firefox doesn't list is closed instead of freed, or a tab still open
 // in it would go direct.
-/** @param {unknown} id @param {boolean} shownGone the page drew it as a deleted container @param {unknown} [shown] its name on the page @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
-async function takeOff (id, shownGone, shown) {
+/** @param {unknown} id @param {boolean} shownGone the page drew it as a deleted container @param {unknown} [shown] its name on the page @param {unknown} [host] its exit on the page @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function takeOff (id, shownGone, shown, host) {
   if (typeof id !== 'string') return { ok: false, error: 'bad assignment' }
-  if (!CONTAINER_ID.test(id)) return unassign(id)
+  if (!CONTAINER_ID.test(id)) return unassign(id, false, false, { host })
   const here = await firefoxLists(id)
   if (here === null) return unsaid()
   // the question said the tabs would be blocked, and this would free them
-  if (here && shownGone) return { ok: false, code: 'listed', error: fmt.LISTED }
+  if (here && shownGone) return listedAgain()
   if (here && shown !== undefined && !sameName(here, shown)) return changed()
-  return unassign(id, !here)
+  return unassign(id, !here, false, { host, gone: shownGone, name: shown, since: watch(id) })
 }
 
 // the one way a closed id goes without an exit, after its mark leaves storage
@@ -2975,21 +3030,22 @@ async function allowBare (id, shown) {
   if (here === null) return unsaid()
   if (!here) return NOT_THERE
   if (!sameName(here, shown)) return changed()
-  openable.add(id)
+  const since = watch(id)
   const out = await serialize(async () => {
     const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
     if (!containers) return refusedDamaged()
-    if (!removed.has(id) || !openable.has(id) || (Object.hasOwn(containers, id) && !marked(id, containers[id]))) return NOT_THERE
+    if (!removed.has(id) || (Object.hasOwn(containers, id) && !marked(id, containers[id]))) return NOT_THERE
+    const { here, no } = await lookAgain(id, shown, since)
+    if (no || !here) return no || NOT_THERE
+    const was = { ...containers }
     delete containers[id]
     await browser.storage.local.set({ containers })
-    if (!openable.has(id)) {
-      containers[id] = providers.goneMark()
-      await browser.storage.local.set({ containers })
+    if (openable.get(id) !== since) {
+      await browser.storage.local.set({ containers: { ...was, [id]: providers.goneMark() } })
       return NOT_THERE
     }
     removed.delete(id)
     reused.delete(id)
-    openable.delete(id)
     return { ok: true }
   })
   return out.ok ? inForce(out) : out
@@ -3424,7 +3480,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     case 'assign':
       return assign(msg.cookieStoreId, msg.host, msg.name)
     case 'unassign':
-      return takeOff(msg.cookieStoreId, msg.gone === true, msg.name)
+      return takeOff(msg.cookieStoreId, msg.gone === true, msg.name, msg.host)
     case 'allowBare':
       return page === OPTIONS_PAGE ? allowBare(msg.cookieStoreId, msg.name) : { ok: false, error: 'refused' }
     // A passing check leaves the takeover flags alone: it carries no tab, so

@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, UNSAVED, allowWords, checkedNow
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, OTHER_EXIT, UNSAVED, allowWords, checkedNow, otherExit
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -1789,6 +1789,8 @@ test('a press refused at the limit, or because Firefox gave no list, says so and
   for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'listed', error: LISTED }, inTab), LISTED)
   assert.equal(CHANGED, 'Nothing was changed. Firefox now lists a container with another name here.')
   for (const what of /** @type {('assign' | 'remove' | 'allow')[]} */ (['assign', 'remove', 'allow'])) assert.equal(failed(what, { ok: false, code: 'changed', error: CHANGED }, true), CHANGED)
+  assert.equal(OTHER_EXIT, 'Nothing was changed. Another exit is set here now.')
+  for (const inTab of [true, false]) assert.equal(failed('remove', { ok: false, code: 'exit', error: OTHER_EXIT }, inTab), OTHER_EXIT)
   assert.equal(UNSAVED, 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.')
   assert.equal(failed('allow', { ok: false }), 'Could not allow this container without an exit.')
   assert.equal(failed('allow', { ok: false, error: 'bad assignment', code: 'gone' }), 'Could not allow this container without an exit.')
@@ -1824,4 +1826,12 @@ test('the blocked page tells of "Load without an exit" only where it has the but
   }
   const reset = blockedWords('no-exit-since-reset', undefined, { container: true })
   assert.equal(blockedWords('no-exit-since-reset', undefined, { container: true, target: false }).advice, reset.advice)
+})
+
+test('a shown exit counts as another than the one set only where both can be told', () => {
+  assert.equal(otherExit('custom:a', 'custom:b'), true)
+  assert.equal(otherExit('custom:a', 'custom:a'), false)
+  for (const odd of [undefined, null, '', 0, false, 7, ['custom:a'], { a: 1 }]) {
+    for (const [shown, now] of [[odd, 'custom:a'], ['custom:a', odd], [odd, odd], [odd, structuredClone(odd)]]) assert.equal(otherExit(shown, now), false, JSON.stringify([shown, now]))
+  }
 })

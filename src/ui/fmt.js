@@ -181,7 +181,14 @@
   const UNSAID = 'Nothing was changed. Bulkhead could not find out whether this container still exists.'
   const LISTED = 'Nothing was changed. Firefox now lists a container here.'
   const CHANGED = 'Nothing was changed. Firefox now lists a container with another name here.'
+  const OTHER_EXIT = 'Nothing was changed. Another exit is set here now.'
   const UNSAVED = 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.'
+
+  // an exit with an unreadable host must stay removable
+  /** @param {unknown} shown @param {unknown} now @returns {boolean} */
+  function otherExit (shown, now) {
+    return typeof shown === 'string' && typeof now === 'string' && shown !== '' && now !== '' && shown !== now
+  }
 
   /**
    * @param {'assign' | 'circuit' | 'remove' | 'setting' | 'allow'} what
@@ -1244,7 +1251,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, OTHER_EXIT, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

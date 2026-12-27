@@ -41,6 +41,8 @@
     stopAsk: false,
     stopMute: false,
     askedAt: 0,
+    // the exit shown when the question was asked
+    askedOn: '',
     circAsk: false,
     /** @type {'' | 'site' | 'all'} */
     circ: '',
@@ -189,6 +191,7 @@
 
   function renderMain () {
     if (!snapshot || picker) return
+    if (ui.stopAsk && fmt.otherExit(ui.askedOn, own()?.host)) Object.assign(ui, { stopAsk: false, stopMute: false })
     const active = /** @type {HTMLElement | null} */ (document.activeElement)
     const kept = active && view.contains(active) ? active.dataset.k || '' : ''
     document.body.classList.remove('picking')
@@ -498,8 +501,10 @@
       locked
         ? null
         : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: left ? fmt.GONE.stopTip : fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
-            if (/** @type {StateSnapshot} */ (snapshot).cookieNoteOff) return stop(false)
-            Object.assign(ui, { stopAsk: true, stopMute: false, circAsk: false, askedAt: performance.now() })
+            // a redraw can keep this button, so c may be out of date
+            const { host } = own() || c
+            if (/** @type {StateSnapshot} */ (snapshot).cookieNoteOff) return stop(false, host)
+            Object.assign(ui, { stopAsk: true, stopMute: false, circAsk: false, askedAt: performance.now(), askedOn: host })
             renderMain()
             byKey('leave-stay')?.focus()
           } }))
@@ -530,7 +535,7 @@
       h('div', { class: 'row wrap asks' },
         h('button', { type: 'button', class: 'danger', dataK: 'leave-go', dataPress: 'takes', ariaLabel: w.name, text: w.go, onclick: (/** @type {MouseEvent} */ e) => {
           if (fmt.bounced(e.detail, ui.askedAt, performance.now())) return
-          stop(ui.stopMute)
+          stop(ui.stopMute, ui.askedOn)
         } }),
         h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: w.stay, onclick: () => {
           Object.assign(ui, { stopAsk: false, stopMute: false })
@@ -539,11 +544,11 @@
         } })))
   }
 
-  /** @param {boolean} mute */
-  async function stop (mute) {
+  /** @param {boolean} mute @param {string} host the exit the popup showed */
+  async function stop (mute, host) {
     ui.error = ''
     say('')
-    const out = await send({ cmd: 'unassign', cookieStoreId, gone: left, name: identity && !left ? identity.name : undefined })
+    const out = await send({ cmd: 'unassign', cookieStoreId, gone: left, name: identity && !left ? identity.name : undefined, host })
     Object.assign(ui, { stopAsk: false, stopMute: false })
     if (!out || !out.ok) {
       if (out && (out.code === 'listed' || out.code === 'changed')) await named()

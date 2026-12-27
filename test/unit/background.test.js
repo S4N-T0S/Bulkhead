@@ -4378,6 +4378,286 @@ test('a tab in a closed container that Firefox lists reads "no exit chosen" on t
   }
 })
 
+// gives the id to another container, or to none
+/** @param {any} w @param {string | null} name null for a removal */
+const swap = (w, name) => {
+  const { contextualIdentities } = w.ctx.browser
+  const listed = w.identities.filter((/** @type {string} */ id) => id !== CLOSED)
+  contextualIdentities.query = async () => [...listed.map((/** @type {string} */ id) => ({ cookieStoreId: id, name: id })), ...(name === null ? [] : [{ cookieStoreId: CLOSED, name }])]
+  w.fire(name === null ? 'identityRemoved' : 'identityCreated', { contextualIdentity: { cookieStoreId: CLOSED, name } })
+}
+
+// runs then() once, while the press waits for its turn, asks about WebRTC
+// ('settings') or is still writing
+/** @param {any} w @param {string} when @param {() => void} then */
+const at = (w, when, then) => {
+  const { storage: { local }, privacy: { network: { webRTCIPHandlingPolicy: policy } } } = w.ctx.browser
+  const [on, key] = when === 'settings' ? [policy, 'get'] : [local, when === 'written' ? 'set' : 'get']
+  const real = on[key]
+  on[key] = async (/** @type {any} */ arg) => {
+    if (when === 'waiting' && ![arg].flat().includes('containers')) return real(arg)
+    on[key] = real
+    const out = await real(arg)
+    then()
+    return out
+  }
+}
+
+// holds up every write until the returned function is called
+/** @param {any} w @returns {() => void} */
+const holdQueue = (w) => {
+  /** @type {() => void} */
+  let release = () => {}
+  w.ctx.held = new Promise((resolve) => {
+    release = () => resolve(undefined)
+  })
+  w.eval('serialize(() => held)')
+  return release
+}
+
+test('a container that gets the number while a press on it is on its way is given nothing by that press and loses nothing', LIMIT, async () => {
+  const CHANGED = { ok: false, code: 'changed', error: fmt.CHANGED }
+  const PRESSES = [
+    ['a custom exit', { cmd: 'assign', host: `custom:${EXIT.id}` }],
+    ['the tunnel exit', { cmd: 'assign', host: 'mullvad-direct' }],
+    ['a Mullvad server', { cmd: 'assign', host: RELAY.host }],
+    ['Tor', { cmd: 'assign', host: 'tor:tor' }],
+    ['no exit', { cmd: 'allowBare' }]
+  ]
+  for (const [what, msg] of /** @type {[string, object][]} */ (PRESSES)) {
+    for (const when of what === 'Tor' ? ['waiting', 'settings', 'written'] : ['waiting', 'written']) {
+      // CLOSED is the old name too, so only the event tells them apart
+      for (const name of ['Bank', CLOSED, null]) {
+        const label = `${what}, ${when}, ${name}`
+        const w = await withClosed()
+        await w.set({ limitWebRTC: false, torNoticeDone: false, recents: [RELAY2.host] })
+        w.ctx.stored = STORED
+        w.eval('relayMemo = { ts: Date.now(), relays: relaylib.fromCache(stored), offline: [] }')
+        w.ctx.browser.dns.resolve = async () => ({ addresses: [RELAY.ip], isTRR: false })
+        await w.advance(50)
+        const before = kept(w)
+        const stored = JSON.stringify(w.store)
+        at(w, when, () => {
+          swap(w, name)
+          // or the next read would repair what the press left
+          if (when === 'written') w.failReads = 99
+        })
+        const pressed = w.message({ ...msg, cookieStoreId: CLOSED, name: CLOSED }, SETTINGS)
+        const seen = await during(w, CLOSED, pressed)
+        assert.deepEqual([[...new Set(seen)], await pressed, JSON.stringify(w.store)], [['nowhere'], when !== 'written' && name === 'Bank' ? CHANGED : NOT_THERE, stored], label)
+        w.failReads = 0
+        await w.advance(3000)
+        assert.deepEqual([meets(w, CLOSED), w.eval('[...state.removed]'), kept(w)], ['nowhere', [CLOSED], before], label)
+        const next = world(JSON.parse(JSON.stringify(w.store)))
+        next.answer = named
+        await next.advance(3000)
+        assert.equal(meets(next, CLOSED), 'nowhere', label)
+      }
+    }
+  }
+})
+
+test('"Remove exit" takes the exit off the container its press named, and off no other that gets the number before it is stored', LIMIT, async () => {
+  const onExit = async () => {
+    const w = world({ containers: { [CLOSED]: ON_EXIT, [ID]: RELAY }, customExits: [EXIT] })
+    w.identities = [ID, OTHER, CLOSED]
+    w.answer = named
+    await w.advance(50)
+    return w
+  }
+  const press = { cmd: 'unassign', cookieStoreId: CLOSED, gone: false, name: CLOSED }
+  for (const sender of [POPUP, SETTINGS]) {
+    for (const when of ['waiting', 'written']) {
+      for (const name of ['Bank', CLOSED, null]) {
+        const label = `${when}, ${name}`
+        const w = await onExit()
+        const before = kept(w)
+        at(w, when, () => swap(w, name))
+        const pressed = w.message(press, sender)
+        const seen = await during(w, CLOSED, pressed)
+        const said = name === null ? { ok: true } : when === 'waiting' && name === 'Bank' ? { ok: false, code: 'changed', error: fmt.CHANGED } : NOT_THERE
+        assert.deepEqual(await pressed, said, label)
+        await w.advance(50)
+        const next = world(JSON.parse(JSON.stringify(w.store)))
+        next.answer = named
+        await next.advance(50)
+        assert.deepEqual([seen.includes('direct'), meets(w, CLOSED), meets(next, CLOSED)], name === null ? [false, 'nowhere', 'nowhere'] : [false, EXIT.host, EXIT.host], label)
+        if (name === null) assert.deepEqual(w.store.containers[CLOSED], MARK, label)
+        else assert.equal(kept(w), before, label)
+      }
+    }
+  }
+
+  // listed at the press, gone by the write
+  const lost = await onExit()
+  at(lost, 'waiting', () => {
+    lost.identities = [ID, OTHER]
+  })
+  assert.deepEqual(await lost.message(press, SETTINGS), { ok: true })
+  assert.deepEqual([meets(lost, CLOSED), lost.store.containers[CLOSED]], ['nowhere', MARK])
+  const back = await onExit()
+  back.identities = [ID, OTHER]
+  at(back, 'waiting', () => {
+    back.identities = [ID, OTHER, CLOSED]
+  })
+  assert.deepEqual(await back.message({ ...press, gone: true, name: 'Deleted container' }, SETTINGS), { ok: false, code: 'listed', error: fmt.LISTED })
+  const made = await onExit()
+  made.identities = [ID, OTHER]
+  at(made, 'waiting', () => swap(made, 'Bank'))
+  assert.deepEqual(await made.message({ ...press, gone: true, name: 'Deleted container' }, POPUP), { ok: false, code: 'listed', error: fmt.LISTED })
+  // a reset sends no event, so only the name gives it away
+  const quiet = await onExit()
+  at(quiet, 'waiting', () => {
+    quiet.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: CLOSED, name: 'Bank' }]
+  })
+  assert.deepEqual(await quiet.message(press, SETTINGS), { ok: false, code: 'changed', error: fmt.CHANGED })
+  const mute = await onExit()
+  at(mute, 'waiting', () => {
+    mute.identities = null
+  })
+  assert.deepEqual(await mute.message(press, SETTINGS), NOT_SAID)
+  for (const w of [back, made, quiet, mute]) assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], [EXIT.host, ON_EXIT])
+})
+
+test('either look at Firefox\'s list that lacks the container has "Remove exit" close its number, and a container made while that is written is not given the exit back', LIMIT, async () => {
+  const press = { cmd: 'unassign', cookieStoreId: CLOSED, gone: false, name: CLOSED, host: ON_EXIT.host }
+  for (const what of ['back at the second look', 'created during the write']) {
+    const w = world({ containers: { [CLOSED]: ON_EXIT }, customExits: [EXIT] })
+    w.identities = [ID, OTHER]
+    await w.advance(50)
+    if (what === 'created during the write') {
+      at(w, 'written', () => {
+        swap(w, 'Bank')
+        w.failReads = 99
+      })
+    } else {
+      at(w, 'waiting', () => {
+        w.identities = [ID, OTHER, CLOSED]
+      })
+    }
+    const pressed = w.message(press, SETTINGS)
+    assert.deepEqual([(await during(w, CLOSED, pressed)).includes('direct'), await pressed, w.store.containers[CLOSED]], [false, { ok: true }, MARK], what)
+    w.failReads = 0
+    await w.advance(3000)
+    assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], ['nowhere', MARK], what)
+  }
+})
+
+test('a press whose second look Firefox never answers is refused after a while, changes nothing, and holds up no other change for good', LIMIT, async () => {
+  for (const msg of [{ cmd: 'unassign', cookieStoreId: ID }, { cmd: 'allowBare' }, { cmd: 'assign', host: `custom:${EXIT.id}` }, { cmd: 'assign', host: 'tor:tor' }]) {
+    const label = `${msg.cmd} ${msg.host}`
+    const w = await withClosed()
+    await w.set({ containers: { ...w.store.containers, [OTHER]: ON_EXIT } })
+    await w.advance(50)
+    const stored = { ...w.store.containers }
+    const query = w.ctx.browser.contextualIdentities.query
+    let answer = (/** @type {unknown} */ list) => void list
+    at(w, 'waiting', () => {
+      w.ctx.browser.contextualIdentities.query = () => new Promise((resolve) => {
+        answer = resolve
+      })
+    })
+    const id = msg.cookieStoreId || CLOSED
+    const met = meets(w, id)
+    const pressed = w.message({ cookieStoreId: id, name: id, ...msg }, SETTINGS)
+    await w.advance(20)
+    w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: OTHER } })
+    const strict = w.message({ cmd: 'setStrict', on: false }, SETTINGS)
+    await w.advance(10_000)
+    assert.deepEqual([await pressed, await strict, w.eval('state.strict')], [NOT_SAID, { ok: true }, false], label)
+    // too late to count
+    answer(await query())
+    await w.advance(50)
+    assert.deepEqual([meets(w, id), meets(w, OTHER), w.store.containers], [met, 'nowhere', { ...stored, [OTHER]: MARK }], label)
+  }
+})
+
+test('"Allow without an exit" that is overtaken leaves a mark in storage, also where there was none', LIMIT, async () => {
+  const w = await withClosed()
+  await w.set({ containers: { [ID]: RELAY } })
+  await w.advance(50)
+  assert.deepEqual([w.store.containers[CLOSED], meets(w, CLOSED)], [undefined, 'nowhere'])
+  at(w, 'written', () => swap(w, CLOSED))
+  assert.deepEqual(await w.message({ cmd: 'allowBare', cookieStoreId: CLOSED, name: CLOSED }, SETTINGS), NOT_THERE)
+  await w.advance(50)
+  assert.deepEqual([w.store.containers[CLOSED], meets(w, CLOSED)], [MARK, 'nowhere'])
+})
+
+test('one press made on two pages is answered as done on both', LIMIT, async () => {
+  for (const [msg, end] of /** @type {[any, string][]} */ ([
+    [{ cmd: 'assign', cookieStoreId: CLOSED, host: `custom:${EXIT.id}`, name: CLOSED }, EXIT.host],
+    [{ cmd: 'assign', cookieStoreId: CLOSED, host: 'tor:tor', name: CLOSED }, '127.0.0.1'],
+    [{ cmd: 'unassign', cookieStoreId: ID, name: ID, host: RELAY.host }, 'direct']
+  ])) {
+    const w = await withClosed()
+    assert.deepEqual(await Promise.all([w.message(msg, SETTINGS), w.message(msg, POPUP)]), [{ ok: true }, { ok: true }], msg.host)
+    await w.advance(3000)
+    assert.equal(meets(w, msg.cookieStoreId), end, msg.host)
+  }
+})
+
+test('a press for the container that had the number is refused although a later press names the one that has it now', LIMIT, async () => {
+  for (const msg of [{ cmd: 'allowBare' }, { cmd: 'assign', host: `custom:${EXIT.id}` }, { cmd: 'assign', host: 'tor:tor' }]) {
+    const w = await withClosed()
+    const release = holdQueue(w)
+    const first = w.message({ ...msg, cookieStoreId: CLOSED, name: CLOSED }, SETTINGS)
+    await w.advance(5)
+    swap(w, CLOSED)
+    // no such exit, so this one opens nothing
+    const second = w.message({ cmd: 'assign', cookieStoreId: CLOSED, host: 'tor:ffffffffffff', name: CLOSED }, SETTINGS)
+    await w.advance(5)
+    release()
+    assert.deepEqual([await first, (await second).ok], [NOT_THERE, false], msg.host || msg.cmd)
+    await w.advance(50)
+    assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], ['nowhere', MARK], msg.host || msg.cmd)
+  }
+})
+
+test('"Remove exit" takes off the exit the page showed, and none that was set since', LIMIT, async () => {
+  const OTHER_EXIT = { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+  for (const cookieStoreId of [ID, 'firefox-default', 'firefox-private']) {
+    const w = world({ containers: { [cookieStoreId]: RELAY }, customExits: [EXIT] })
+    w.answer = named
+    await w.advance(50)
+    const press = { cmd: 'unassign', cookieStoreId, name: cookieStoreId, host: RELAY.host }
+    // the other exit is stored but not read yet when the press gets its turn
+    const release = holdQueue(w)
+    const given = w.message({ cmd: 'assign', cookieStoreId, host: `custom:${EXIT.id}` }, POPUP)
+    await w.advance(5)
+    const removal = w.message(press, SETTINGS)
+    await w.advance(5)
+    release()
+    assert.deepEqual([await given, await removal], [{ ok: true }, OTHER_EXIT], cookieStoreId)
+    assert.deepEqual(await w.message(press, POPUP), OTHER_EXIT, cookieStoreId)
+    await w.advance(50)
+    assert.deepEqual([meets(w, cookieStoreId), w.store.containers[cookieStoreId].host], [EXIT.host, ON_EXIT.host], cookieStoreId)
+    assert.deepEqual(await w.message({ ...press, host: ON_EXIT.host }, POPUP), { ok: true }, cookieStoreId)
+    assert.deepEqual([meets(w, cookieStoreId), w.store.containers], ['direct', {}], cookieStoreId)
+    // already taken off on the other page
+    assert.deepEqual(await w.message(press, POPUP), { ok: true }, cookieStoreId)
+  }
+  // unreadable exits must stay removable
+  for (const stored of [{}, { provider: 'x' }, { ...ON_EXIT, host: undefined }, { ...ON_EXIT, host: null }, { ...ON_EXIT, host: '' }, { ...ON_EXIT, host: 7 }, { ...ON_EXIT, host: ['x'] }, { ...ON_EXIT, host: { a: 1 } }]) {
+    for (const cookieStoreId of [ID, 'firefox-default']) {
+      const w = world({ containers: { [cookieStoreId]: stored }, customExits: [EXIT] })
+      await w.advance(50)
+      const { host } = JSON.parse(JSON.stringify((await w.message({ cmd: 'getState' }, SETTINGS)).containers[cookieStoreId]))
+      for (const shown of [host, ON_EXIT.host]) {
+        await w.set({ containers: { [cookieStoreId]: stored } })
+        await w.advance(50)
+        assert.deepEqual([await w.message({ cmd: 'unassign', cookieStoreId, name: cookieStoreId, host: shown }, SETTINGS), w.store.containers], [{ ok: true }, {}], JSON.stringify([stored, shown]))
+      }
+    }
+  }
+  // the page had no exit to show
+  const w = world({ containers: { [ID]: ON_EXIT }, customExits: [EXIT] })
+  await w.advance(50)
+  w.eval(`state.containers['${ID}'] = { ...NO_EXIT }`)
+  assert.equal((await w.message({ cmd: 'getState' }, SETTINGS)).containers[ID].host, '')
+  assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: ID, name: ID, host: '' }, SETTINGS), { ok: true })
+  assert.deepEqual(w.store.containers, {})
+})
+
 test('a closed container that a reset brings back with no event reads "no exit chosen" once its tab does something, or within the half minute', LIMIT, async () => {
   for (const how of ['tab', 'alarm']) {
     const w = await withClosed([ID, OTHER])

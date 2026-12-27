@@ -360,7 +360,9 @@ declare var fmt: {
   UNSAID: string
   LISTED: string
   CHANGED: string
+  OTHER_EXIT: string
   UNSAVED: string
+  otherExit(shown: unknown, now: unknown): boolean
   REMOVE: string
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }

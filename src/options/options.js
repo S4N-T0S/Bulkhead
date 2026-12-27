@@ -332,7 +332,7 @@
     stopMute: false,
     allowAsk: '',
     // the row as it read when the question was asked
-    asked: { gone: false, name: '' },
+    asked: { gone: false, name: '', host: '' },
     // a closed container has no row, so its id is kept in of
     failed: { id: '', text: '', of: '' },
     askedAt: 0,
@@ -410,7 +410,7 @@
       at && !locked ? h('button', { type: 'button', class: 'linkbtn', dataK: `ck:${id}`, dataAt: at, ariaLabel: name, title: shared, text: 'Change check', onclick: () => providerCards.land(at) }) : null)
   }
 
-  /** @param {string} id @param {boolean} mute @param {{ gone: boolean, name: string }} row as the page showed it */
+  /** @param {string} id @param {boolean} mute @param {{ gone: boolean, name: string, host: string }} row as the page showed it */
   async function stop (id, mute, row) {
     ui.failed = { id: '', text: '', of: '' }
     const out = await send({ cmd: 'unassign', cookieStoreId: id, ...row })
@@ -493,7 +493,7 @@
     if (ui.stopAsk && !containerOf(ui.stopAsk)) ui.stopAsk = ''
     if (ui.allowAsk && !rows.some(r => r.held && r.cookieStoreId === ui.allowAsk)) ui.allowAsk = ''
     const about = rows.find(r => r.cookieStoreId === (ui.stopAsk || ui.allowAsk))
-    if (about && (about.name !== ui.asked.name || (about.gone === true) !== ui.asked.gone)) ui.stopAsk = ui.allowAsk = ''
+    if (about && (about.name !== ui.asked.name || (about.gone === true) !== ui.asked.gone || fmt.otherExit(ui.asked.host, containerOf(about.cookieStoreId)?.host))) ui.stopAsk = ui.allowAsk = ''
     if (ui.failed.id && !rows.some(r => r.cookieStoreId === ui.failed.id)) ui.failed = { id: '', text: '', of: '' }
     let primaryUsed = false
     /** @type {HTMLElement[]} */
@@ -574,11 +574,11 @@
             title: ident.gone ? fmt.GONE.stopTip : fmt.STOP_TIP,
             text: fmt.REMOVE,
             onclick: (/** @type {MouseEvent} */ e) => {
-              if (snapshot && snapshot.cookieNoteOff) return stop(id, false, { gone: ident.gone === true, name: who })
+              if (snapshot && snapshot.cookieNoteOff) return stop(id, false, { gone: ident.gone === true, name: who, host: c.host })
               ui.stopAsk = id
               ui.stopMute = false
               ui.allowAsk = ''
-              ui.asked = { gone: ident.gone === true, name: who }
+              ui.asked = { gone: ident.gone === true, name: who, host: c.host }
               ui.failed = { id: '', text: '', of: '' }
               ui.askedAt = performance.now()
               renderContainers()
@@ -614,7 +614,7 @@
             onclick: (/** @type {MouseEvent} */ e) => {
               ui.allowAsk = ui.allowAsk === id ? '' : id
               ui.stopAsk = ''
-              ui.asked = { gone: false, name: who }
+              ui.asked = { gone: false, name: who, host: '' }
               ui.failed = { id: '', text: '', of: '' }
               ui.askedAt = performance.now()
               renderContainers()

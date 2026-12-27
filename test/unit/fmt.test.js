@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, checkedNow, otherExit
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, heldWords, storedWords, checkedNow, otherExit
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -1735,8 +1735,8 @@ test('a press refused because Firefox gave no list of its containers says that n
 
 test('a container Bulkhead keeps closed reads as blocked with a way out, in the same words on every screen', () => {
   assert.equal(HELD.pill, 'Blocked: no exit chosen')
-  assert.equal(HELD.line, 'Bulkhead cannot tell this container from a deleted one that had an exit. It stays blocked until you choose.')
-  assert.equal(HELD.popup, 'Bulkhead cannot tell this container from a deleted one that had an exit, so it is blocked until you choose in Settings.')
+  assert.equal(HELD.line, 'Bulkhead cannot tell this container from an earlier one that had an exit. It stays blocked until you choose.')
+  assert.equal(HELD.popup, 'Bulkhead cannot tell this container from an earlier one that had an exit, so it is blocked until you choose in Settings.')
   assert.equal(HELD.badge, 'Blocked: no exit chosen. Choose one in Settings.')
   assert.ok(HELD.badge.startsWith(`${HELD.pill}. `))
   assert.equal(liveLine('Work', undefined, status(undefined, { now: NOW }), 'held'), 'Work. Blocked: no exit chosen. Bulkhead does not use your ordinary connection instead.')
@@ -1744,7 +1744,7 @@ test('a container Bulkhead keeps closed reads as blocked with a way out, in the 
   assert.ok(HELD.pill.endsWith(reasonLabel('container-held').toLowerCase()))
   for (const container of [true, false]) {
     const w = blockedWords('container-held', undefined, { container })
-    assert.equal(w.advice, 'Open Settings and choose what this container uses. Bulkhead cannot tell it from a deleted one that had an exit, so it is blocked until you choose.')
+    assert.equal(w.advice, 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that had an exit, so it is blocked until you choose.')
     assert.deepEqual([w.label, w.retry, w.gone, w.load, w.damaged, w.circuit, w.amber], ['No exit chosen', '', false, false, false, false, false])
     const freed = blockedWords('container-freed', undefined, { container })
     assert.equal(freed.advice, 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.')
@@ -1773,7 +1773,7 @@ test('the Settings table marks a listed container whose id is closed, and asks b
   assert.deepEqual(allowWords('Work'), {
     group: 'Allow Work without an exit?',
     name: 'Allow Work without an exit',
-    text: `Without an exit, Work uses ${ORDINARY}. A tab restored from the deleted container would use it too.`,
+    text: `Without an exit, Work uses ${ORDINARY}. So does any tab restored from the earlier container, and a site you opened there may recognise the same session if its cookies are still there.`,
     go: 'Allow without an exit',
     stay: 'Keep blocked'
   })
@@ -1836,12 +1836,25 @@ test('a shown exit counts as another than the one set only where both can be tol
   }
 })
 
-test('a container on a number that was used before is told of the restart its exit waits for', () => {
+test('the row of a container on a number that was used before names the exits it had, and a press that waits for a restart says so', () => {
+  assert.equal(heldWords([]), HELD.line)
+  assert.equal(heldWords(['My I2P']), 'Bulkhead cannot tell this container from an earlier one that used My I2P. It stays blocked until you choose.')
+  assert.equal(heldWords(['My I2P', 'Spare']), 'Bulkhead cannot tell this container from earlier ones that used My I2P and Spare. It stays blocked until you choose.')
+  // the user names a custom exit
+  assert.equal(heldWords(['Wo\u202Erk', '\u05E2\u05D1']), 'Bulkhead cannot tell this container from earlier ones that used Work and \u2068\u05E2\u05D1\u2069. It stays blocked until you choose.')
+  assert.equal(failed('assign', { ok: false, code: 'starting', error: STARTING.text }), STARTING.text)
   assert.equal(MADE.refusal, 'Nothing was changed. Firefox has given out this container\'s number more than once. Restart Firefox, then try again.')
-  for (const what of /** @type {('assign' | 'remove' | 'allow')[]} */ (['assign', 'remove', 'allow'])) {
+  for (const what of /** @type {('remove' | 'allow')[]} */ (['remove', 'allow'])) {
     for (const inTab of [true, false]) assert.equal(failed(what, { ok: false, code: 'made', error: MADE.refusal }, inTab), MADE.refusal)
   }
-  assert.equal(MADE.line, 'Firefox has given out this container\'s number more than once, so this exit cannot be changed or removed until Firefox restarts.')
+  assert.deepEqual([HELD.restart, MADE.line], ['To allow it without an exit, restart Firefox first.', 'Firefox has given out this container\'s number more than once, so this exit cannot be removed until Firefox restarts.'])
+})
+
+test('an exit stored for a container that is blocked is refused with the choice that frees it', () => {
+  assert.equal(storedWords(['Mail'], 'exit'), 'This exit is kept while Mail is blocked. Choose another exit for Mail first.')
+  assert.equal(storedWords(['Mail', 'Games'], 'exit'), 'This exit is kept while Mail and Games are blocked. Choose another exit for each of them first.')
+  assert.equal(storedWords(['Mail'], 'port'), 'This Tor is kept while Mail is blocked. Choose another exit for Mail first.')
+  assert.equal(storedWords(['Mail'], 'tor'), 'Tor is kept while Mail is blocked. Choose another exit for Mail first.')
 })
 
 test('an exit whose holders wait for a restart is refused with the restart first', () => {
@@ -1852,5 +1865,4 @@ test('an exit whose holders wait for a restart is refused with the restart first
   assert.equal(inUseWords(['Work'], 2, 'exit', false, true), 'Work and 2 deleted containers use this exit. Restart Firefox, then move Work to another exit and remove the deleted containers\' exits in the table above.')
   // with no room left a restart changes nothing
   assert.equal(inUseWords(['Work'], 1, 'tor', true, true), inUseWords(['Work'], 1, 'tor', true))
-  assert.equal(HELD.restart, 'To allow it without an exit, restart Firefox first.')
 })

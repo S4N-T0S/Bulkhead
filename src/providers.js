@@ -74,6 +74,126 @@
     return r ? Object.hasOwn(r, 'gone') && r.gone === true : false
   }
 
+  const ASKED_KEPT = 8
+  const EXITS_KEPT = 4
+  const SALT_RE = /^[0-9a-f]{32}$/
+  const HASH_RE = /^[0-9a-f]{64}$/
+
+  // FIPS 180-4, 4.2.2
+  const SHA_K = Uint32Array.of(
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2)
+
+  // crypto.subtle is async, and names are compared within one event
+  /** @param {Uint8Array} data @returns {string} hex */
+  function sha256 (data) {
+    const bytes = new Uint8Array(Math.ceil((data.length + 9) / 64) * 64)
+    bytes.set(data)
+    bytes[data.length] = 0x80
+    const view = new DataView(bytes.buffer)
+    view.setUint32(bytes.length - 8, Math.floor(data.length / 2 ** 29))
+    view.setUint32(bytes.length - 4, data.length * 8)
+    const h = Uint32Array.of(0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19)
+    const w = new Uint32Array(64)
+    const turn = (/** @type {number} */ x, /** @type {number} */ n) => x >>> n | x << 32 - n
+    for (let at = 0; at < bytes.length; at += 64) {
+      for (let i = 0; i < 16; i++) w[i] = view.getUint32(at + i * 4)
+      for (let i = 16; i < 64; i++) {
+        const s0 = turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ w[i - 15] >>> 3
+        const s1 = turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ w[i - 2] >>> 10
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+      }
+      let [a, b, c, d, e, f, g, last] = h
+      for (let i = 0; i < 64; i++) {
+        const t1 = last + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + (e & f ^ ~e & g) + SHA_K[i] + w[i]
+        const t2 = (turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + (a & b ^ a & c ^ b & c)
+        last = g
+        g = f
+        f = e
+        e = d + t1 | 0
+        d = c
+        c = b
+        b = a
+        a = t1 + t2 | 0
+      }
+      for (const [i, x] of [a, b, c, d, e, f, g, last].entries()) h[i] += x
+    }
+    return Array.from(h, x => x.toString(16).padStart(8, '0')).join('')
+  }
+
+  // TextEncoder turns every lone surrogate into the same character
+  /** @param {string} text @returns {number[]} */
+  function utf8 (text) {
+    const out = []
+    for (const char of text) {
+      const c = /** @type {number} */ (char.codePointAt(0))
+      if (c < 0x80) out.push(c)
+      else if (c < 0x800) out.push(c >> 6 | 0xc0, c & 63 | 0x80)
+      else if (c < 0x10000) out.push(c >> 12 | 0xe0, c >> 6 & 63 | 0x80, c & 63 | 0x80)
+      else out.push(c >> 18 | 0xf0, c >> 12 & 63 | 0x80, c >> 6 & 63 | 0x80, c & 63 | 0x80)
+    }
+    return out
+  }
+
+  /** @param {unknown} raw @returns {string} '' for none that can be used */
+  function readSalt (raw) {
+    return typeof raw === 'string' && SALT_RE.test(raw) ? raw : ''
+  }
+
+  /** @param {string} salt @param {string} name @returns {string} */
+  function nameHash (salt, name) {
+    return sha256(Uint8Array.from([...(salt.match(/../g) || []).map(x => parseInt(x, 16)), ...utf8(name)]))
+  }
+
+  // a record that can't be read matches no container, so its number stays blocked
+  /** @param {unknown} raw @returns {KeptRecord} */
+  function keptRecord (raw) {
+    const r = record(raw)
+    const hash = (/** @type {unknown} */ x) => typeof x === 'string' && HASH_RE.test(x)
+    if (!r || !Array.isArray(r.ask) || !r.ask.every(hash) || !Array.isArray(r.was) || strings(r.was).length < r.was.length || !(hash(r.now) || r.now === null || (r.now === undefined && r.ask.length))) return { ask: [], now: null, was: [] }
+    if (r.bare !== undefined && r.bare !== 'yes') return { ask: [], now: null, was: [] }
+    /** @type {KeptRecord} */
+    const out = { ask: strings(r.ask), was: strings(r.was) }
+    if (r.now !== undefined) out.now = /** @type {string | null} */ (r.now)
+    if (r.bare) out.bare = r.bare
+    return out
+  }
+
+  /** @param {string[]} ask @param {string} hash @returns {string[]} */
+  function alsoAsked (ask, hash) {
+    return [...ask, hash].slice(-ASKED_KEPT)
+  }
+
+  // the last one is the oldest container's exit, so it's never dropped
+  /** @param {string[]} was @param {unknown} host @returns {string[]} */
+  function usedBefore (was, host) {
+    if (typeof host !== 'string' || !host || was.includes(host)) return was
+    return was.length < EXITS_KEPT ? [host, ...was] : [host, ...was.slice(0, EXITS_KEPT - 2), was[was.length - 1]]
+  }
+
+  // only 'open' lets a marked number go direct
+  /**
+   * @param {KeptRecord} r
+   * @param {unknown} entry what is stored for the number
+   * @param {string | null | undefined} hash of the name Firefox lists, null for no text, undefined where it lists none
+   * @returns {'shut' | 'stored' | 'open'}
+   */
+  function judgeRecord (r, entry, hash) {
+    if (entry === undefined) return 'shut'
+    if (hash === undefined) return 'stored'
+    if (hash === null || r.ask.includes(hash)) return 'shut'
+    if (r.now === undefined) return 'stored'
+    if (r.now !== hash) return 'shut'
+    if (!isGone(entry)) return 'stored'
+    return r.bare === 'yes' ? 'open' : 'shut'
+  }
+
   // storage decides only how a built-in port is checked
   /**
    * @param {unknown} raw
@@ -938,7 +1058,7 @@
     return { record: { hosts }, convict: hosts.length >= PAGE_FAIL_HOSTS }
   }
 
-  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
+  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, ASKED_KEPT, sha256, readSalt, nameHash, keptRecord, alsoAsked, usedBefore, judgeRecord, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

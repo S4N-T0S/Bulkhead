@@ -132,6 +132,8 @@
   /** @returns {ContainerView | undefined} */
   const own = () => snapshot && Object.hasOwn(snapshot.containers, cookieStoreId) ? snapshot.containers[cookieStoreId] : undefined
 
+  const fixed = () => Boolean(own()) && !fmt.rowOffers({ set: true, held: false, gone: left, made: Boolean(snapshot && snapshot.made.includes(cookieStoreId)) }).remove
+
   // The screen-reader summary. Only spoken when it actually changes, so the
   // timer refresh stays silent while nothing is happening.
   let announced = ''
@@ -191,7 +193,7 @@
 
   function renderMain () {
     if (!snapshot || picker) return
-    if (ui.stopAsk && fmt.otherExit(ui.askedOn, own()?.host)) Object.assign(ui, { stopAsk: false, stopMute: false })
+    if (ui.stopAsk && (fixed() || fmt.otherExit(ui.askedOn, own()?.host))) Object.assign(ui, { stopAsk: false, stopMute: false })
     const active = /** @type {HTMLElement | null} */ (document.activeElement)
     const kept = active && view.contains(active) ? active.dataset.k || '' : ''
     document.body.classList.remove('picking')
@@ -383,6 +385,7 @@
       ui.stopAsk ? null : note(st),
       ui.stopAsk || !reroute ? null : rerouteNote(reroute),
       errorLine(),
+      fixed() ? h('p', { class: 'sub', text: fmt.MADE.line }) : null,
       ui.stopAsk ? stopQuestion(c) : buttons(c, st, locked)
     ]
   }
@@ -500,7 +503,8 @@
       locked || left ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
       locked
         ? null
-        : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', title: left ? fmt.GONE.stopTip : fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
+        : h('button', { type: 'button', class: 'quiet danger', dataK: 'stop', dataPress: 'takes', ariaDisabled: fixed() ? 'true' : null, title: fixed() ? null : left ? fmt.GONE.stopTip : fmt.STOP_TIP, text: fmt.REMOVE, onclick: () => {
+            if (fixed()) return
             // a redraw can keep this button, so c may be out of date
             const { host } = own() || c
             if (/** @type {StateSnapshot} */ (snapshot).cookieNoteOff) return stop(false, host)

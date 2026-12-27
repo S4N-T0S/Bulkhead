@@ -334,7 +334,7 @@
     // the row as it read when the question was asked
     asked: { gone: false, name: '', host: '' },
     // a closed container has no row, so its id is kept in of
-    failed: { id: '', text: '', of: '' },
+    failed: { id: '', text: '', of: '', at: '' },
     askedAt: 0,
     legend: false,
     /** @type {Record<string, boolean>} */
@@ -346,6 +346,17 @@
   /** @param {string} id @returns {ContainerView | undefined} */
   function containerOf (id) {
     return snapshot && Object.hasOwn(snapshot.containers, id) ? snapshot.containers[id] : undefined
+  }
+
+  /** @param {string} id @returns {string} what the row is set to */
+  function setOn (id) {
+    const c = containerOf(id)
+    return c ? c.host : snapshot && snapshot.closed.includes(id) ? 'closed' : 'none'
+  }
+
+  function clearFailed () {
+    ui.failed = { id: '', text: '', of: '', at: '' }
+    sayTable('')
   }
 
   /** @param {string} text */
@@ -412,7 +423,7 @@
 
   /** @param {string} id @param {boolean} mute @param {{ gone: boolean, name: string, host: string }} row as the page showed it */
   async function stop (id, mute, row) {
-    ui.failed = { id: '', text: '', of: '' }
+    ui.failed = { id: '', text: '', of: '', at: '' }
     const out = await send({ cmd: 'unassign', cookieStoreId: id, ...row })
     if (!out || !out.ok) return refused(id, 'remove', out)
     if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
@@ -422,10 +433,10 @@
     focusTable(`ch:${id}`, 'ch:firefox-default')
   }
 
-  /** @param {string} id */
-  async function allow (id) {
-    ui.failed = { id: '', text: '', of: '' }
-    const out = await send({ cmd: 'allowBare', cookieStoreId: id, name: ui.asked.name })
+  /** @param {string} id @param {boolean} mute @param {string} name as the page showed it */
+  async function allow (id, mute, name) {
+    ui.failed = { id: '', text: '', of: '', at: '' }
+    const out = await send({ cmd: 'allowBare', cookieStoreId: id, name })
     if (out && out.code === 'gone') {
       ui.allowAsk = ''
       await refresh()
@@ -433,7 +444,9 @@
       if (!snapshot || !snapshot.closed.includes(id) || !identities.some(i => i.cookieStoreId === id)) return
     }
     if (!out || !out.ok) return refused(id, 'allow', out)
+    if (mute) await send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
     ui.allowAsk = ''
+    ui.stopMute = false
     await refresh()
     focusTable(`ch:${id}`, 'ch:firefox-default')
   }
@@ -441,13 +454,14 @@
   /** @param {string} id @param {'remove' | 'allow'} what @param {any} out */
   async function refused (id, what, out) {
     if (out && out.damaged === true) return
-    ui.failed = { id, text: fmt.failed(what, out), of: '' }
+    ui.failed = { id, text: fmt.failed(what, out), of: '', at: '' }
     ui.stopAsk = ''
     ui.allowAsk = ''
     await refresh()
+    if (ui.failed.id === id) ui.failed.at = setOn(id)
     // closed, but the write failed, and it has no row to say so
     if (what === 'remove' && !ui.failed.id && !(out && out.code) && snapshot && snapshot.unsaved.includes(id)) {
-      ui.failed = { id: '', text: fmt.UNSAVED, of: id }
+      ui.failed = { id: '', text: fmt.UNSAVED, of: id, at: '' }
       renderContainers()
     }
     sayTable(ui.failed.text)
@@ -490,11 +504,12 @@
     // outside a container plus the extension's own requests, and private
     // windows are the one place traffic would otherwise always go direct
     const rows = fmt.tableRows(identities, st0.containers, listed, st0.closed)
-    if (ui.stopAsk && (!containerOf(ui.stopAsk) || st0.made.includes(ui.stopAsk))) ui.stopAsk = ''
-    if (ui.allowAsk && !rows.some(r => r.held && r.cookieStoreId === ui.allowAsk && !st0.made.includes(r.cookieStoreId))) ui.allowAsk = ''
+    const offers = (/** @type {{ cookieStoreId: string, held?: boolean, gone?: boolean }} */ r) => fmt.rowOffers({ set: Boolean(containerOf(r.cookieStoreId)), held: r.held === true, gone: r.gone === true, made: st0.made.includes(r.cookieStoreId) })
+    if (ui.stopAsk && !rows.some(r => r.cookieStoreId === ui.stopAsk && offers(r).remove)) ui.stopAsk = ''
+    if (ui.allowAsk && !rows.some(r => r.cookieStoreId === ui.allowAsk && offers(r).allow)) ui.allowAsk = ''
     const about = rows.find(r => r.cookieStoreId === (ui.stopAsk || ui.allowAsk))
     if (about && (about.name !== ui.asked.name || (about.gone === true) !== ui.asked.gone || fmt.otherExit(ui.asked.host, containerOf(about.cookieStoreId)?.host))) ui.stopAsk = ui.allowAsk = ''
-    if (ui.failed.id && !rows.some(r => r.cookieStoreId === ui.failed.id)) ui.failed = { id: '', text: '', of: '' }
+    if (ui.failed.id && (!rows.some(r => r.cookieStoreId === ui.failed.id) || (ui.failed.at && ui.failed.at !== setOn(ui.failed.id)))) clearFailed()
     let primaryUsed = false
     /** @type {HTMLElement[]} */
     const out = []
@@ -531,8 +546,9 @@
       const early = unknown ? { look: 'down', pill: fmt.DAMAGE.pill } : { look: 'unknown', pill: fmt.STARTING.pill }
       const held = ident.held === true && !blind
       const statusCell = h('td', null, blind && !shut ? pill(early) : held ? pill({ look: 'down', pill: fmt.HELD.pill }) : pill(st))
-      const waits = held && st0.made.includes(id)
-      if (held) statusCell.append(h('span', { class: 'sub', text: waits ? `${fmt.HELD.line} ${fmt.HELD.restart}` : fmt.HELD.line }))
+      const may = offers(ident)
+      const waits = held && !may.allow
+      if (held) statusCell.append(h('span', { class: 'sub', text: `${fmt.heldWords(st0.was[id] || [])}${waits ? ` ${fmt.HELD.restart}` : ''}` }))
       if (c && !shut) {
         statusCell.append(h('span', { class: 'sub', text: reroute
           ? [
@@ -541,14 +557,14 @@
             ].filter(Boolean).join(' · ')
           : [st.short, st.line].filter(Boolean).join(' · ') }))
         if (st.raw) statusCell.append(h('code', { class: 'sub', text: st.raw }))
-        if (st0.made.includes(id)) statusCell.append(h('span', { class: 'sub', text: fmt.MADE.line }))
+        if (!may.remove) statusCell.append(h('span', { class: 'sub', text: fmt.MADE.line }))
       }
       if (shut) statusCell.append(h('span', { class: 'sub', text: 'Firefox hides private windows from extensions until you allow it.' }))
       tr.append(statusCell)
 
       const actions = h('div', { class: 'row rowacts' })
       if (c) {
-        const fixed = st0.made.includes(id)
+        const fixed = !may.remove
         if (!(c.provider === 'custom' && c.check === 'off') || st.retry) {
           const word = st.retry || 'Re-check'
           // busy and still focusable, since disabled would drop the focus to the page
@@ -561,9 +577,7 @@
             await refresh()
           } }))
         }
-        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, ariaDisabled: fixed ? 'true' : null, text: 'Change exit', onclick: () => {
-          if (!fixed) openPicker(id)
-        } }))
+        if (!locked && may.choose) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, text: 'Change exit', onclick: () => openPicker(id) }))
         if (port && port.found !== false) {
           const words = fmt.circuitWords({ perSite: st0.torPerSite, scope: 'all', name: who, now: Date.now() })
           actions.append(h('button', { type: 'button', class: 'quiet', dataK: `nc:${id}`, ariaLabel: words.name, title: words.tip, text: words.button, onclick: () => newCircuits(id, who) }))
@@ -586,7 +600,7 @@
               ui.stopMute = false
               ui.allowAsk = ''
               ui.asked = { gone: ident.gone === true, name: who, host: c.host }
-              ui.failed = { id: '', text: '', of: '' }
+              ui.failed = { id: '', text: '', of: '', at: '' }
               ui.askedAt = performance.now()
               renderContainers()
               focusQuiet(() => inTable('leave-stay'), e.detail > 0)
@@ -609,20 +623,23 @@
         const ready = st0.prefsAck && !st0.dohActive
         actions.append(h('button', { type: 'button', class: ready && !primaryUsed ? 'primary' : '', dataK: `ch:${id}`, ariaLabel: `Choose exit for ${who}`, text: 'Choose exit…', onclick: () => openPicker(id) }))
         if (ready) primaryUsed = true
-        if (held && !waits) {
+        if (held && may.allow) {
           actions.append(h('button', {
             type: 'button',
             class: 'quiet danger',
             dataK: `al:${id}`,
             dataPress: 'takes',
             ariaLabel: fmt.allowWords(who).name,
-            ariaExpanded: String(ui.allowAsk === id),
+            ariaExpanded: st0.cookieNoteOff ? null : String(ui.allowAsk === id),
+            title: fmt.STOP_TIP,
             text: fmt.HELD.allow,
             onclick: (/** @type {MouseEvent} */ e) => {
+              if (snapshot && snapshot.cookieNoteOff) return allow(id, false, who)
               ui.allowAsk = ui.allowAsk === id ? '' : id
               ui.stopAsk = ''
+              ui.stopMute = false
               ui.asked = { gone: false, name: who, host: '' }
-              ui.failed = { id: '', text: '', of: '' }
+              ui.failed = { id: '', text: '', of: '', at: '' }
               ui.askedAt = performance.now()
               renderContainers()
               if (ui.allowAsk) focusQuiet(() => inTable('allow-stay'), e.detail > 0)
@@ -644,11 +661,15 @@
         const w = fmt.allowWords(who)
         out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner warn', role: 'group', ariaLabel: w.group },
           h('span', { class: 'grow', text: w.text }),
+          muteBox('allow-mute-row', ui.stopMute, (on) => {
+            ui.stopMute = on
+          }, fmt.MUTE),
           h('button', { type: 'button', class: 'danger', dataK: 'allow-go', dataPress: 'takes', ariaLabel: w.name, text: w.go, onclick: (/** @type {MouseEvent} */ e) => {
-            if (!fmt.bounced(e.detail, ui.askedAt, performance.now())) allow(id)
+            if (!fmt.bounced(e.detail, ui.askedAt, performance.now())) allow(id, ui.stopMute, ui.asked.name)
           } }),
           h('button', { type: 'button', class: 'quiet', dataK: 'allow-stay', text: w.stay, onclick: () => {
             ui.allowAsk = ''
+            ui.stopMute = false
             renderContainers()
             focusTable(`al:${id}`)
           } })))))
@@ -763,7 +784,10 @@
       say: (text) => {
         if ($('picker-said').textContent !== text) $('picker-said').textContent = text
       },
-      done: () => dialog.close(),
+      done: () => {
+        if (ui.failed.id === cookieStoreId) clearFailed()
+        dialog.close()
+      },
       close: () => dialog.close(),
       toSettings: (at) => {
         landAt = at

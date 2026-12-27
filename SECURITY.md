@@ -65,15 +65,14 @@ signs releases.
   launched outside the tunnel, a request another proxy extension holds
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
-  tabs left open in a deleted container that had no exit, a new container
-  on the exit of an old one whose number Firefox gave it, a container
+  tabs left open in a deleted container that had no exit, a container
   Firefox makes on a used number while Bulkhead is off or has not started
-  yet (removing its exit can send the old container with that number out on
-  the ordinary connection), WebRTC in a page of a deleted container once
-  Bulkhead or Firefox has restarted,
-  exits nobody checks, what a check service can learn, the gaps of a
-  circuit per site, pages already open when a Tor lock is lost, and the
-  extension being disabled.
+  yet (it gets the old container's exit, and removing that can send the old
+  container out on the ordinary connection), containers with the same name
+  on a used number, WebRTC in a page of a deleted container once Bulkhead or
+  Firefox has restarted, exits nobody checks, what a check service can
+  learn, the gaps of a circuit per site, pages already open when a Tor lock
+  is lost, and the extension being disabled.
   Those are known and stated; a report that restates them isn't a finding,
   though a report that makes one of them *worse than documented* is.
 - Anything requiring an already-compromised browser profile or physical

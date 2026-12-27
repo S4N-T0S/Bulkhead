@@ -1,6 +1,7 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
+const { createHash } = require('node:crypto')
 const { world, BASE } = require('./world.js')
 const fmt = require('../../src/ui/fmt.js')
 
@@ -16,6 +17,16 @@ const ON_EXIT = { provider: 'custom', ip: '203.0.113.5', port: 1080, host: 'cust
 // a promise of the background's that never settles has to fail its test, not hold the run
 const LIMIT = { timeout: 30_000 }
 const MARK = { provider: '', gone: true }
+const SALT = '5a'.repeat(16)
+/** @param {string} name @param {string} [salt] @returns {string} */
+const hashed = (name, salt = SALT) => createHash('sha256').update(Buffer.from(salt, 'hex')).update(name, 'utf8').digest('hex')
+// hashes the names in a record, as storage has them
+/** @param {any} record @param {string} [salt] @returns {any} */
+const by = (record, salt = SALT) => ({
+  ...record,
+  ask: record.ask.map((/** @type {string} */ name) => hashed(name, salt)),
+  ...(typeof record.now === 'string' ? { now: hashed(record.now, salt) } : {})
+})
 
 /** @param {unknown} a @returns {boolean} */
 const nowhere = a => Array.isArray(a) && a.length === 2 && a[0].host === 'bulkhead.invalid' && a[1] === null
@@ -2745,7 +2756,7 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   assert.deepEqual(await mute.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, POPUP), { ok: false, code: 'unsaid', error: fmt.UNSAID })
 })
 
-test('a container Firefox creates on a number that has an exit keeps the exit and starts on a Tor login of its own', LIMIT, async () => {
+test('a container Firefox creates on a number that has an exit is blocked, and starts on a Tor login of its own once it is given that exit', LIMIT, async () => {
   const CHECKED = { ...TOR, check: 'torproject' }
   const THIRD = 'firefox-container-3'
   const w = world({ containers: { [ID]: CHECKED, [OTHER]: { ...TOR, host: `tor:${PORT.id}`, port: PORT.port }, [THIRD]: ON_EXIT }, customExits: [EXIT], torPorts: [{ id: 'tor', check: 'torproject' }, PORT] })
@@ -2767,9 +2778,20 @@ test('a container Firefox creates on a number that has an exit keeps the exit an
   assert.match(w.badges[4].title, /address for this site last seen 185\.220\.101\.34/)
   const before = kept(w)
   const [stored, ...held] = JSON.parse(before)
-  const withMade = (/** @type {string[]} */ ...madeOn) => JSON.stringify([{ ...stored, madeOn }, ...held])
+  /** @param {Record<string, object>} records @param {object[]} [locks] */
+  const withMade = (records, locks = held) => [{ ...stored, madeOn: Object.keys(records), kept: records, nameSalt: w.store.nameSalt }, ...locks]
+  const { contextualIdentities } = w.ctx.browser
+  const list = [{ cookieStoreId: ID, name: 'Fresh' }, { cookieStoreId: OTHER, name: 'Other' }, { cookieStoreId: THIRD, name: 'Third' }]
+  contextualIdentities.query = async () => list
 
   w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Fresh' } })
+  assert.deepEqual([meets(w, ID), w.eval(`torLogins.ids().includes('${ID}')`), w.eval(`seenFor.has('${ID}')`)], ['nowhere', false, false])
+  assert.deepEqual([await sent(OTHER), await sent(THIRD)], [old.other, old.third])
+  await w.advance(50)
+  assert.equal(w.badges[4].title, fmt.HELD.badge)
+  assert.deepEqual([JSON.parse(kept(w)), w.eval('[...state.removed]'), Object.keys(w.eval('state.containers'))], [withMade({ [ID]: by({ ask: ['Fresh'], was: [] }, w.store.nameSalt) }), [ID], [OTHER, THIRD]])
+  assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: ID, host: 'tor:tor', name: 'Fresh' }, SETTINGS), { ok: true })
+  await w.advance(2000)
   const now = { one: await sent(ID), two: await sent(ID, 'https://example.org/') }
   for (const k of /** @type {('one' | 'two')[]} */ (['one', 'two'])) {
     assert.deepEqual([now[k].slice(0, 3), now[k][4]], [old[k].slice(0, 3), false], k)
@@ -2777,26 +2799,21 @@ test('a container Firefox creates on a number that has an exit keeps the exit an
     assert.notEqual(now[k][3], old[k][3], k)
   }
   assert.deepEqual([await sent(OTHER), await sent(THIRD)], [old.other, old.third])
-  assert.deepEqual([w.eval(`state.containers['${ID}'].exitIp`), w.eval(`seenFor.has('${ID}')`), w.eval(`state.containers['${ID}'].health`)], ['', false, 'up'])
-  await w.advance(50)
-  assert.equal(w.badges[4].title, 'On Tor, port 9050')
-  assert.equal((await w.message({ cmd: 'getState' })).names[ID], 'Fresh')
-  assert.deepEqual([kept(w), w.eval('state.removed.size'), Object.keys(w.eval('state.containers'))], [withMade(ID), 0, [ID, OTHER, THIRD]])
+  assert.deepEqual([w.eval(`state.containers['${ID}'].health`), w.store.kept[ID]], ['up', by({ ask: [], now: 'Fresh', was: [] }, w.store.nameSalt)])
 
+  // one on another kind of exit is blocked too, a number with no exit is left alone
   w.fire('identityCreated', { contextualIdentity: { cookieStoreId: THIRD, name: 'Third' } })
   w.fire('identityCreated', { contextualIdentity: { cookieStoreId: 'firefox-container-9', name: 'Nine' } })
   for (const odd of [undefined, {}, { contextualIdentity: null }, { contextualIdentity: {} }, { contextualIdentity: { cookieStoreId: 7 } }]) w.fire('identityCreated', odd)
   await w.advance(50)
-  assert.deepEqual([await sent(THIRD), await sent(ID), kept(w)], [old.third, now.one, withMade(ID, THIRD)])
-  const names = (await w.message({ cmd: 'getState' })).names
-  assert.deepEqual([names[THIRD], 'firefox-container-9' in names], ['Third', false])
+  assert.deepEqual([meets(w, THIRD), await sent(ID), w.store.containers[THIRD], w.store.madeOn, Object.keys(w.store.kept)], ['nowhere', now.one, ON_EXIT, [ID, THIRD], [ID, THIRD]])
   assert.deepEqual(await w.route(w.request({ cookieStoreId: 'firefox-container-9' })), { type: 'direct' })
 
-  // a refused exit keeps its address, since the title names it
+  // the new container's own reason, not the refusal of the old one's address
   w.eval(`markHealth('${ID}', 'nottor', '', '198.51.100.77')`)
   w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Fresh' } })
   await w.advance(50)
-  assert.match(w.badges[4].title, /^Blocked: not a Tor exit\. The Tor Project does not list 198\.51\.100\.77 /)
+  assert.equal(w.badges[4].title, fmt.HELD.badge)
   const shut = w.request()
   assert.deepEqual(w.gate({ ...shut, proxyInfo: w.via(await w.route(shut)) }), { cancel: true })
 
@@ -2805,9 +2822,7 @@ test('a container Firefox creates on a number that has an exit keeps the exit an
   early.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Early' } })
   assert.deepEqual([early.eval('state.ready'), early.eval('torLogins.ids().length')], [false, 0])
   await early.advance(50)
-  const d = early.request()
-  const a = await early.route(d)
-  assert.deepEqual([a[0].host, a[0].port, early.gate({ ...d, proxyInfo: early.via(a) }), early.eval('state.removed.size'), Object.keys(early.store.containers)], ['127.0.0.1', 9050, {}, 0, [ID]])
+  assert.deepEqual([meets(early, ID), early.eval('[...state.removed]'), early.store.containers], ['nowhere', [ID], { [ID]: TOR }])
 })
 
 test('"Remove exit" for a container Firefox does not list closes its number, so a tab still open in it goes nowhere', LIMIT, async () => {
@@ -4069,8 +4084,8 @@ test('a closed id is let go without an exit only by its own command from Setting
   const command = w.message(allow, SETTINGS)
   const seen = await during(w, CLOSED, command, () => CLOSED in w.store.containers ? ' marked' : '')
   assert.deepEqual(await command, { ok: true })
-  assert.deepEqual([...new Set(seen)], ['nowhere marked', 'nowhere', 'direct'])
-  assert.deepEqual([w.eval('state.removed.size'), Object.keys(w.store.containers), meets(w, ID)], [0, [ID], RELAY.ip])
+  assert.deepEqual([...new Set(seen)], ['nowhere marked', 'direct marked'])
+  assert.deepEqual([w.eval('state.removed.size'), w.store.containers[CLOSED], w.store.kept, meets(w, ID)], [0, MARK, { [CLOSED]: by({ ask: [], now: CLOSED, bare: 'yes', was: [] }, w.store.nameSalt) }, RELAY.ip])
   assert.equal((await w.message({ cmd: 'getState', tabId: 4 }, POPUP)).removed, false)
   assert.deepEqual(await w.message(allow, SETTINGS), NOT_THERE)
   const next = world(JSON.parse(JSON.stringify(w.store)))
@@ -4103,8 +4118,7 @@ test('a closed id is let go without an exit only by its own command from Setting
     }
     const pressed = r.message(allow, SETTINGS)
     const met = await during(r, CLOSED, pressed, () => CLOSED in r.store.containers ? ' marked' : '')
-    // the mark stays if it's caught before the write, and is put back if after
-    assert.deepEqual([[...new Set(met)], met.at(-1), await pressed], [when === 'waiting' ? ['nowhere marked'] : ['nowhere marked', 'nowhere'], 'nowhere marked', when === 'waiting' && event === 'identityCreated' ? MADE : NOT_THERE], `${when} ${event}`)
+    assert.deepEqual([[...new Set(met)], await pressed], [['nowhere marked'], NOT_THERE], `${when} ${event}`)
     await r.advance(50)
     assert.deepEqual([meets(r, CLOSED), r.store.containers[CLOSED], r.eval('[...state.removed]')], ['nowhere', MARK, [CLOSED]], `${when} ${event}`)
   }
@@ -4364,7 +4378,7 @@ test('a tab in a closed container that Firefox lists reads "no exit chosen" on t
   w.listeners.tabUpdated[0](6, {}, { ...w.tabs[2] })
   await w.advance(10)
   assert.equal(w.badges[6].title, fmt.HELD.badge)
-  assert.deepEqual([meets(w, CLOSED), meets(w, EIGHT), meets(w, 'firefox-container-9'), JSON.stringify(w.store)], ['nowhere', 'nowhere', EXIT.host, JSON.stringify({ ...JSON.parse(before), madeOn: [EIGHT] })])
+  assert.deepEqual([meets(w, CLOSED), meets(w, EIGHT), meets(w, 'firefox-container-9'), JSON.stringify(w.store)], ['nowhere', 'nowhere', EXIT.host, JSON.stringify({ ...JSON.parse(before), madeOn: [EIGHT], kept: { [EIGHT]: by({ ask: ['New'], was: [] }, w.store.nameSalt) }, nameSalt: w.store.nameSalt })])
 
   // whatever Firefox answers, nothing stored changes
   for (const identities of [null, [], [ID]]) {
@@ -4391,7 +4405,7 @@ const swap = (w, name) => {
 
 // madeOn changes with every creation, so it's left out
 /** @param {any} w @returns {string} */
-const besideNote = w => kept({ ...w, store: { ...w.store, madeOn: undefined } })
+const besideNote = w => kept({ ...w, store: { ...w.store, madeOn: undefined, kept: undefined, nameSalt: undefined } })
 
 // runs then() once, while the press waits for its turn, asks about WebRTC
 // ('settings') or is still writing
@@ -4457,7 +4471,7 @@ test('a container that gets the number while a press on it is on its way is give
         })
         const pressed = w.message({ ...msg, cookieStoreId: CLOSED, name: CLOSED }, SETTINGS)
         const seen = await during(w, CLOSED, pressed)
-        const said = when === 'written' || name === null ? NOT_THERE : what === 'no exit' ? MADE : name === 'Bank' ? CHANGED : NOT_THERE
+        const said = when !== 'written' && name === 'Bank' ? CHANGED : NOT_THERE
         assert.deepEqual([[...new Set(seen)], await pressed, JSON.parse(besideNote(w))[0]], [['nowhere'], said, stored], label)
         if (when !== 'written') assert.equal(writes, 0, label)
         w.failReads = 0
@@ -4490,13 +4504,13 @@ test('"Remove exit" takes the exit off the container its press named, and off no
         at(w, when, () => swap(w, name))
         const pressed = w.message(press, sender)
         const seen = await during(w, CLOSED, pressed)
-        const said = name === null ? { ok: true } : when === 'waiting' ? MADE : NOT_THERE
+        const said = name === null ? { ok: true } : NOT_THERE
         assert.deepEqual(await pressed, said, label)
         await w.advance(50)
         const next = world(JSON.parse(JSON.stringify(w.store)))
         next.answer = named
         await next.advance(50)
-        assert.deepEqual([seen.includes('direct'), meets(w, CLOSED), meets(next, CLOSED)], name === null ? [false, 'nowhere', 'nowhere'] : [false, EXIT.host, EXIT.host], label)
+        assert.deepEqual([seen.includes('direct'), meets(w, CLOSED), meets(next, CLOSED)], [false, 'nowhere', name === 'Bank' ? EXIT.host : 'nowhere'], label)
         if (name === null) assert.deepEqual(w.store.containers[CLOSED], MARK, label)
         else assert.equal(besideNote(w), before, label)
       }
@@ -4519,7 +4533,7 @@ test('"Remove exit" takes the exit off the container its press named, and off no
   const made = await onExit()
   made.identities = [ID, OTHER]
   at(made, 'waiting', () => swap(made, 'Bank'))
-  assert.deepEqual(await made.message({ ...press, gone: true, name: 'Deleted container' }, POPUP), MADE)
+  assert.deepEqual(await made.message({ ...press, gone: true, name: 'Deleted container' }, POPUP), NOT_THERE)
   // a reset sends no event, so only the name gives it away
   const quiet = await onExit()
   at(quiet, 'waiting', () => {
@@ -4531,7 +4545,8 @@ test('"Remove exit" takes the exit off the container its press named, and off no
     mute.identities = null
   })
   assert.deepEqual(await mute.message(press, SETTINGS), NOT_SAID)
-  for (const w of [back, made, quiet, mute]) assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], [EXIT.host, ON_EXIT])
+  for (const w of [back, quiet, mute]) assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], [EXIT.host, ON_EXIT])
+  assert.deepEqual([meets(made, CLOSED), made.store.containers[CLOSED]], ['nowhere', ON_EXIT])
 })
 
 test('either look at Firefox\'s list that lacks the container has "Remove exit" close its number, and a container made while that is written is not given the exit back', LIMIT, async () => {
@@ -4622,7 +4637,7 @@ test('a press for the container that had the number is refused although a later 
     const second = w.message({ cmd: 'assign', cookieStoreId: CLOSED, host: 'tor:ffffffffffff', name: CLOSED }, SETTINGS)
     await w.advance(5)
     release()
-    assert.deepEqual([await first, (await second).ok], [msg.host ? NOT_THERE : MADE, false], msg.host || msg.cmd)
+    assert.deepEqual([await first, (await second).ok], [NOT_THERE, false], msg.host || msg.cmd)
     await w.advance(50)
     assert.deepEqual([meets(w, CLOSED), w.store.containers[CLOSED]], ['nowhere', MARK], msg.host || msg.cmd)
   }
@@ -4844,6 +4859,11 @@ test('a container made on a number that was seen unlisted is not counted as a de
   w.fire('identityCreated', { contextualIdentity: { cookieStoreId: DEAD, name: 'Deleted container' } })
   await w.advance(50)
   assert.deepEqual((await w.message({ cmd: 'getState' })).unlisted, [DEAD2])
+  const { get } = w.ctx.browser.contextualIdentities
+  w.ctx.browser.contextualIdentities.get = async (/** @type {string} */ id) => id === DEAD ? { cookieStoreId: DEAD, name: 'Deleted container' } : get(id)
+  assert.deepEqual(await w.message({ cmd: 'assign', cookieStoreId: DEAD, host: ON_EXIT.host }, SETTINGS), { ok: true })
+  await w.advance(50)
+  assert.deepEqual((await w.message({ cmd: 'getState' })).unlisted, [DEAD2])
   for (const id of [DEAD, DEAD2]) w.eval(`markHealth('${id}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
   await w.advance(50)
   assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Deleted container')
@@ -4906,7 +4926,7 @@ test('a container\'s name is drawn in a refusal and in the notice as the pages d
 const SIX = 'firefox-container-6'
 const SPARE = { ...EXIT, id: 'bb12cd34ef56', label: 'spare', host: '203.0.113.9' }
 const MADE = { ok: false, code: 'made', error: 'Nothing was changed. Firefox has given out this container\'s number more than once. Restart Firefox, then try again.' }
-const HAD = { containers: { [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, customExits: [EXIT, SPARE] }
+const HAD = { containers: { [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, customExits: [EXIT, SPARE], nameSalt: SALT }
 
 // starts from what the last session stored. list is id -> name, as Firefox has it
 /** @param {any} store @param {Record<string, string>} list @param {boolean} [byFirefox] false when only Bulkhead starts */
@@ -4918,16 +4938,16 @@ const session = async (store, list, byFirefox = true) => {
   await w.advance(50)
   return w
 }
-/** @param {any} w @param {Record<string, string>} list @param {string} [id] */
-const make = async (w, list, id = SIX) => {
-  list[id] = 'New'
-  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: id, name: 'New' } })
+/** @param {any} w @param {Record<string, string>} list @param {string} [id] @param {string} [name] */
+const make = async (w, list, id = SIX, name = 'New') => {
+  list[id] = name
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: id, name } })
   await w.advance(50)
 }
-/** @param {any} w @param {Record<string, string>} list @param {string} [id] */
-const drop = async (w, list, id = SIX) => {
+/** @param {any} w @param {Record<string, string>} list @param {string} [id] @param {string} [name] */
+const drop = async (w, list, id = SIX, name = 'New') => {
   delete list[id]
-  w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: id, name: 'New' } })
+  w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: id, name } })
   await w.advance(50)
 }
 const takeOffNew = { cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'New' }
@@ -4937,7 +4957,7 @@ const allowNew = { cmd: 'allowBare', cookieStoreId: SIX, name: 'New' }
 for (const reloaded of [false, true]) {
   const after = reloaded ? ', also once Bulkhead has reloaded' : ''
 
-  test(`no press on a container made on the number of one Firefox failed to list reaches the old one${after}`, LIMIT, async () => {
+  test(`no press on a container made on the number of one Firefox failed to list sends the old one out or leaves its exit in no record${after}`, LIMIT, async () => {
     for (const [what, msg, sender] of /** @type {[string, object, object][]} */ ([
       ['Remove exit', takeOffNew, SETTINGS],
       ['Remove exit in the popup', { ...takeOffNew, name: undefined }, POPUP],
@@ -4954,9 +4974,10 @@ for (const reloaded of [false, true]) {
       if (/deleted/.test(what)) await drop(w, list)
       const out = await w.message(msg, sender)
       await w.advance(50)
-      assert.deepEqual([w.store.containers, meets(w, SIX)], [HAD.containers, EXIT.host], what)
       const next = await session(w.store, { [ID]: 'Personal', [OTHER]: 'Work', [SIX]: 'Old' })
-      assert.deepEqual([meets(next, SIX), meets(next, OTHER), out], [EXIT.host, EXIT.host, MADE], what)
+      assert.equal(meets(next, OTHER), EXIT.host, what)
+      if (/Remove/.test(what)) assert.deepEqual([out, w.store.containers, meets(w, SIX), meets(next, SIX)], [NOT_THERE, HAD.containers, 'nowhere', EXIT.host], what)
+      else assert.deepEqual([out, meets(w, SIX), meets(next, SIX), next.store.kept[SIX].was], [{ ok: true }, /Tor/.test(what) ? '127.0.0.1' : SPARE.host, 'nowhere', [ON_EXIT.host]], what)
     }
   })
 
@@ -4967,7 +4988,7 @@ for (const reloaded of [false, true]) {
     await make(w, list)
     if (reloaded) w = await session(w.store, list, false)
     await drop(w, list)
-    assert.deepEqual([w.store.containers, meets(w, SIX)], [HAD.containers, EXIT.host])
+    assert.deepEqual([w.store.containers, meets(w, SIX)], [HAD.containers, 'nowhere'])
     const next = await session(w.store, { [ID]: 'Personal', [SIX]: 'Old' })
     assert.deepEqual([next.store.containers, meets(next, SIX)], [HAD.containers, EXIT.host])
   })
@@ -4982,17 +5003,16 @@ test('a used number is let go when Firefox itself starts, and not before', LIMIT
   // onStartup can fire after the container is made
   w.fire('startup')
   await w.advance(50)
-  assert.deepEqual([w.store.madeOn, await w.message(takeOffNew, SETTINGS)], [[SIX], MADE])
+  assert.deepEqual([w.store.madeOn, await w.message(allowNew, SETTINGS)], [[SIX], MADE])
 
   const next = await session(w.store, list)
-  assert.deepEqual([next.store.madeOn, await next.message(changeNew, SETTINGS), meets(next, SIX)], [[], { ok: true }, SPARE.host])
-  assert.deepEqual([await next.message(takeOffNew, SETTINGS), meets(next, SIX)], [{ ok: true }, 'direct'])
+  assert.deepEqual([next.store.madeOn, await next.message(allowNew, SETTINGS), meets(next, SIX)], [[], { ok: true }, 'direct'])
 
   const late = await session(w.store, list, false)
-  assert.deepEqual(await late.message(takeOffNew, SETTINGS), MADE)
+  assert.deepEqual([late.store.madeOn, await late.message(allowNew, SETTINGS)], [[SIX], MADE])
   late.fire('startup')
   await late.advance(50)
-  assert.deepEqual([late.store.madeOn, await late.message(takeOffNew, SETTINGS)], [[], { ok: true }])
+  assert.deepEqual([late.store.madeOn, await late.message(allowNew, SETTINGS)], [[], { ok: true }])
 })
 
 test('a container made before the first read counts only if its number has an exit, and one deleted again by then changes nothing', LIMIT, async () => {
@@ -5003,7 +5023,8 @@ test('a container made before the first read counts only if its number has an ex
   for (const id of [SIX, CLOSED]) both.fire('identityCreated', { contextualIdentity: { cookieStoreId: id, name: 'New' } })
   both.fire('startup')
   await both.advance(50)
-  assert.deepEqual([both.store.madeOn, await both.message(takeOffNew, SETTINGS)], [[SIX], MADE])
+  assert.deepEqual([both.store.madeOn, await both.message(takeOffNew, SETTINGS), meets(both, SIX)], [[SIX], NOT_THERE, 'nowhere'])
+  assert.deepEqual([meets(both, CLOSED), Object.keys(both.store.kept)], ['direct', [SIX]])
   // this id had no exit before, so nothing is kept for it
   const fresh = { cookieStoreId: CLOSED }
   assert.deepEqual([await both.message({ ...changeNew, ...fresh, host: `custom:${EXIT.id}` }, SETTINGS), meets(both, CLOSED)], [{ ok: true }, EXIT.host])
@@ -5013,7 +5034,7 @@ test('a container made before the first read counts only if its number has an ex
   const brief = world(HAD)
   for (const event of ['identityCreated', 'identityRemoved']) brief.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
   await brief.advance(50)
-  assert.deepEqual([brief.store.containers, meets(brief, SIX)], [HAD.containers, EXIT.host])
+  assert.deepEqual([brief.store.containers, meets(brief, SIX)], [HAD.containers, 'nowhere'])
 })
 
 test('a container made on a blocked number can be given an exit and not be let go without one', LIMIT, async () => {
@@ -5037,7 +5058,7 @@ test('a container made on a blocked number can be given an exit and not be let g
   })
   assert.equal((await other.message(changeNew, SETTINGS)).ok, false)
   other.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
-  assert.deepEqual([await other.message(allowNew, SETTINGS), meets(other, SIX)], [MADE, 'nowhere'])
+  assert.deepEqual(stands(other), ['nowhere', undefined, undefined])
 
   const again = await session({ ...HAD, containers: { [SIX]: MARK }, madeOn: [SIX] }, list)
   assert.deepEqual([await again.message(allowNew, SETTINGS), meets(again, SIX)], [{ ok: true }, 'direct'])
@@ -5056,7 +5077,7 @@ test('a container made on the number while a press waits its turn stops the pres
       }
       return get(asked)
     }
-    assert.deepEqual([await w.message(msg, SETTINGS), w.store.containers, meets(w, SIX)], [MADE, HAD.containers, EXIT.host], JSON.stringify(msg))
+    assert.deepEqual([await w.message(msg, SETTINGS), w.store.containers, meets(w, SIX)], [NOT_THERE, HAD.containers, 'nowhere'], JSON.stringify(msg))
   }
 })
 
@@ -5083,20 +5104,22 @@ test('used numbers that are stored as something else read as none, and one that 
   }
   await make(w, list)
   w.ctx.browser.storage.local.set = set
-  assert.deepEqual(['madeOn' in w.store, await w.message(takeOffNew, SETTINGS), await w.message(changeNew, SETTINGS)], [false, MADE, MADE])
+  assert.deepEqual(['madeOn' in w.store, await w.message(takeOffNew, SETTINGS), meets(w, SIX)], [false, NOT_THERE, 'nowhere'])
   await drop(w, list)
   assert.deepEqual(w.store.containers, HAD.containers)
 })
 
-test('only Settings is told which numbers were used again', LIMIT, async () => {
+test('Settings is told which numbers were used again, the popup only of its own tab\'s', LIMIT, async () => {
   /** @type {Record<string, string>} */
   const list = {}
   const w = await session(HAD, list)
   assert.deepEqual((await w.message({ cmd: 'getState' }, SETTINGS)).made, [])
   await make(w, list)
   assert.deepEqual((await w.message({ cmd: 'getState' }, SETTINGS)).made, [SIX])
-  w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }]
-  assert.deepEqual((await w.message({ cmd: 'getState', tabId: 4 }, POPUP)).made, [])
+  w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }, { id: 5, cookieStoreId: OTHER, url: 'https://example.com/' }]
+  /** @param {number | undefined} tabId */
+  const inPopup = async tabId => (await w.message({ cmd: 'getState', tabId }, POPUP)).made
+  assert.deepEqual([await inPopup(4), await inPopup(5), await inPopup(undefined)], [[SIX], [], []])
   const blocked = await w.message({ cmd: 'getState' }, { id: 'bulkhead@test', url: `${BASE}blocked/blocked.html`, tab: { id: 4, cookieStoreId: SIX } })
   assert.equal('made' in blocked, false)
 })
@@ -5140,16 +5163,18 @@ test('a fresh container made while the first read fails does not take the stored
   assert.deepEqual([w.store.madeOn, await w.message(takeOffNew, SETTINGS), w.store.containers], [[SIX], MADE, HAD.containers])
 })
 
-test('a container given its first exit before the first good read can change it, and one on a blocked number cannot', LIMIT, async () => {
-  for (const [containers, out, meet] of /** @type {[object, object, string][]} */ ([[{}, { ok: true }, SPARE.host], [{ [SIX]: MARK }, MADE, EXIT.host]])) {
+test('a container given its first exit before the first good read can change it, and one on a blocked number has to wait for that read', LIMIT, async () => {
+  const STARTING = { ok: false, code: 'starting', error: fmt.STARTING.text }
+  for (const [containers, first] of /** @type {[object, object][]} */ ([[{}, { ok: true }], [{ [SIX]: MARK }, STARTING]])) {
     const w = world({ ...HAD, containers })
     w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
     w.failReads = 1
     await w.advance(50)
     w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
-    assert.deepEqual([w.eval('state.ready'), await w.message({ ...changeNew, host: `custom:${EXIT.id}` }, SETTINGS)], [false, { ok: true }])
+    assert.deepEqual([w.eval('state.ready'), await w.message({ ...changeNew, host: `custom:${EXIT.id}` }, SETTINGS)], [false, first])
     await w.advance(5000)
-    assert.deepEqual([await w.message(changeNew, SETTINGS), meets(w, SIX)], [out, meet])
+    assert.equal(meets(w, SIX), Object.keys(containers).length ? 'nowhere' : EXIT.host)
+    assert.deepEqual([await w.message(changeNew, SETTINGS), meets(w, SIX)], [{ ok: true }, SPARE.host])
   }
 })
 
@@ -5163,7 +5188,7 @@ test('once the assignments are reset, the exit chosen for a container on a used 
   assert.deepEqual(await w.message({ cmd: 'resetAssignments' }, SETTINGS), { ok: true })
   assert.deepEqual(await w.message({ ...changeNew, host: 'tor:tor' }, SETTINGS), { ok: true })
   assert.deepEqual([await w.message(changeNew, SETTINGS), meets(w, SIX)], [{ ok: true }, SPARE.host])
-  assert.deepEqual([await w.message(takeOffNew, SETTINGS), w.store.madeOn], [{ ok: true }, []])
+  assert.deepEqual([await w.message(takeOffNew, SETTINGS), w.store.madeOn], [MADE, [SIX]])
 })
 
 test('used numbers that storage did not take are written once it does, and so is their end', LIMIT, async () => {
@@ -5186,7 +5211,7 @@ test('used numbers that storage did not take are written once it does, and so is
   const w = await session(HAD, list)
   assert.deepEqual(await unwritten(w, () => make(w, list)), [undefined, [SIX]])
   const next = await session(w.store, list, false)
-  assert.deepEqual(await next.message(takeOffNew, SETTINGS), MADE)
+  assert.deepEqual(await next.message(takeOffNew, SETTINGS), NOT_THERE)
   assert.deepEqual(await unwritten(next, () => next.fire('startup')), [[SIX], []])
 })
 
@@ -5207,7 +5232,7 @@ test('a deleted container whose number is used again stays closed at every later
   assert.deepEqual([meets(w, SIX), w.store.containers[SIX]], ['nowhere', MARK])
 })
 
-test('an exit that a container on a used number holds is refused with the restart first', LIMIT, async () => {
+test('an exit stored for a used number is refused with the choice for its new container first, or the restart once that one is deleted', LIMIT, async () => {
   /** @type {Record<string, string>} */
   const list = { [OTHER]: 'Work' }
   const w = await session(HAD, list)
@@ -5217,9 +5242,1312 @@ test('an exit that a container on a used number holds is refused with the restar
   }
   const refused = async () => (await w.message({ cmd: 'customDelete', id: EXIT.id }, SETTINGS)).error
   await make(w, list)
-  assert.equal(await refused(), 'New and Work use this exit. Restart Firefox, then move them to another exit.')
+  assert.equal(await refused(), 'This exit is kept while New is blocked. Choose another exit for New first.')
   await drop(w, list)
-  // the picker shows these names
-  assert.equal((await w.message({ cmd: 'getState' }, SETTINGS)).names[SIX], fmt.GONE.name)
+  // the picker's names come from these
+  assert.equal(SIX in (await w.message({ cmd: 'getState' }, SETTINGS)).containers, false)
   assert.equal(await refused(), 'Work and a deleted container use this exit. Restart Firefox, then move Work to another exit and remove the deleted container\'s exit in the table above.')
+})
+
+const LISTS = { [ID]: 'Personal', [OTHER]: 'Work' }
+const ALLOWED = { cmd: 'allowBare', cookieStoreId: SIX, name: 'New' }
+const ON_SPARE = { ...ON_EXIT, ip: SPARE.host, host: `custom:${SPARE.id}`, label: 'spare' }
+
+/** @param {any} w @param {Record<string, string>} list @param {string} name */
+const rename = async (w, list, name) => {
+  list[SIX] = name
+  w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+  await w.advance(50)
+}
+// Firefox loses container 6 for a session and gives its number to a new one
+/** @param {Record<string, unknown>} [store] @param {string} [name] */
+const reusedIn = async (store = HAD, name = 'New') => {
+  /** @type {Record<string, string>} */
+  const list = { ...LISTS }
+  const w = await session(store, list)
+  await make(w, list, SIX, name)
+  return { w, list }
+}
+/** @param {any} w @param {string} [name] @param {boolean} [byFirefox] false when only Bulkhead starts */
+const restarted = (w, name, byFirefox) => session(w.store, name === undefined ? { ...LISTS } : { ...LISTS, [SIX]: name }, byFirefox)
+// the same after a Firefox restart, with the new one still listed
+/** @param {Record<string, unknown>} [store] @param {string} [name] */
+const keptOn = async (store, name = 'New') => {
+  const { w } = await reusedIn(store, name)
+  return { w: await restarted(w, name), list: { ...LISTS, [SIX]: name } }
+}
+/** @param {any} w */
+const stands = (w) => {
+  // no id is both open and closed, or open over an exit
+  assert.deepEqual(w.eval('typeof letGo === "undefined" ? [[], [], []] : [[...letGo].filter(id => removed.has(id) || Object.hasOwn(state.containers, id)), [...onHold].filter(id => !removed.has(id)), [...heldExit.keys()].filter(id => !onHold.has(id))]'), [[], [], []])
+  return [meets(w, SIX), w.store.containers[SIX], (w.store.kept || {})[SIX]]
+}
+/** @param {any} w @returns {string[][]} */
+const writes = (w) => {
+  const { local } = w.ctx.browser.storage
+  const { set } = local
+  /** @type {string[][]} */
+  const out = []
+  local.set = async (/** @type {Record<string, unknown>} */ items) => {
+    if ('containers' in items) out.push(Object.keys(items))
+    return set(items)
+  }
+  return out
+}
+
+test('a container made on a number that has an exit is blocked until the user chooses, also after a restart, and the old one is back on its exit untouched', LIMIT, async () => {
+  for (const [had, host] of /** @type {[any, string][]} */ ([[ON_EXIT, EXIT.host], [TOR, '127.0.0.1']])) {
+    const { w } = await reusedIn({ ...HAD, containers: { [SIX]: had, [OTHER]: ON_EXIT } })
+    assert.deepEqual(stands(w), ['nowhere', had, by({ ask: ['New'], was: [] })], host)
+    assert.deepEqual(w.store.madeOn, [SIX])
+    for (const byFirefox of [true, false]) {
+      const again = await restarted(w, 'New', byFirefox)
+      assert.deepEqual(stands(again), ['nowhere', had, by({ ask: ['New'], was: [] })], host)
+      const old = await restarted(w, 'Old', byFirefox)
+      assert.deepEqual(stands(old), [host, had, by({ ask: ['New'], was: [] })], host)
+      const missing = await restarted(w, undefined, byFirefox)
+      assert.deepEqual([stands(missing), Object.keys(missing.eval('state.containers'))], [[host, had, by({ ask: ['New'], was: [] })], [SIX, OTHER]], host)
+    }
+    assert.equal(meets(w, OTHER), EXIT.host)
+  }
+})
+
+test('between the creation, its write and the read that follows, no request of the number leaves', LIMIT, async () => {
+  for (const containers of [{ [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, { [SIX]: MARK, [OTHER]: ON_EXIT }]) {
+    const w = await session({ ...HAD, containers }, { ...LISTS })
+    w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+    const strict = w.message({ cmd: 'setStrict', on: false }, SETTINGS)
+    assert.deepEqual([...new Set(await during(w, SIX, strict))], ['nowhere'])
+    await w.advance(50)
+    assert.deepEqual(w.store.containers, containers)
+  }
+})
+
+test('an exit chosen for a container on a used number is its own, and the old one is blocked with its exit remembered', LIMIT, async () => {
+  for (const [host, meet] of [[`custom:${SPARE.id}`, SPARE.host], ['tor:tor', '127.0.0.1']]) {
+    const { w } = await reusedIn()
+    const pressed = w.message({ ...changeNew, host }, SETTINGS)
+    assert.ok((await during(w, SIX, pressed)).every(met => ['nowhere', meet].includes(met)), host)
+    assert.deepEqual([await pressed, meets(w, SIX), w.store.containers[SIX].host, w.store.kept[SIX]], [{ ok: true }, meet, host, by({ ask: [], now: 'New', was: [ON_EXIT.host] })])
+    assert.equal(meets(await restarted(w, 'New'), SIX), meet)
+    assert.equal(meets(await restarted(w, 'New', false), SIX), meet)
+    const old = await restarted(w, 'Old')
+    assert.deepEqual([meets(old, SIX), old.store.containers[SIX].host, old.store.kept[SIX].was], ['nowhere', host, [ON_EXIT.host]])
+    // an unlisted one keeps its exit in force, or it would have no row
+    assert.equal(meets(await restarted(w), SIX), meet)
+  }
+})
+
+test('"Allow without an exit" on a used number holds for the container of that name and no other, also after a restart', LIMIT, async () => {
+  const { w: next } = await keptOn()
+  const pressed = next.message(ALLOWED, SETTINGS)
+  assert.deepEqual([...new Set(await during(next, SIX, pressed))], ['nowhere', 'direct'])
+  assert.deepEqual([await pressed, ...stands(next)], [{ ok: true }, 'direct', MARK, by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })])
+  await next.message({ cmd: 'setStrict', on: false }, SETTINGS)
+  assert.equal(meets(next, SIX), 'direct')
+  for (const [name, meet] of /** @type {[string | undefined, string][]} */ ([['New', 'direct'], ['Old', 'nowhere'], ['new', 'nowhere'], [undefined, 'nowhere']])) {
+    for (const byFirefox of [true, false]) assert.equal(meets(await restarted(next, name, byFirefox), SIX), meet, `${name} ${byFirefox}`)
+  }
+  const later = await restarted(next, 'New')
+  assert.deepEqual([await later.message(changeNew, SETTINGS), stands(later)[0], later.store.kept[SIX]], [{ ok: true }, SPARE.host, by({ ask: [], now: 'New', was: [ON_EXIT.host] })])
+  assert.deepEqual([await later.message(takeOffNew, POPUP), ...stands(later)], [{ ok: true }, 'direct', MARK, by({ ask: [], now: 'New', bare: 'yes', was: [ON_SPARE.host, ON_EXIT.host] })])
+})
+
+test('a container made on a number that was allowed without an exit is blocked, and the leave is not lost for the one that had it', LIMIT, async () => {
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })
+  /** @type {Record<string, string>} */
+  const list = { [SIX]: 'New' }
+  const w = await session({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: yes } }, list)
+  assert.deepEqual(stands(w), ['direct', MARK, yes])
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'Bank' } })
+  assert.equal(meets(w, SIX), 'nowhere')
+  await w.advance(50)
+  assert.deepEqual([...stands(w), w.eval('state.removedOn.size')], ['nowhere', MARK, { ...yes, ask: [hashed('Bank')] }, 0])
+  assert.deepEqual([meets(await restarted(w, 'Bank'), SIX), meets(await restarted(w, 'New'), SIX)], ['nowhere', 'direct'])
+})
+
+test('an exit, or the leave to have none, is stored in one write with the record of whose it is', LIMIT, async () => {
+  for (const msg of [changeNew, { ...changeNew, host: 'tor:tor' }, ALLOWED]) {
+    const { w } = await keptOn()
+    const sets = writes(w)
+    await w.message(msg, SETTINGS)
+    await w.advance(50)
+    assert.deepEqual([sets.length, sets[0]?.includes('kept')], [1, true], msg.host)
+    if (msg === ALLOWED) continue
+    await w.message(takeOffNew, SETTINGS)
+    assert.deepEqual([sets.length, sets[1]?.includes('kept')], [2, true], msg.host)
+  }
+})
+
+test('an allowed container that is renamed keeps its answer, and an old one renamed to its name does not get it', LIMIT, async () => {
+  const { w, list } = await keptOn()
+  await w.message(ALLOWED, SETTINGS)
+  await rename(w, list, 'Shop')
+  assert.deepEqual([meets(w, SIX), stands(w)[2]?.now], ['direct', hashed('Shop')])
+  assert.deepEqual([meets(await restarted(w, 'Shop'), SIX), meets(await restarted(w, 'Old'), SIX)], ['direct', 'nowhere'])
+
+  /** @type {[object, string][]} */
+  const answers = [[{ containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] }) } }, 'direct'], [{ containers: { [SIX]: ON_SPARE }, kept: { [SIX]: by({ ask: [], now: 'New', was: [ON_EXIT.host] }) } }, SPARE.host]]
+  for (const [store, meet] of answers) {
+    /** @type {Record<string, string>} */
+    const names = { [SIX]: 'New' }
+    const own = await session({ ...HAD, ...store }, names)
+    await rename(own, names, 'Shop')
+    assert.deepEqual([meets(own, SIX), own.store.kept[SIX].now, meets(await restarted(own, 'Shop'), SIX), meets(await restarted(own, 'New'), SIX)], [meet, hashed('Shop'), meet, 'nowhere'])
+
+    const others = { [SIX]: 'Old' }
+    const old = await session({ ...HAD, ...store }, others)
+    assert.equal(meets(old, SIX), 'nowhere')
+    await rename(old, others, 'New')
+    assert.deepEqual([meets(old, SIX), old.store.kept[SIX].now, meets(await restarted(old, 'New'), SIX)], ['nowhere', null, 'nowhere'])
+
+    // the permission had ended, so a rename can't bring it back
+    const lapsed = { [SIX]: 'New' }
+    const closed = await session({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: [], now: 'New', was: [] }) } }, lapsed)
+    for (const name of ['New', 'Shop']) {
+      await rename(closed, lapsed, name)
+      assert.deepEqual(stands(closed), ['nowhere', MARK, by({ ask: [], now: 'New', was: [] })], name)
+    }
+
+    // a new colour or icon only
+    const same = { [SIX]: 'New' }
+    const painted = await session({ ...HAD, ...store }, same)
+    await rename(painted, same, 'New')
+    assert.deepEqual([meets(painted, SIX), meets(await restarted(painted, 'New'), SIX)], [meet, meet])
+  }
+
+  // by way of a name nobody has chosen for
+  const others = { [SIX]: 'Old' }
+  const old = await session({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: ['Bank'], now: 'New', bare: 'yes', was: [ON_EXIT.host] }) } }, others)
+  for (const name of ['Bank', 'New']) await rename(old, others, name)
+  assert.deepEqual(old.store.kept[SIX], by({ ask: ['New'], now: null, was: [ON_EXIT.host] }))
+
+  // renaming the old one, back on its exit, leaves the other names alone
+  const { w: before } = await reusedIn()
+  const names = { [SIX]: 'Old' }
+  const back = await session(before.store, names)
+  for (const name of ['New', 'Shop']) await rename(back, names, name)
+  assert.deepEqual(stands(back), [EXIT.host, ON_EXIT, by({ ask: ['New'], was: [] })])
+
+  const unlisted = await session(before.store, {})
+  await rename(unlisted, {}, 'Shop')
+  assert.deepEqual(stands(unlisted), [EXIT.host, ON_EXIT, by({ ask: ['New'], was: [] })])
+
+  const asked = await reusedIn()
+  await rename(asked.w, asked.list, 'Shop')
+  assert.deepEqual([asked.w.store.kept[SIX], meets(await restarted(asked.w, 'Shop'), SIX), meets(await restarted(asked.w, 'Old'), SIX)], [by({ ask: ['Shop'], was: [] }), 'nowhere', EXIT.host])
+})
+
+test('a container renamed while its choice is being stored is remembered by its new name', LIMIT, async () => {
+  for (const [msg, meet] of /** @type {[object, string][]} */ ([[changeNew, SPARE.host], [{ ...changeNew, host: 'tor:tor' }, '127.0.0.1'], [ALLOWED, 'direct']])) {
+    const { w, list } = await keptOn()
+    at(w, 'written', () => rename(w, list, 'Shop'))
+    assert.deepEqual(await w.message(msg, SETTINGS), { ok: true })
+    await w.advance(50)
+    assert.deepEqual([stands(w)[2]?.now, stands(w)[2]?.ask, meets(w, SIX)], [hashed('Shop'), [], meet])
+  }
+  // a number with no record yet
+  const list = { [SIX]: 'New' }
+  const w = await session({ ...HAD, containers: { [SIX]: MARK } }, list)
+  at(w, 'written', () => rename(w, list, 'Shop'))
+  assert.deepEqual(await w.message(ALLOWED, SETTINGS), { ok: true })
+  await w.advance(50)
+  assert.deepEqual(stands(w), ['direct', MARK, by({ ask: [], now: 'Shop', bare: 'yes', was: [] })])
+})
+
+test('deleting a new container forgets its name and no other, and takes no exit with it', LIMIT, async () => {
+  const { w, list } = await reusedIn()
+  await drop(w, list)
+  assert.deepEqual([...stands(w), w.store.kept], ['nowhere', ON_EXIT, undefined, {}])
+  assert.equal(meets(await restarted(w, 'Old'), SIX), EXIT.host)
+
+  // two of one name, with a reset in between
+  const twice = await reusedIn()
+  await make(twice.w, twice.list)
+  assert.deepEqual(twice.w.store.kept[SIX].ask, ['New', 'New'].map(name => hashed(name)))
+  await drop(twice.w, twice.list)
+  assert.deepEqual([twice.w.store.kept[SIX].ask, meets(await restarted(twice.w, 'New'), SIX)], [[hashed('New')], 'nowhere'])
+
+  // a full list drops the earliest, and a deletion takes none out
+  const many = await reusedIn(HAD, 'n0')
+  for (let i = 1; i < 9; i++) await make(many.w, many.list, SIX, `n${i}`)
+  await drop(many.w, many.list, SIX, 'n8')
+  assert.deepEqual(many.w.store.kept[SIX].ask, ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8'].map(name => hashed(name)))
+
+  const unknown = await reusedIn()
+  await drop(unknown.w, unknown.list, SIX, 'Else')
+  unknown.w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX } })
+  await unknown.w.advance(50)
+  assert.deepEqual(stands(unknown.w), ['nowhere', ON_EXIT, by({ ask: ['New'], was: [] })])
+})
+
+test('deleting a container that was answered for closes its number, keeps its exit by name, and what comes back there is asked about', LIMIT, async () => {
+  for (const [msg, was] of /** @type {[object, string[]][]} */ ([[changeNew, [ON_SPARE.host, ON_EXIT.host]], [{ ...changeNew, host: 'tor:tor' }, [TOR.host, ON_EXIT.host]], [ALLOWED, [ON_EXIT.host]]])) {
+    for (const reloaded of [false, true]) {
+      const { w, list } = await keptOn()
+      await w.message(msg, SETTINGS)
+      const now = reloaded ? await session(w.store, list, false) : w
+      now.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+      assert.deepEqual([meets(now, SIX), now.eval('torLogins.ids().length')], ['nowhere', 0])
+      delete (/** @type {Record<string, string>} */ (list))[SIX]
+      await now.advance(50)
+      assert.deepEqual(stands(now), ['nowhere', MARK, { ask: [], now: null, was }])
+      for (const name of ['New', 'Old', undefined]) assert.equal(meets(await restarted(now, name), SIX), 'nowhere', name)
+    }
+  }
+  const { w } = await reusedIn()
+  const old = await restarted(w, 'Old')
+  await drop(old, {}, SIX, 'Old')
+  assert.deepEqual(stands(old), ['nowhere', MARK, by({ ask: ['New'], now: null, was: [ON_EXIT.host] })])
+})
+
+test('"Remove exit" on a deleted container\'s row leaves its exit on record, and "Allow" for a new one there does not free the old one', LIMIT, async () => {
+  /** @type {Record<string, string>} */
+  const list = { ...LISTS }
+  const w = await session(HAD, list)
+  assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: SIX, gone: true, name: 'Deleted container', host: ON_EXIT.host }, SETTINGS), { ok: true })
+  await w.advance(50)
+  assert.deepEqual(stands(w), ['nowhere', MARK, { ask: [], now: null, was: [ON_EXIT.host] }])
+  await make(w, list)
+  assert.deepEqual([await w.message(ALLOWED, SETTINGS), meets(w, SIX)], [MADE, 'nowhere'])
+  const next = await restarted(w, 'New')
+  assert.deepEqual([await next.message(ALLOWED, SETTINGS), meets(next, SIX)], [{ ok: true }, 'direct'])
+  for (const from of [w, next]) {
+    const old = await restarted(from, 'Old')
+    assert.deepEqual([meets(old, SIX), old.store.kept[SIX].was], ['nowhere', [ON_EXIT.host]])
+  }
+})
+
+test('a record never opens a number by itself: without a stored entry, without the record, or with one that says something else it is closed', LIMIT, async () => {
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [] })
+  /** @type {[string, any, any, string][]} */
+  const rows = [
+    ['allowed', MARK, yes, 'direct'],
+    ['no entry', undefined, yes, 'nowhere'],
+    ['no entry and no answer', undefined, by({ ask: ['Else'], was: [] }), 'nowhere'],
+    ['no record, as another version leaves it', MARK, undefined, 'nowhere'],
+    ['an exit another version stored', ON_SPARE, yes, SPARE.host],
+    ['a word it does not know', MARK, { ...yes, bare: 'said' }, 'nowhere'],
+    ['no word', MARK, by({ ask: [], now: 'New', was: [] }), 'nowhere'],
+    ['asked about', MARK, { ...yes, ask: [hashed('New')] }, 'nowhere'],
+    ['asked about, with an exit', ON_EXIT, by({ ask: ['New'], now: 'New', was: [] }), 'nowhere'],
+    ['deleted', MARK, { ...yes, now: null }, 'nowhere'],
+    ['another name', MARK, { ...yes, now: hashed('new') }, 'nowhere'],
+    ['another name, with an exit', ON_EXIT, by({ ask: [], now: 'new', was: [] }), 'nowhere']
+  ]
+  for (const [what, entry, record, meet] of rows) {
+    const store = { ...HAD, containers: { [OTHER]: ON_EXIT, ...(entry ? { [SIX]: entry } : {}) }, ...(record ? { kept: { [SIX]: record } } : {}) }
+    const w = await session(store, { [SIX]: 'New' })
+    assert.equal(meets(w, SIX), meet, what)
+    await w.message({ cmd: 'setStrict', on: false }, SETTINGS)
+    assert.deepEqual([meets(w, SIX), w.store.containers], [meet, store.containers], what)
+    if (meet === 'nowhere') assert.deepEqual([await w.message(ALLOWED, SETTINGS), meets(w, SIX), w.store.containers[SIX]], [{ ok: true }, 'direct', MARK], what)
+  }
+  const w = await session({ ...HAD, containers: { [SIX]: MARK, [OTHER]: ON_EXIT }, kept: { [SIX]: yes } }, { [SIX]: 'New' })
+  assert.equal(meets(w, SIX), 'direct')
+  await w.set({ containers: { [OTHER]: ON_EXIT } })
+  await w.advance(50)
+  assert.equal(stands(w)[0], 'nowhere')
+  const odd = world({ ...HAD, kept: { [SIX]: by({ ask: ['New'], was: [] }) } })
+  odd.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 7 }]
+  await odd.advance(50)
+  assert.deepEqual(stands(odd).slice(0, 2), ['nowhere', ON_EXIT])
+})
+
+test('records that are stored as something else match no container, and open nothing', LIMIT, async () => {
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [] })
+  for (const kept of [7, 'x', [yes], null, { [`${SIX}x`]: yes, 'firefox-default': yes }]) {
+    const w = await session({ ...HAD, containers: { [SIX]: MARK, [OTHER]: ON_EXIT }, kept }, { [SIX]: 'New' })
+    assert.deepEqual([meets(w, SIX), meets(w, OTHER), meets(w, 'firefox-default')], ['nowhere', EXIT.host, 'direct'], JSON.stringify(kept))
+  }
+  for (const record of [null, 7, 'x', [], {}, { ...yes, ask: hashed('Else') }, { ...yes, ask: [7] }, { ...yes, was: null }, { ...yes, now: 7 }, { ...yes, now: [hashed('New')] }, { ...yes, now: 'New' }, { ...yes, ask: ['Else'] }, { ...yes, now: hashed('New').slice(1) }, { ...yes, now: hashed('New').toUpperCase() }, { ...yes, bare: true }, { ...yes, was: [7] }, { ask: [], was: [] }, by({ ask: ['New'], was: [7] }),
+    ...['New', hashed('New').slice(1), `${hashed('New')}0`, hashed('New').toUpperCase(), [hashed('New')]].map(x => ({ ask: [x], was: [] }))]) {
+    for (const entry of [MARK, ON_EXIT]) {
+      const w = await session({ ...HAD, containers: { [SIX]: entry }, kept: { [SIX]: record } }, { [SIX]: 'New' })
+      assert.deepEqual([meets(w, SIX), w.store.containers[SIX], w.eval('state.ready')], ['nowhere', entry, true], JSON.stringify(record))
+    }
+  }
+})
+
+test('names are compared as Firefox lists them, whatever is in them', LIMIT, async () => {
+  for (const name of ['\u05E2\u05D1\u05D5\u05D3\u05D4', 'Wo\u202Erk', '__proto__', 'constructor', '', ' New ']) {
+    const { w } = await reusedIn(HAD, name)
+    assert.equal(meets(await restarted(w, name), SIX), 'nowhere', name)
+    const press = { ...ALLOWED, name: fmt.shown(name) }
+    const next = await restarted(w, name)
+    assert.deepEqual([meets(next, SIX), await next.message(press, SETTINGS)], ['nowhere', { ok: true }], name)
+    assert.deepEqual([meets(await restarted(next, name), SIX), meets(await restarted(next, `${name}.`), SIX)], ['direct', 'nowhere'], name)
+  }
+  const long = 'x'.repeat(10_000)
+  const { w } = await reusedIn(HAD, long)
+  assert.equal(meets(await restarted(w, long), SIX), 'nowhere')
+  const next = await restarted(w, long)
+  assert.deepEqual([await next.message({ ...ALLOWED, name: long }, SETTINGS), meets(next, SIX), JSON.stringify(next.store.kept).length < 1000], [{ ok: true }, 'direct', true])
+  for (const [name, meet] of [[long, 'direct'], [long.slice(0, 200), 'nowhere'], [`${long}x`, 'nowhere']]) assert.equal(meets(await restarted(next, name), SIX), meet)
+})
+
+test('a start at which Firefox gives no list keeps used numbers closed until it does, and then judges them once', LIMIT, async () => {
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })
+  /** @type {[any, any, string, string][]} */
+  const rows = [
+    [MARK, yes, 'New', 'direct'],
+    [MARK, yes, 'Old', 'nowhere'],
+    [ON_EXIT, by({ ask: ['New'], was: [] }), 'Old', EXIT.host],
+    [ON_EXIT, by({ ask: ['New'], was: [] }), 'New', 'nowhere'],
+    [ON_SPARE, by({ ask: [], now: 'New', was: [] }), 'New', SPARE.host]
+  ]
+  for (const [entry, record, name, meet] of rows) {
+    for (const how of ['refuses', 'never answers']) {
+      for (const asked of [{ cmd: 'settingsOpened' }, { cmd: 'setStrict', on: false }]) {
+        const label = `${JSON.stringify(record)} ${name} ${how} ${asked.cmd}`
+        const store = { ...HAD, containers: { [SIX]: entry, [OTHER]: ON_EXIT }, kept: { [SIX]: record } }
+        const w = world(store)
+        w.answer = named
+        const refuses = async () => {
+          throw new Error('Contextual identities are currently disabled')
+        }
+        w.ctx.browser.contextualIdentities.query = how === 'refuses' ? refuses : () => new Promise(() => {})
+        w.fire('startup')
+        await w.advance(900)
+        assert.equal(w.eval('state.ready'), how === 'refuses', label)
+        await w.advance(200)
+        assert.deepEqual([w.eval('state.ready'), meets(w, SIX), meets(w, OTHER)], [true, 'nowhere', EXIT.host], label)
+        let looks = 0
+        w.ctx.browser.contextualIdentities.query = async () => {
+          looks++
+          return [{ cookieStoreId: SIX, name }]
+        }
+        await w.message(asked, SETTINGS)
+        await w.advance(50)
+        assert.deepEqual([meets(w, SIX), w.store.containers, w.store.kept[SIX]], [meet, store.containers, record], label)
+        // judged once, a different list changes nothing
+        w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
+        await w.message({ cmd: 'setAllowLocal', on: true }, SETTINGS)
+        await w.advance(50)
+        assert.deepEqual([stands(w)[0], looks > 0], [meet, true], label)
+      }
+    }
+  }
+  const early = world({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: yes } })
+  early.ctx.browser.contextualIdentities.query = async () => null
+  await early.advance(50)
+  early.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
+  assert.deepEqual(await early.message(ALLOWED, SETTINGS), { ok: true })
+  await early.message({ cmd: 'setStrict', on: false }, SETTINGS)
+  assert.equal(stands(early)[0], 'direct')
+
+  // no records, no wait
+  const plain = world(HAD)
+  plain.ctx.browser.contextualIdentities.query = () => new Promise(() => {})
+  await plain.advance(50)
+  assert.equal(plain.eval('state.ready'), true)
+})
+
+test('what Firefox reports while the first list is on its way is not undone by that list', LIMIT, async () => {
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })
+  const store = { ...HAD, containers: { [SIX]: MARK, [OTHER]: ON_EXIT }, kept: { [SIX]: yes } }
+  for (const [event, name, end] of /** @type {[string, string, any][]} */ ([
+    ['identityCreated', 'New', { ...yes, ask: [hashed('New')] }],
+    ['identityRemoved', 'New', { ask: [], now: null, was: [ON_EXIT.host] }],
+    // may be another container renamed to it, so the permission ends
+    ['identityUpdated', 'New', by({ ask: [], now: 'New', was: [ON_EXIT.host] })]
+  ])) {
+    for (const taken of [false, true]) {
+      const w = world(store)
+      w.answer = named
+      if (taken) {
+        w.ctx.browser.contextualIdentities.query = async () => ({})
+        await w.advance(50)
+        assert.equal(w.eval('state.ready'), true)
+      }
+      /** @type {(list: unknown) => void} */
+      let answer = () => {}
+      w.ctx.browser.contextualIdentities.query = () => new Promise((resolve) => {
+        answer = resolve
+      })
+      if (taken) w.message({ cmd: 'settingsOpened' }, SETTINGS)
+      await w.advance(50)
+      w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name } })
+      w.ctx.browser.contextualIdentities.query = async () => []
+      answer([{ cookieStoreId: SIX, name: 'New' }])
+      await w.advance(50)
+      assert.deepEqual([w.eval('state.ready'), ...stands(w)], [true, 'nowhere', MARK, end], `${event} ${taken}`)
+    }
+  }
+  const w = world(store)
+  /** @type {(list: unknown) => void} */
+  let answer = () => {}
+  w.ctx.browser.contextualIdentities.query = () => new Promise((resolve) => {
+    answer = resolve
+  })
+  await w.advance(50)
+  w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'Shop' } })
+  answer([{ cookieStoreId: SIX, name: 'New' }])
+  await w.advance(50)
+  assert.deepEqual(stands(w), ['direct', MARK, { ...yes, now: hashed('Shop') }])
+  const gone = world({ ...HAD, containers: { [SIX]: ON_SPARE }, kept: { [SIX]: by({ ask: [], now: 'New', was: [ON_EXIT.host] }) } })
+  gone.ctx.browser.contextualIdentities.query = async () => null
+  await gone.advance(50)
+  gone.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+  await gone.advance(50)
+  assert.deepEqual(stands(gone), ['nowhere', MARK, { ask: [], now: null, was: [ON_SPARE.host, ON_EXIT.host] }])
+})
+
+test('containers made, deleted or renamed before the first read are taken for what their names say', LIMIT, async () => {
+  const early = async (/** @type {any} */ store, /** @type {[string, string][]} */ events, /** @type {string | undefined} */ name) => {
+    const w = world({ ...HAD, ...store })
+    w.answer = named
+    w.ctx.browser.contextualIdentities.query = async () => name === undefined ? [] : [{ cookieStoreId: SIX, name }]
+    for (const [event, called] of events) w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: called } })
+    await w.advance(50)
+    return w
+  }
+  const made = await early({}, [['identityCreated', 'New']], 'New')
+  assert.deepEqual([...stands(made), made.store.madeOn], ['nowhere', ON_EXIT, by({ ask: ['New'], was: [] }), [SIX]])
+  const brief = await early({}, [['identityCreated', 'New'], ['identityRemoved', 'New']], undefined)
+  assert.deepEqual(stands(brief), ['nowhere', ON_EXIT, undefined])
+  assert.equal(meets(await restarted(brief, 'Old'), SIX), EXIT.host)
+
+  const asked = { kept: { [SIX]: by({ ask: ['New'], was: [] }) } }
+  const gone = await early(asked, [['identityRemoved', 'New']], undefined)
+  assert.deepEqual(stands(gone), ['nowhere', ON_EXIT, undefined])
+  // another name than the new one's, so it was the old one
+  const old = await early(asked, [['identityRemoved', 'Old']], undefined)
+  assert.deepEqual(stands(old), ['nowhere', MARK, by({ ask: ['New'], now: null, was: [ON_EXIT.host] })])
+  const answered = { containers: { [SIX]: ON_SPARE }, kept: { [SIX]: by({ ask: [], now: 'New', was: [ON_EXIT.host] }) } }
+  assert.deepEqual(stands(await early(answered, [['identityRemoved', 'New']], undefined)), ['nowhere', MARK, { ask: [], now: null, was: [ON_SPARE.host, ON_EXIT.host] }])
+  assert.deepEqual(stands(await early(answered, [['identityRemoved', 'Old']], undefined)), ['nowhere', ON_SPARE, answered.kept[SIX]])
+  assert.deepEqual(stands(await early(answered, [['identityRemoved', 'New'], ['identityCreated', 'New']], 'New')), ['nowhere', MARK, by({ ask: ['New'], now: null, was: [ON_SPARE.host, ON_EXIT.host] })])
+  assert.deepEqual(stands(await early({}, [['identityRemoved', 'Old'], ['identityCreated', 'New']], 'New')).slice(0, 2), ['nowhere', MARK])
+  const blocked = { containers: { [SIX]: MARK }, ...asked }
+  assert.deepEqual(stands(await early(blocked, [['identityRemoved', 'Old']], undefined)), ['nowhere', MARK, asked.kept[SIX]])
+  assert.deepEqual(stands(await early({ containers: {}, ...asked }, [['identityCreated', 'Bank']], 'Bank')), ['nowhere', undefined, by({ ask: ['New', 'Bank'], was: [] })])
+  // its old name is unknown, so it may be the new one
+  assert.deepEqual(stands(await early(asked, [['identityUpdated', 'Older']], 'Older')), ['nowhere', ON_EXIT, by({ ask: ['New', 'Older'], was: [] })])
+})
+
+test('a press before the first read is refused on a number that was used before', LIMIT, async () => {
+  const STARTING = { ok: false, code: 'starting', error: fmt.STARTING.text }
+  const yes = by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })
+  for (const [what, store] of /** @type {[string, any][]} */ ([
+    ['a record', { containers: { [SIX]: ON_EXIT }, kept: { [SIX]: yes } }],
+    ['a mark', { containers: { [SIX]: MARK } }],
+    ['noted', { containers: { [SIX]: ON_EXIT }, madeOn: [SIX] }]
+  ])) {
+    for (const msg of [changeNew, { ...changeNew, host: 'tor:tor' }, takeOffNew]) {
+      const w = world({ ...HAD, ...store })
+      w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
+      w.failReads = 1
+      await w.advance(50)
+      assert.deepEqual([w.eval('state.ready'), await w.message(msg, SETTINGS), w.store.containers], [false, STARTING, store.containers], `${what} ${msg.cmd}`)
+    }
+  }
+  for (const [event, containers, msg, out] of /** @type {[string, object, object, object][]} */ ([['identityCreated', { [SIX]: ON_EXIT }, takeOffNew, STARTING], ['identityRemoved', { [SIX]: MARK }, ALLOWED, NOT_THERE]])) {
+    const w = world({ ...HAD, containers })
+    w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
+    w.failReads = 1
+    await w.advance(50)
+    w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+    await w.advance(50)
+    assert.deepEqual([w.eval('state.ready'), await w.message(msg, SETTINGS), w.store.containers], [false, out, containers], event)
+  }
+})
+
+test('a creation that storage did not take still blocks, and is stored once storage takes it', LIMIT, async () => {
+  /** @type {Record<string, string>} */
+  const list = { ...LISTS }
+  const w = await session(HAD, list)
+  const { local } = w.ctx.browser.storage
+  const { set } = local
+  local.set = async () => {
+    throw new Error('disk full')
+  }
+  await make(w, list)
+  assert.deepEqual(stands(w), ['nowhere', ON_EXIT, undefined])
+  for (const msg of [changeNew, { ...changeNew, host: 'tor:tor' }]) {
+    assert.equal(await w.message(msg, SETTINGS).then(() => 'answered', () => 'failed'), 'failed')
+    assert.deepEqual(stands(w), ['nowhere', ON_EXIT, undefined])
+  }
+  const { w: next } = await keptOn()
+  const real = next.ctx.browser.storage.local.set
+  next.ctx.browser.storage.local.set = local.set
+  assert.equal(await next.message(ALLOWED, SETTINGS).then(() => 'answered', () => 'failed'), 'failed')
+  assert.deepEqual(stands(next), ['nowhere', ON_EXIT, by({ ask: ['New'], was: [] })])
+  next.ctx.browser.storage.local.set = real
+  local.set = set
+  await w.advance(6000)
+  assert.deepEqual([...stands(w), w.store.madeOn], ['nowhere', ON_EXIT, by({ ask: ['New'], was: [] }), [SIX]])
+  const old = await session(HAD, { [SIX]: 'Old' })
+  const other = old.ctx.browser.storage.local
+  old.ctx.browser.storage.local = { ...other, set: local.set }
+  assert.equal(meets(old, SIX), EXIT.host)
+})
+
+test('a container that gets a used number while a press there is stored leaves everything as it was, itself noted', LIMIT, async () => {
+  for (const [what, msg] of /** @type {[string, any][]} */ ([['a custom exit', changeNew], ['Tor', { ...changeNew, host: 'tor:tor' }], ['no exit', ALLOWED]])) {
+    for (const when of ['waiting', 'written']) {
+      for (const name of ['Bank', 'New']) {
+        const label = `${what} ${when} ${name}`
+        const { w, list } = await keptOn()
+        const sets = writes(w)
+        at(w, when, () => {
+          list[SIX] = name
+          w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name } })
+        })
+        const pressed = w.message(msg, SETTINGS)
+        const seen = await during(w, SIX, pressed)
+        assert.ok(sets.every(keys => keys.includes('kept')), label)
+        assert.deepEqual([[...new Set(seen)], (await pressed).ok], [['nowhere'], false], label)
+        await w.advance(50)
+        assert.deepEqual(stands(w), ['nowhere', ON_EXIT, by({ ask: ['New', name], was: [] })], label)
+        assert.equal(meets(await restarted(w, 'Old'), SIX), EXIT.host, label)
+      }
+    }
+  }
+  for (const when of ['waiting', 'written']) {
+    const { w, list } = await keptOn()
+    await w.message(changeNew, SETTINGS)
+    at(w, when, () => {
+      list[SIX] = 'Bank'
+      w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'Bank' } })
+    })
+    const pressed = w.message(takeOffNew, SETTINGS)
+    assert.equal((await during(w, SIX, pressed)).includes('direct'), false, when)
+    await w.advance(50)
+    assert.deepEqual([(await pressed).ok, ...stands(w)], [false, 'nowhere', ON_SPARE, by({ ask: ['Bank'], now: 'New', was: [ON_EXIT.host] })], when)
+  }
+})
+
+test('"Remove exit" that finds a new container, or a deletion not yet stored, frees nothing', LIMIT, async () => {
+  // made after Firefox drew up the list it answers with
+  const w = await session(HAD, { [SIX]: 'New' })
+  const { contextualIdentities } = w.ctx.browser
+  at(w, 'waiting', () => {
+    contextualIdentities.query = async () => {
+      w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'Bank' } })
+      return []
+    }
+  })
+  assert.deepEqual([await w.message(takeOffNew, SETTINGS), ...stands(w).slice(0, 2)], [NOT_THERE, 'nowhere', ON_EXIT])
+
+  const late = await session(HAD, { [SIX]: 'New' })
+  const { local } = late.ctx.browser.storage
+  const { set } = local
+  local.set = async () => {
+    throw new Error('disk full')
+  }
+  late.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+  await late.advance(50)
+  local.set = set
+  assert.deepEqual([late.store.containers[SIX], await late.message(takeOffNew, SETTINGS)], [ON_EXIT, { ok: true }])
+  assert.deepEqual(stands(late).slice(0, 2), ['nowhere', MARK])
+})
+
+test('a new container deleted while a press on it is stored leaves the old one its exit', LIMIT, async () => {
+  for (const msg of [changeNew, { ...changeNew, host: 'tor:tor' }, ALLOWED]) {
+    const { w, list } = await keptOn()
+    at(w, 'written', () => {
+      delete (/** @type {Record<string, string>} */ (list))[SIX]
+      w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+    })
+    assert.equal((await w.message(msg, SETTINGS)).ok, false)
+    await w.advance(50)
+    assert.deepEqual([...stands(w), meets(await restarted(w, 'Old'), SIX)], ['nowhere', ON_EXIT, undefined, EXIT.host])
+  }
+})
+
+test('a press on a used number needs Firefox\'s word for who is there', LIMIT, async () => {
+  const CHANGED = { ok: false, code: 'changed', error: fmt.CHANGED }
+  for (const answered of [false, true]) {
+    for (const [msg, sender] of /** @type {[any, object][]} */ ([[changeNew, SETTINGS], [{ ...changeNew, name: undefined }, POPUP], [{ ...changeNew, host: 'tor:tor' }, SETTINGS], [answered ? takeOffNew : ALLOWED, SETTINGS]])) {
+      const { w } = await reusedIn()
+      if (answered) await w.message({ ...changeNew, host: `custom:${EXIT.id}` }, SETTINGS)
+      const before = JSON.stringify(w.store)
+      for (const [query, said] of /** @type {[() => Promise<unknown>, object][]} */ ([
+        [async () => null, NOT_SAID],
+        [async () => [{ cookieStoreId: SIX, name: 'Else' }], CHANGED],
+        [async () => [{ cookieStoreId: SIX, name: 7 }], msg.name ? CHANGED : NOT_SAID]
+      ])) {
+        w.ctx.browser.contextualIdentities.query = query
+        if (said !== CHANGED || msg.name) assert.deepEqual([await w.message(msg, sender), JSON.stringify(w.store)], [said, before], `${answered} ${msg.cmd} ${msg.host}`)
+      }
+      if (msg.cmd !== 'allowBare') assert.deepEqual([await w.message({ ...msg, name: undefined }, POPUP), JSON.stringify(w.store)], [NOT_SAID, before], `${answered} ${msg.cmd} ${msg.host}`)
+    }
+  }
+})
+
+test('"Allow without an exit" is not taken for a container whose name Firefox gives as no text', LIMIT, async () => {
+  const { w } = await reusedIn()
+  w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 7 }]
+  assert.deepEqual([await w.message({ ...ALLOWED, name: '' }, SETTINGS), stands(w)[0]], [NOT_SAID, 'nowhere'])
+})
+
+test('exits a number had are remembered four at most, and the first of them always', LIMIT, async () => {
+  const more = ['c', 'd', 'e', 'f', '1'].map(x => ({ ...EXIT, id: `${x}`.repeat(12), label: x, host: `198.51.100.${parseInt(x, 16)}` }))
+  const { w } = await reusedIn({ ...HAD, customExits: [EXIT, SPARE, ...more] })
+  for (const e of [SPARE, ...more, EXIT, SPARE]) assert.deepEqual(await w.message({ ...changeNew, host: `custom:${e.id}` }, SETTINGS), { ok: true })
+  const { was } = w.store.kept[SIX]
+  assert.deepEqual([was.length, was.at(-1), was[0]], [4, ON_EXIT.host, `custom:${more[4].id}`])
+  assert.doesNotMatch(JSON.stringify(w.store.kept), /203\.0|198\.51|1080/)
+})
+
+test('a reset empties the records and leaves used numbers closed, and saving the assignments keeps both', LIMIT, async () => {
+  const SEVEN = CLOSED
+  const store = { ...HAD, containers: { [SIX]: ON_EXIT, [SEVEN]: MARK, [OTHER]: ON_EXIT }, kept: { [SEVEN]: by({ ask: [], now: 'Free', bare: 'yes', was: [] }) } }
+  for (const cmd of ['saveAssignments', 'resetAssignments']) {
+    /** @type {Record<string, string>} */
+    const list = { ...LISTS, [SEVEN]: 'Free' }
+    const w = await session(store, list)
+    await make(w, list)
+    assert.deepEqual([meets(w, SIX), meets(w, SEVEN)], ['nowhere', 'direct'])
+    await w.set({ containers: 'x' })
+    await w.advance(50)
+    const damaged = JSON.stringify(w.store)
+    await make(w, list, OTHER, 'Late')
+    assert.deepEqual([meets(w, OTHER), JSON.stringify(w.store)], ['nowhere', damaged])
+    assert.deepEqual(await w.message({ cmd }, SETTINGS), { ok: true })
+    await w.advance(50)
+    if (cmd === 'saveAssignments') {
+      assert.deepEqual(w.store.containers, { [OTHER]: ON_EXIT, [SEVEN]: MARK, [SIX]: { ...ON_EXIT } })
+      assert.deepEqual([meets(w, SIX), meets(w, SEVEN), meets(w, OTHER), w.store.kept, w.store.madeOn], ['nowhere', 'direct', 'nowhere', { ...store.kept, [SIX]: by({ ask: ['New'], was: [] }), [OTHER]: by({ ask: ['Late'], was: [] }) }, [SIX, OTHER]])
+      assert.equal(w.store.nameSalt, SALT)
+      assert.equal(meets(await restarted(w, 'Old'), OTHER), EXIT.host)
+      assert.equal(meets(await restarted(w, 'Old'), SIX), EXIT.host)
+    } else {
+      assert.deepEqual([w.store.containers, w.store.kept, w.store.madeOn], [{ [SIX]: MARK, [SEVEN]: MARK, [OTHER]: MARK }, {}, [SIX, OTHER]])
+      assert.equal(w.store.nameSalt, '')
+      assert.deepEqual([meets(w, SIX), meets(w, SEVEN), meets(w, OTHER)], ['nowhere', 'nowhere', 'nowhere'])
+      assert.deepEqual([await w.message(ALLOWED, SETTINGS), meets(w, SIX)], [MADE, 'nowhere'])
+    }
+  }
+  const { w: saved } = await reusedIn()
+  await saved.message(changeNew, SETTINGS)
+  const { kept: records } = JSON.parse(JSON.stringify(saved.store))
+  await saved.set({ containers: 'x', kept: 'x', nameSalt: 'x' })
+  await saved.advance(50)
+  assert.deepEqual(await saved.message({ cmd: 'saveAssignments' }, SETTINGS), { ok: true })
+  assert.deepEqual([saved.store.containers[SIX].host, saved.store.kept, saved.store.nameSalt], [ON_SPARE.host, records, SALT])
+  for (const [cmd, entry] of /** @type {[string, object][]} */ ([['saveAssignments', ON_EXIT], ['resetAssignments', MARK]])) {
+    const again = await restarted((await reusedIn()).w, 'New')
+    await again.set({ containers: 'x' })
+    await again.advance(50)
+    await again.message({ cmd }, SETTINGS)
+    await again.advance(50)
+    assert.deepEqual(stands(again).slice(0, 2), ['nowhere', entry], cmd)
+  }
+
+  // damaged at a start, so nothing is in memory
+  const w = await session({ ...store, containers: 'x', madeOn: [SIX] }, { [SEVEN]: 'Free' })
+  assert.deepEqual(await w.message({ cmd: 'resetAssignments' }, SETTINGS), { ok: true })
+  assert.deepEqual([w.store.containers, w.store.kept, w.store.madeOn, w.store.nameSalt], [{}, {}, [], ''])
+})
+
+test('only Settings is told what a used number had, and no page is told a name or a hash from the record', LIMIT, async () => {
+  const { w, list } = await reusedIn(HAD, 'Kept')
+  w.ctx.browser.contextualIdentities.get = async () => {
+    throw new Error('not listed')
+  }
+  w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }]
+  const settings = async (/** @type {any} */ on) => {
+    const s = await on.message({ cmd: 'getState' }, SETTINGS)
+    return [s.was, s.closed, s.unsaved, s.containers[SIX]]
+  }
+  const others = async (/** @type {any} */ on) => {
+    on.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }]
+    const popup = await on.message({ cmd: 'getState', tabId: 4 }, POPUP)
+    const page = await on.message({ cmd: 'getState' }, { id: 'bulkhead@test', url: `${BASE}blocked/blocked.html`, tab: { id: 4, cookieStoreId: SIX } })
+    assert.deepEqual([popup.was, popup.unsaved, popup.removed, 'was' in page, page.removed], [{}, [], true, false, true])
+    on.eval('names.clear()')
+    for (const s of [popup, page, await on.message({ cmd: 'getState' }, SETTINGS)]) assert.doesNotMatch(JSON.stringify(s), /Kept|[0-9a-f]{32}/)
+    on.tabs = []
+  }
+  assert.deepEqual(await settings(w), [{ [SIX]: ['ssh box'] }, [SIX], [], undefined])
+  await others(w)
+  const next = await session(w.store, list)
+  assert.deepEqual(await settings(next), [{ [SIX]: ['ssh box'] }, [SIX], [], undefined])
+  await others(next)
+  await next.message({ ...ALLOWED, name: 'Kept' }, SETTINGS)
+  assert.deepEqual(await settings(next), [{}, [], [], undefined])
+  const old = await restarted(next, 'Old')
+  assert.deepEqual(await settings(old), [{ [SIX]: ['ssh box'] }, [SIX], [], undefined])
+  assert.deepEqual(await old.message({ cmd: 'customDelete', id: EXIT.id }, SETTINGS).then((/** @type {any} */ o) => o.ok), false)
+  await old.message({ ...changeNew, cookieStoreId: OTHER, name: undefined }, SETTINGS)
+  assert.deepEqual([await old.message({ cmd: 'customDelete', id: EXIT.id }, SETTINGS), (await settings(old))[0]], [{ ok: true }, {}])
+
+  const onTor = await reusedIn({ ...HAD, containers: { [SIX]: TOR } })
+  assert.deepEqual((await settings(onTor.w))[0], { [SIX]: ['Tor, port 9050'] })
+})
+
+test('an exit stored for a used number is in use until the container there has been answered for', LIMIT, async () => {
+  const { w, list } = await reusedIn({ ...HAD, containers: { [SIX]: ON_EXIT } })
+  w.ctx.browser.contextualIdentities.get = async (/** @type {string} */ id) => {
+    if (!list[id]) throw new Error('not listed')
+    return { cookieStoreId: id, name: list[id] }
+  }
+  const remove = async () => (await w.message({ cmd: 'customDelete', id: EXIT.id }, SETTINGS))
+  assert.equal((await remove()).error, 'This exit is kept while New is blocked. Choose another exit for New first.')
+  await w.message(changeNew, SETTINGS)
+  assert.deepEqual(await remove(), { ok: true })
+})
+
+/** @param {any} w */
+const holds = async (w) => {
+  await w.advance(50)
+  return [w.webrtc.value === 'proxy_only', w.prediction.value === false]
+}
+
+test('a number blocked with an exit still kept for it holds WebRTC, and prefetching for Tor, across restarts and until that exit goes', LIMIT, async () => {
+  for (const [had, tor] of /** @type {[any, boolean][]} */ ([[ON_EXIT, false], [TOR, true]])) {
+    const store = { ...HAD, containers: { [SIX]: had } }
+    const { w } = await reusedIn(store)
+    assert.deepEqual(await holds(w), [true, tor], had.host)
+    for (const byFirefox of [false, true]) {
+      const next = await restarted(w, 'New', byFirefox)
+      assert.deepEqual([meets(next, SIX), next.eval('state.removedOn.size'), await holds(next)], ['nowhere', 0, [true, tor]], `${had.host} ${byFirefox}`)
+    }
+
+    const allowed = await restarted(w, 'New')
+    assert.deepEqual([await allowed.message(ALLOWED, SETTINGS), await holds(allowed)], [{ ok: true }, [false, false]], had.host)
+    assert.deepEqual(await holds(await restarted(allowed, 'New')), [false, false], had.host)
+
+    const chosen = await restarted(w, 'New')
+    assert.deepEqual([await chosen.message(changeNew, SETTINGS), await holds(chosen)], [{ ok: true }, [true, false]], had.host)
+    // blocked again once the old one is back
+    assert.deepEqual(await holds(await restarted(chosen, 'Old')), [true, false], had.host)
+
+    const wiped = await restarted(w, 'New')
+    await wiped.set({ containers: 'x' })
+    assert.deepEqual([await wiped.message({ cmd: 'resetAssignments' }, SETTINGS), await holds(wiped)], [{ ok: true }, [false, false]], had.host)
+
+    // the switch has no say over Tor
+    const off = await session({ ...w.store, limitWebRTC: false }, { [SIX]: 'New' })
+    assert.deepEqual([meets(off, SIX), await holds(off)], ['nowhere', [tor, tor]], had.host)
+
+    // deleted unanswered, the exit is still kept, and ends where it is removed
+    /** @type {Record<string, string>} */
+    const list = { [SIX]: 'New' }
+    const dropped = await session(w.store, list)
+    await drop(dropped, list)
+    assert.deepEqual([dropped.store.kept, await holds(dropped)], [{}, [true, tor]], had.host)
+    const row = await restarted(dropped)
+    assert.deepEqual(await holds(row), [true, tor], had.host)
+    assert.deepEqual(await row.message({ cmd: 'unassign', cookieStoreId: SIX, gone: true, name: 'Deleted container', host: had.host }, SETTINGS), { ok: true })
+    assert.deepEqual(await holds(await restarted(row)), [false, false], had.host)
+  }
+  const mark = await session({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: ['New'], now: null, was: [TOR.host] }) } }, { [SIX]: 'New' })
+  assert.deepEqual([meets(mark, SIX), await holds(mark)], ['nowhere', [false, false]])
+})
+
+test('a blocked number with Tor kept for it is named as what locks the switches on', LIMIT, async () => {
+  const next = await restarted((await reusedIn({ ...HAD, containers: { [SIX]: TOR } })).w, 'New')
+  next.ctx.browser.contextualIdentities.get = async (/** @type {string} */ id) => ({ cookieStoreId: id, name: 'New' })
+  const { heldBy, webRTC, prediction } = await next.message({ cmd: 'getHardening' }, SETTINGS)
+  assert.deepEqual([heldBy.names, heldBy.stored, webRTC.on, webRTC.assigned, webRTC.lockedBy.length > 0, prediction.lockedBy.length > 0], [['New'], false, true, true, true, true])
+  assert.equal((await next.message({ cmd: 'setLimitWebRTC', on: false }, SETTINGS)).ok, false)
+  await next.message(changeNew, SETTINGS)
+  assert.deepEqual((await next.message({ cmd: 'getHardening' }, SETTINGS)).heldBy, { names: [], stored: false, gone: false })
+})
+
+test('a container on a used number is blocked also with a thousand numbers closed', LIMIT, async () => {
+  const marks = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`firefox-container-${i + 100}`, MARK]))
+  const { w } = await reusedIn({ ...HAD, containers: { ...marks, [SIX]: ON_EXIT } })
+  assert.deepEqual([...stands(w), w.eval('state.removed.size')], ['nowhere', ON_EXIT, by({ ask: ['New'], was: [] }), 1001])
+  assert.deepEqual([await w.message(changeNew, SETTINGS), meets(w, SIX)], [{ ok: true }, SPARE.host])
+  await drop(w, {})
+  assert.deepEqual([meets(w, SIX), w.store.containers[SIX]], ['nowhere', MARK])
+})
+
+test('a profile where no number changed hands stores no record and no salt', LIMIT, async () => {
+  /** @type {Record<string, string>} */
+  const list = { ...LISTS, [SIX]: 'Old' }
+  const w = await session({ ...HAD, nameSalt: undefined }, list)
+  await make(w, list, CLOSED, 'Fresh')
+  await w.message({ ...changeNew, cookieStoreId: CLOSED, name: 'Fresh' }, SETTINGS)
+  await rename(w, list, 'Older')
+  await w.message({ ...takeOffNew, name: 'Older' }, SETTINGS)
+  await w.message({ ...takeOffNew, cookieStoreId: CLOSED, name: 'Fresh' }, SETTINGS)
+  assert.equal(w.eval('nameSalt'), '')
+  assert.deepEqual([w.store.containers, 'kept' in w.store, 'nameSalt' in w.store, 'madeOn' in w.store, meets(w, SIX)], [{ [OTHER]: ON_EXIT }, false, false, false, 'direct'])
+  const early = world({ ...HAD, containers: { [OTHER]: ON_EXIT } })
+  early.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'Old' } })
+  await early.advance(50)
+  await make(early, {}, SIX, 'New')
+  assert.deepEqual(stands(early), ['nowhere', undefined, undefined])
+  assert.equal(meets(await restarted(early, 'New'), SIX), 'direct')
+})
+
+test('a second container made on a number that is held since a reload is blocked too, also after the next start', LIMIT, async () => {
+  for (const reloaded of [false, true]) {
+    const { w: first, list } = await reusedIn()
+    const w = reloaded ? await session(first.store, list, false) : first
+    await drop(w, list)
+    await make(w, list, SIX, 'Second')
+    assert.deepEqual(stands(w), ['nowhere', ON_EXIT, by({ ask: ['Second'], was: [] })], String(reloaded))
+    for (const byFirefox of [true, false]) assert.equal(meets(await restarted(w, 'Second', byFirefox), SIX), 'nowhere', String(reloaded))
+    assert.equal(meets(await restarted(w, 'Old'), SIX), EXIT.host)
+  }
+})
+
+// a start with no list from Firefox until ff.list is set
+/** @param {object} store @param {'refuses' | 'never answers'} how */
+const listless = async (store, how) => {
+  const w = world({ ...HAD, ...store })
+  /** @type {{ list: Record<string, string> | null }} */
+  const ff = { list: null }
+  w.ctx.browser.contextualIdentities.query = async () => {
+    if (ff.list) return Object.entries(ff.list).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+    if (how === 'refuses') throw new Error('Contextual identities are currently disabled')
+    return new Promise(() => {})
+  }
+  w.fire('startup')
+  await w.advance(1100)
+  assert.deepEqual([w.eval('state.ready'), meets(w, SIX)], [true, 'nowhere'])
+  return { w, ff }
+}
+const CHOSEN = { containers: { [SIX]: ON_SPARE }, kept: { [SIX]: by({ ask: [], now: 'New', was: [ON_EXIT.host] }) } }
+
+test('a used number that waits for Firefox\'s list is judged once the list comes, with nothing opened or pressed', LIMIT, async () => {
+  for (const how of /** @type {const} */ (['refuses', 'never answers'])) {
+    for (const [name, meet] of [['New', SPARE.host], ['Old', 'nowhere']]) {
+      const soon = await listless(CHOSEN, how)
+      soon.ff.list = { [SIX]: name }
+      await soon.w.advance(8000)
+      assert.deepEqual(stands(soon.w), [meet, ON_SPARE, CHOSEN.kept[SIX]], `${how} ${name}`)
+    }
+    // after the last try only the tick asks
+    const late = await listless(CHOSEN, how)
+    let asked = 0
+    const { query } = late.w.ctx.browser.contextualIdentities
+    late.w.ctx.browser.contextualIdentities.query = async () => {
+      asked++
+      return query()
+    }
+    await late.w.advance(3_600_000)
+    assert.ok(asked < 12, String(asked))
+    assert.equal(meets(late.w, SIX), 'nowhere')
+    late.ff.list = { [SIX]: 'New' }
+    late.w.fire('alarm', { name: 'tick' })
+    await late.w.advance(50)
+    assert.equal(stands(late.w)[0], SPARE.host, how)
+    asked = 0
+    late.w.fire('alarm', { name: 'tick' })
+    await late.w.advance(50)
+    assert.equal(asked, 0)
+    const slow = await listless(CHOSEN, 'never answers')
+    slow.w.ctx.browser.contextualIdentities.query = () => {
+      asked++
+      return new Promise(() => {})
+    }
+    await slow.w.advance(6500)
+    for (let i = 0; i < 5; i++) slow.w.fire('alarm', { name: 'tick' })
+    await slow.w.advance(50)
+    // one of them is the toolbar title's own
+    assert.equal(asked, 2)
+  }
+})
+
+test('a change of colour, a rename and a deletion are taken for what they are while a used number waits for the list', LIMIT, async () => {
+  const YES = { containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] }) } }
+  const ASKED = { containers: { [SIX]: ON_EXIT }, kept: { [SIX]: by({ ask: ['New'], was: [] }) } }
+  /** @param {any} store @param {string} event @param {string} name @param {string | undefined} before the name in a list Firefox made up before the event, none if it is made up after */
+  const after = async (store, event, name, before) => {
+    const { w, ff } = await listless(store, 'refuses')
+    /** @type {(list: unknown) => void} */
+    let answer = () => {}
+    if (before) {
+      w.ctx.browser.contextualIdentities.query = () => new Promise((resolve) => {
+        answer = resolve
+      })
+      w.fire('alarm', { name: 'tick' })
+      await w.advance(2500)
+    }
+    w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name } })
+    ff.list = event === 'identityRemoved' ? {} : { [SIX]: name }
+    if (before) answer([{ cookieStoreId: SIX, name: before }])
+    await w.advance(8000)
+    return stands(w)
+  }
+  // a new colour or icon only
+  for (const before of ['New', undefined]) assert.deepEqual(await after(CHOSEN, 'identityUpdated', 'New', before), [SPARE.host, ON_SPARE, CHOSEN.kept[SIX]], before)
+  assert.deepEqual(await after(ASKED, 'identityUpdated', 'New', undefined), ['nowhere', ON_EXIT, ASKED.kept[SIX]])
+  // renamed after the list
+  assert.deepEqual(await after(CHOSEN, 'identityUpdated', 'Shop', 'New'), [SPARE.host, ON_SPARE, { ...CHOSEN.kept[SIX], now: hashed('Shop') }])
+  assert.deepEqual(await after(YES, 'identityUpdated', 'Shop', 'New'), ['direct', MARK, { ...YES.kept[SIX], now: hashed('Shop') }])
+  assert.deepEqual(await after(YES, 'identityUpdated', 'New', 'Old'), ['nowhere', MARK, { ask: [], now: null, was: [ON_EXIT.host] }])
+  assert.deepEqual(await after(ASKED, 'identityUpdated', 'Shop', 'New'), ['nowhere', ON_EXIT, by({ ask: ['Shop'], was: [] })])
+  // renamed before the list, so its old name is unknown
+  assert.deepEqual(await after(YES, 'identityUpdated', 'New', undefined), ['nowhere', MARK, by({ ask: [], now: 'New', was: [ON_EXIT.host] })])
+  assert.deepEqual(await after(CHOSEN, 'identityUpdated', 'Shop', undefined), ['nowhere', ON_SPARE, CHOSEN.kept[SIX]])
+  assert.deepEqual(await after(ASKED, 'identityUpdated', 'Shop', undefined), ['nowhere', ON_EXIT, by({ ask: ['New', 'Shop'], was: [] })])
+  assert.deepEqual(await after(ASKED, 'identityRemoved', 'Old', undefined), ['nowhere', MARK, by({ ask: ['New'], now: null, was: [ON_EXIT.host] })])
+  assert.deepEqual(await after(ASKED, 'identityRemoved', 'New', undefined), ['nowhere', ON_EXIT, undefined])
+
+  const waiting = await listless(YES, 'refuses')
+  waiting.w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+  await waiting.w.advance(50)
+  for (const byFirefox of [true, false]) assert.equal(meets(await restarted(waiting.w, 'New', byFirefox), SIX), 'nowhere')
+
+  // the list is from between two renames
+  for (const [between, record] of /** @type {[string, object][]} */ ([['Shop', by({ ask: ['New', 'Mall'], was: [] })], ['New', by({ ask: ['Mall'], was: [] })]])) {
+    const { w } = await listless(ASKED, 'refuses')
+    /** @type {(list: unknown) => void} */
+    let answer = () => {}
+    w.ctx.browser.contextualIdentities.query = () => new Promise((resolve) => {
+      answer = resolve
+    })
+    w.fire('alarm', { name: 'tick' })
+    await w.advance(2500)
+    for (const name of ['Shop', 'Mall']) w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+    answer([{ cookieStoreId: SIX, name: between }])
+    await w.advance(50)
+    assert.deepEqual(stands(w), ['nowhere', ON_EXIT, record], between)
+  }
+
+  // renames older than the list don't count
+  for (const names of [['New', 'Shop'], ['Shop', 'New', 'Shop']]) {
+    const { w, ff } = await listless(CHOSEN, 'refuses')
+    for (const name of names) w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+    ff.list = { [SIX]: 'Shop' }
+    await w.advance(8000)
+    assert.deepEqual(stands(w), ['nowhere', ON_SPARE, CHOSEN.kept[SIX]], String(names))
+  }
+
+  // may have been the new one, so the exit stays
+  const { w } = await listless(ASKED, 'refuses')
+  for (const event of ['identityUpdated', 'identityRemoved']) w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: 'Shop' } })
+  await w.advance(50)
+  assert.deepEqual(stands(w), ['nowhere', ON_EXIT, ASKED.kept[SIX]])
+})
+
+test('a press on another number before the first read leaves the stored records as they are, and adds its own', LIMIT, async () => {
+  const records = { [SIX]: by({ ask: ['New'], was: [] }) }
+  const w = world({ ...HAD, containers: { [SIX]: ON_EXIT, [CLOSED]: ON_EXIT }, kept: records })
+  w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'New' }]
+  w.failReads = 1
+  await w.advance(50)
+  at(w, 'written', () => {
+    w.failReads = 3
+  })
+  assert.deepEqual(await w.message({ cmd: 'unassign', cookieStoreId: CLOSED, gone: true, name: 'Deleted container', host: ON_EXIT.host }, SETTINGS), { ok: true })
+  assert.deepEqual([w.eval('state.ready'), w.store.kept, w.store.containers[CLOSED]], [false, records, MARK])
+  await w.advance(5000)
+  assert.deepEqual(stands(w), ['nowhere', ON_EXIT, records[SIX]])
+  assert.deepEqual([meets(w, CLOSED), w.store.kept], ['nowhere', { ...records, [CLOSED]: { ask: [], now: null, was: [ON_EXIT.host] } }])
+})
+
+test('after a reset a container made in this session is still not let go without an exit before Firefox starts again', LIMIT, async () => {
+  for (const atStart of [false, true]) {
+    const { w: first, list } = await reusedIn(HAD, 'Old')
+    let w = first
+    if (atStart) w = await session({ ...first.store, containers: 'x' }, list, false)
+    else await w.set({ containers: 'x' })
+    await w.advance(50)
+    assert.deepEqual(await w.message({ cmd: 'resetAssignments' }, SETTINGS), { ok: true })
+    await w.advance(50)
+    assert.deepEqual(w.store.madeOn, [SIX])
+    // damaged at a start, nothing says which numbers were closed
+    if (atStart) continue
+    assert.deepEqual([await w.message({ ...ALLOWED, name: 'Old' }, SETTINGS), meets(w, SIX)], [MADE, 'nowhere'])
+    assert.equal(meets(await restarted(w, 'Old'), SIX), 'nowhere')
+  }
+})
+
+test('nothing on a used number goes direct before Firefox has started again, whatever is pressed on its new container', LIMIT, async () => {
+  for (const name of ['New', 'Old']) {
+    for (const chosen of [false, true]) {
+      const { w: first, list } = await reusedIn(HAD, name)
+      if (chosen) assert.deepEqual(await first.message({ ...changeNew, name }, SETTINGS), { ok: true })
+      let w = first
+      const press = { ...(chosen ? takeOffNew : ALLOWED), name }
+      // the old container's tabs and workers ask under the same id
+      for (const reloaded of [false, true]) {
+        if (reloaded) w = await session(w.store, list, false)
+        const before = JSON.stringify(w.store)
+        const pressed = w.message(press, SETTINGS)
+        assert.deepEqual([[...new Set(await during(w, SIX, pressed))], await pressed, JSON.stringify(w.store)], [[chosen ? SPARE.host : 'nowhere'], MADE, before], `${name} ${chosen} ${reloaded}`)
+        if (chosen) assert.deepEqual(await w.message({ ...press, name: undefined }, POPUP), MADE)
+      }
+
+      const next = await restarted(w, name)
+      assert.deepEqual([await next.message(press, SETTINGS), stands(next)[0]], [{ ok: true }, 'direct'])
+      assert.equal(meets(await restarted(next, name), SIX), 'direct')
+      assert.equal(meets(await restarted(w), SIX), chosen ? SPARE.host : EXIT.host)
+      if (name === 'New') assert.equal(meets(await restarted(w, 'Old'), SIX), chosen ? 'nowhere' : EXIT.host)
+      else if (!chosen) assert.deepEqual(stands(await restarted(w, 'Old')), ['nowhere', ON_EXIT, by({ ask: ['Old'], was: [] })])
+    }
+  }
+})
+
+const UNSALTED = { containers: HAD.containers, customExits: HAD.customExits }
+const YES_NEW = by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] })
+
+test('nothing stored holds a container\'s name, whatever is pressed or reported on a used number, and none stays in memory once it is deleted', LIMIT, async () => {
+  const name = 'Zq hunter2'
+  /** @type {string[]} */
+  const sets = []
+  /** @param {any} w */
+  const watched = (w) => {
+    const { local } = w.ctx.browser.storage
+    const { set } = local
+    local.set = async (/** @type {object} */ items) => {
+      sets.push(JSON.stringify(items))
+      return set(items)
+    }
+    return w
+  }
+  /** @param {any} w @param {string} what */
+  const clean = (w, what) => assert.doesNotMatch(sets.join() + JSON.stringify(w.store), /Zq|hunter2/i, what)
+  /** @param {any} w */
+  const remembered = w => w.eval('JSON.stringify([kept, [...called], [...renames], early, [...names], [...heldExit]])')
+
+  /** @type {Record<string, string>} */
+  const list = { ...LISTS }
+  const first = watched(await session(UNSALTED, list))
+  await make(first, list, SIX, name)
+  clean(first, 'made')
+  await rename(first, list, `${name} 2`)
+  clean(first, 'renamed')
+  assert.deepEqual(await first.message({ ...changeNew, name: `${name} 2` }, SETTINGS), { ok: true })
+  await rename(first, list, name)
+  clean(first, 'an exit chosen, and renamed')
+
+  const next = watched(await session(first.store, list))
+  assert.equal(meets(next, SIX), SPARE.host)
+  assert.deepEqual(await next.message({ ...changeNew, host: 'tor:tor', name }, SETTINGS), { ok: true })
+  assert.deepEqual(await next.message({ ...takeOffNew, name }, SETTINGS), { ok: true })
+  await next.advance(50)
+  assert.equal(meets(next, SIX), 'direct')
+  clean(next, 'moved to Tor, and its exit removed')
+  await make(next, list, SIX, `${name} 3`)
+  clean(next, 'made again')
+  await next.set({ containers: 'x' })
+  await next.advance(50)
+  assert.deepEqual(await next.message({ cmd: 'saveAssignments' }, SETTINGS), { ok: true })
+  await next.advance(50)
+  clean(next, 'saved')
+  next.eval(`names.set('${SIX}', '${name} 3')`)
+  await drop(next, list, SIX, `${name} 3`)
+  clean(next, 'deleted')
+  assert.doesNotMatch(remembered(next), /Zq/)
+  assert.ok(sets.some(s => s.includes(next.store.nameSalt)))
+})
+
+test('the salt is made with the first record, stored in the same write, kept after that, and no two profiles have the same', LIMIT, async () => {
+  const salts = []
+  for (let i = 0; i < 2; i++) {
+    /** @type {Record<string, string>} */
+    const list = { ...LISTS }
+    const w = await session(UNSALTED, list)
+    assert.equal('nameSalt' in w.store, false)
+    /** @type {string[][]} */
+    const sets = []
+    const { local } = w.ctx.browser.storage
+    const { set } = local
+    local.set = async (/** @type {object} */ items) => {
+      sets.push(Object.keys(items))
+      return set(items)
+    }
+    await make(w, list)
+    const { nameSalt } = w.store
+    assert.match(nameSalt, /^[0-9a-f]{32}$/)
+    assert.ok(sets.length > 0 && sets.every(keys => keys.includes('kept') === keys.includes('nameSalt')), JSON.stringify(sets))
+    assert.deepEqual(w.store.kept, { [SIX]: by({ ask: ['New'], was: [] }, nameSalt) })
+    const next = await restarted(w, 'New')
+    /** @type {any[]} */
+    const written = []
+    const { local: later } = next.ctx.browser.storage
+    const { set: put } = later
+    later.set = async (/** @type {object} */ items) => {
+      written.push(JSON.parse(JSON.stringify(items)))
+      return put(items)
+    }
+    await next.message(ALLOWED, SETTINGS)
+    assert.deepEqual(written[0].kept, { [SIX]: by({ ask: [], now: 'New', bare: 'yes', was: [ON_EXIT.host] }, nameSalt) })
+    assert.deepEqual([next.store.nameSalt, next.store.kept[SIX].now], [nameSalt, hashed('New', nameSalt)])
+    for (const [name, meet] of [['New', 'direct'], ['Old', 'nowhere']]) assert.equal(meets(await restarted(next, name), SIX), meet, name)
+    salts.push(nameSalt)
+  }
+  assert.notEqual(salts[0], salts[1])
+})
+
+test('names that differ only in case, in a space at the end or in Unicode form are not taken for each other', LIMIT, async () => {
+  const forms = ['Caf\u00E9', 'caf\u00E9', 'Caf\u00E9 ', ' Caf\u00E9', 'Cafe\u0301', 'Cafe\uD800', 'Cafe\uD801', 'Cafe\uFFFD']
+  for (const allowed of forms) {
+    const w = await session({ ...HAD, containers: { [SIX]: MARK } }, { [SIX]: allowed })
+    assert.deepEqual(await w.message({ ...ALLOWED, name: fmt.shown(allowed) }, SETTINGS), { ok: true })
+    for (const name of forms) assert.equal(meets(await restarted(w, name), SIX), name === allowed ? 'direct' : 'nowhere', JSON.stringify([allowed, name]))
+  }
+})
+
+test('without the salt they were made with, records match no container: their numbers are blocked and nothing is opened', LIMIT, async () => {
+  /** @type {[object, any][]} */
+  const rows = [[MARK, YES_NEW], [ON_SPARE, by({ ask: [], now: 'New', was: [ON_EXIT.host] })], [ON_EXIT, by({ ask: ['New'], was: [] })]]
+  for (const salt of [undefined, null, '', 7, 'x', {}, [SALT], 'zz'.repeat(16), SALT.slice(1), `${SALT}0`, SALT.toUpperCase()]) {
+    for (const [entry, record] of rows) {
+      for (const name of ['New', 'Old']) {
+        const what = JSON.stringify([salt, record, name])
+        const store = { ...UNSALTED, containers: { [SIX]: entry, [OTHER]: ON_EXIT }, kept: { [SIX]: record }, ...(salt === undefined ? {} : { nameSalt: salt }) }
+        const w = await session(store, { ...LISTS, [SIX]: name })
+        assert.deepEqual([meets(w, SIX), meets(w, OTHER), w.eval('state.ready'), w.store], ['nowhere', EXIT.host, true, store], what)
+      }
+    }
+  }
+  // a valid salt, but not the one the records were made with
+  for (const [entry, record] of rows) {
+    const w = await session({ ...HAD, containers: { [SIX]: entry }, kept: { [SIX]: record }, nameSalt: '0f'.repeat(16) }, { [SIX]: 'New' })
+    assert.equal(meets(w, SIX), entry === ON_EXIT ? EXIT.host : 'nowhere')
+  }
+
+  // records from the lost salt must not count under the new one
+  const SEVEN = CLOSED
+  const w = await session({ ...UNSALTED, containers: { [SIX]: MARK, [SEVEN]: ON_EXIT }, kept: { [SIX]: YES_NEW, [SEVEN]: by({ ask: ['Asked'], was: [SPARE.id] }) } }, { [SIX]: 'New', [SEVEN]: 'Asked' })
+  assert.deepEqual([await w.message(ALLOWED, SETTINGS), meets(w, SIX), meets(w, SEVEN)], [{ ok: true }, 'direct', 'nowhere'])
+  const { nameSalt, kept: records } = w.store
+  assert.match(nameSalt, /^[0-9a-f]{32}$/)
+  assert.deepEqual(records, { [SIX]: by({ ...YES_NEW, ask: [], now: 'New' }, nameSalt), [SEVEN]: { ask: [], now: null, was: [SPARE.id] } })
+  for (const name of ['Asked', 'Old']) {
+    const next = await session(w.store, { [SIX]: 'New', [SEVEN]: name })
+    assert.deepEqual([meets(next, SIX), meets(next, SEVEN)], ['direct', 'nowhere'], name)
+  }
+})
+
+test('a choice is refused while the salt cannot be stored, and nothing of it is', LIMIT, async () => {
+  for (const [msg, meet] of /** @type {[any, string][]} */ ([[ALLOWED, 'direct'], [changeNew, SPARE.host], [{ ...changeNew, host: 'tor:tor' }, '127.0.0.1']])) {
+    const w = await session({ ...UNSALTED, containers: { [SIX]: MARK } }, { [SIX]: 'New' })
+    const { local } = w.ctx.browser.storage
+    const { set } = local
+    local.set = async (/** @type {object} */ items) => {
+      if ('nameSalt' in items) throw new Error('disk full')
+      return set(items)
+    }
+    const before = JSON.stringify(w.store)
+    assert.equal(await w.message(msg, SETTINGS).then(() => 'answered', () => 'failed'), 'failed', JSON.stringify(msg))
+    await w.advance(50)
+    assert.deepEqual([meets(w, SIX), JSON.stringify(w.store)], ['nowhere', before], msg.host)
+    local.set = set
+    assert.deepEqual([await w.message(msg, SETTINGS), meets(w, SIX), meets(await restarted(w, 'New'), SIX), meets(await restarted(w, 'Old'), SIX)], [{ ok: true }, meet, meet, 'nowhere'], msg.host)
+  }
+})
+
+test('a reset ends the salt with the records, and the next record has another', LIMIT, async () => {
+  const { w, list } = await reusedIn()
+  await w.set({ containers: 'x' })
+  await w.advance(50)
+  assert.deepEqual(await w.message({ cmd: 'resetAssignments' }, SETTINGS), { ok: true })
+  assert.deepEqual([w.store.kept, w.store.nameSalt], [{}, ''])
+  await make(w, list, SIX, 'Next')
+  assert.match(w.store.nameSalt, /^[0-9a-f]{32}$/)
+  assert.notEqual(w.store.nameSalt, SALT)
+  assert.deepEqual(w.store.kept, { [SIX]: by({ ask: ['Next'], was: [] }, w.store.nameSalt) })
+})
+
+test('a choice made before the first read leaves the stored salt in use, and the records made with it count', LIMIT, async () => {
+  for (const host of [`custom:${SPARE.id}`, 'tor:tor']) {
+    /** @type {Record<string, string>} */
+    const list = { [SIX]: 'New' }
+    const w = world({ ...HAD, containers: { [SIX]: ON_SPARE }, kept: { [SIX]: by({ ask: [], now: 'New', was: [] }) } })
+    w.answer = named
+    w.ctx.browser.contextualIdentities.query = async () => Object.entries(list).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+    w.failReads = 1
+    await w.advance(50)
+    // fails the removal's own read, so the press is the first to see the salt
+    w.failReads = 1
+    w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: CLOSED, name: 'Gone' } })
+    await w.advance(50)
+    list[CLOSED] = 'Back'
+    at(w, 'written', () => {
+      w.failReads = 3
+    })
+    assert.deepEqual(await w.message({ ...changeNew, host, cookieStoreId: CLOSED, name: 'Back' }, SETTINGS), { ok: true })
+    assert.deepEqual([w.eval('listTaken'), w.eval(`kept['${CLOSED}'].now`)], [false, hashed('Back')])
+    await w.advance(5000)
+    assert.deepEqual([w.eval('listTaken'), w.store.nameSalt, w.store.kept[SIX]], [true, SALT, by({ ask: [], now: 'New', was: [] })])
+    for (const [name, meet] of [['New', SPARE.host], ['Old', 'nowhere']]) assert.equal(meets(await session(w.store, { [SIX]: name }), SIX), meet, name)
+  }
+})
+
+test('every button on the row and in the popup is live exactly where the background takes the press', LIMIT, async () => {
+  const DIRECT = { ...TUNNEL, provider: 'mullvad' }
+  const MULLVAD = { ...RELAY, provider: 'mullvad' }
+  const own = `custom:${SPARE.id}`
+  /** @type {[string, any, (string | null)[], { choose: boolean, remove: boolean, allow: boolean }][]} */
+  const states = []
+  for (const had of [ON_EXIT, TOR, DIRECT, MULLVAD, MARK]) {
+    states.push(
+      ['made', had, [], { choose: true, remove: false, allow: false }],
+      ['made, reloaded', had, ['reload'], { choose: true, remove: false, allow: false }],
+      ['restarted', had, ['restart'], { choose: true, remove: false, allow: true }]
+    )
+  }
+  for (const chosen of [own, 'tor:tor', 'mullvad-direct']) {
+    states.push(
+      [`${chosen} chosen`, ON_EXIT, [chosen], { choose: true, remove: false, allow: false }],
+      [`${chosen} chosen, reloaded`, MARK, [chosen, 'reload'], { choose: true, remove: false, allow: false }],
+      [`${chosen} chosen, restarted`, ON_EXIT, [chosen, 'restart'], { choose: true, remove: true, allow: false }],
+      [`${chosen} chosen, then not listed`, ON_EXIT, [chosen, 'unlisted'], { choose: false, remove: true, allow: false }]
+    )
+  }
+  states.push(
+    ['allowed', ON_EXIT, ['restart', 'allow'], { choose: true, remove: false, allow: false }],
+    ['the old one back', ON_EXIT, ['old'], { choose: true, remove: true, allow: false }],
+    ['the old one back after a choice', ON_EXIT, [own, 'old'], { choose: true, remove: false, allow: true }],
+    ['not listed since a start', ON_EXIT, ['restart', 'unlisted', 'reload'], { choose: false, remove: true, allow: false }]
+  )
+  for (const [what, had, steps, expected] of states) {
+    const at = `${had.host || 'mark'}: ${what}`
+    const build = async () => {
+      /** @type {Record<string, string>} */
+      const list = { ...LISTS }
+      let w = await session({ ...HAD, containers: { [SIX]: had, [OTHER]: ON_EXIT } }, list)
+      await make(w, list)
+      for (const step of steps) {
+        if (step === 'reload' || step === 'restart') w = await session(w.store, list, step === 'restart')
+        else if (step === 'old') w = await session(w.store, Object.assign(list, { [SIX]: 'Old' }))
+        else if (step === 'unlisted') delete list[SIX]
+        else if (step === 'allow') assert.deepEqual(await w.message(ALLOWED, SETTINGS), { ok: true }, at)
+        else assert.deepEqual(await w.message({ ...changeNew, host: step }, SETTINGS), { ok: true }, at)
+        await w.advance(50)
+      }
+      w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }]
+      return { w, list }
+    }
+    for (const sender of [SETTINGS, POPUP]) {
+      const { w, list } = await build()
+      const st = await w.message({ cmd: 'getState', tabId: sender === POPUP ? 4 : undefined }, sender)
+      const c = st.containers[SIX]
+      const gone = !(SIX in list)
+      const held = !gone && (sender === POPUP ? st.removed : st.closed.includes(SIX))
+      const offers = fmt.rowOffers({ set: Boolean(c), held, gone, made: st.made.includes(SIX) })
+      assert.deepEqual(offers, expected, at)
+      const name = gone ? fmt.GONE.name : list[SIX]
+      const other = c && c.host === own ? ON_EXIT.host : own
+      for (const [press, msg] of /** @type {['choose' | 'remove' | 'allow', object][]} */ ([
+        ['choose', { cmd: 'assign', cookieStoreId: SIX, host: other, name }],
+        ['remove', { cmd: 'unassign', cookieStoreId: SIX, gone, name, host: c && c.host }],
+        ['allow', { cmd: 'allowBare', cookieStoreId: SIX, name }]
+      ])) {
+        if (press === 'allow' && sender === POPUP) continue
+        const { w: on } = await build()
+        const before = JSON.stringify([on.store.containers, on.store.kept, meets(on, SIX)])
+        const out = await on.message(msg, sender)
+        await on.advance(50)
+        const after = JSON.stringify([on.store.containers, on.store.kept, meets(on, SIX)])
+        assert.deepEqual([out.ok && after !== before, after === before], [offers[press], !offers[press]], `${at}: ${press} ${JSON.stringify(out)}`)
+      }
+    }
+  }
+})
+
+test('"Allow without an exit" is refused and taken alike with "Do not show again" ticked and not', LIMIT, async () => {
+  for (const cookieNoteOff of [false, true]) {
+    const { w } = await reusedIn({ ...HAD, cookieNoteOff })
+    const out = await w.message(ALLOWED, SETTINGS)
+    assert.deepEqual([out, fmt.failed('allow', out), meets(w, SIX)], [MADE, fmt.MADE.refusal, 'nowhere'], String(cookieNoteOff))
+    const next = await restarted(w, 'New')
+    assert.equal((await next.message({ cmd: 'getState' }, SETTINGS)).cookieNoteOff, cookieNoteOff)
+    assert.deepEqual([(await next.message({ ...ALLOWED, name: 'Old' }, SETTINGS)).code, meets(next, SIX)], ['changed', 'nowhere'])
+    // only Settings has the button
+    assert.deepEqual([(await next.message(ALLOWED, POPUP)).ok, meets(next, SIX)], [false, 'nowhere'])
+    assert.deepEqual([await next.message(ALLOWED, SETTINGS), meets(next, SIX)], [{ ok: true }, 'direct'])
+  }
 })

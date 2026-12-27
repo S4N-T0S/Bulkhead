@@ -313,25 +313,42 @@ Nothing is preselected for a custom exit. These are the choices:
   number out again: after Container Tabs was switched off, or after the file
   that lists the containers went missing, could not be read or was replaced
   by an older copy. A new container can then get the number of an old one.
-  If the number still has an exit stored, the new container uses that exit
-  and not your ordinary connection, whether or not Bulkhead was running at
-  the time. One created while Bulkhead is running starts on new Tor
-  circuits. Firefox's four default containers get their numbers back after
-  every such reset, so they keep their exits. Look over the table in
-  Settings afterwards.
-- **An exit on a used number can't be changed right away.** When Bulkhead
-  sees Firefox make a container on a number that has an exit stored, you
-  can't change or remove that exit until Firefox restarts. This protects the
-  old container if Firefox had only lost its list for a while. The restart
-  counts only if Bulkhead was installed and switched on before it. If
-  Firefox is set to never remember history, no restart counts, and the exit
-  stays as it is until you turn that setting off.
+  When Bulkhead sees that, it blocks the new container until you choose an
+  exit for it or allow it without one, and keeps the old exit stored. If
+  Firefox only lost its list for a while and lists the old container again,
+  that one is back on its own exit. If you had already chosen for the new
+  one, the old one is blocked until you choose for it too. Firefox's four
+  default containers get their numbers back after every such reset, so they
+  keep their exits. Look over the table in Settings afterwards.
+- **A new container on a used number needs an exit at first.** Until Firefox
+  restarts, you can give it an exit and change that exit, but you can't
+  remove the exit or allow the container without one. A page of the old
+  container may still be running, and would use your ordinary connection
+  too. The restart counts only if Bulkhead was installed and switched on
+  before it. If Firefox is set to never remember history, no restart counts,
+  so give the container an exit, or delete it and make another.
+- **Your choice on a used number goes by the container's name.** To
+  recognise a container again, Bulkhead stores a scrambled mark of its name
+  and not the name. Two containers with the same name look alike to it, so
+  your choice for one can apply to the other. If you allowed one without an
+  exit and an older copy of Firefox's file brings the other back, that one
+  uses your ordinary connection. If you rename such a container while
+  Bulkhead is off, it is blocked until you choose again, or uses the old
+  one's exit if you hadn't chosen for it yet. Bulkhead keeps the marks of
+  the last eight containers you haven't chosen for on one number. One from
+  before those uses the old exit if it comes back.
+- **A used number while Firefox gives no list.** If Firefox doesn't give
+  Bulkhead its list of containers as it starts, containers with a used
+  number stay blocked until it does. While Firefox doesn't list a container
+  with that number, tabs still open in it use the exit stored for it, if
+  there is one.
 - **A used number Bulkhead didn't see.** Bulkhead can't see a container that
   was made while it was off or before it had started, for example by another
-  extension as Firefox starts. The old container isn't protected then.
-  Removing the new one's exit can leave the old one on your ordinary
-  connection, and changing it changes the old one's too. Deleting the new
-  one can cost the old one its exit, and Bulkhead blocks it.
+  extension as Firefox starts. That one uses the old one's exit and not your
+  ordinary connection, and the old container isn't protected. Removing the
+  new one's exit can leave the old one on your ordinary connection, and
+  changing it changes the old one's too. Deleting the new one can cost the
+  old one its exit, and Bulkhead blocks it.
 - **Tabs left open in a deleted container.** If the container had an exit
   and Bulkhead was running when it was deleted, its tabs are blocked, also
   after a restart, so close them. WebRTC leaks stay blocked as they were
@@ -341,12 +358,13 @@ Nothing is preselected for a custom exit. These are the choices:
   WebRTC and prefetching, but tabs left open then use your ordinary
   connection. So do tabs of a deleted container that had no exit.
 - **Deleted containers that still have an exit.** A container deleted while
-  Bulkhead was off keeps its exit, and so does one that Bulkhead saw get a
-  used number. Settings lists it as "Deleted container". Its tabs use that
-  exit until you remove it there, and are blocked afterwards. For the one on
-  a used number, that takes a restart of Firefox first. The hold on WebRTC,
-  and on prefetching if it was on Tor, lasts until Bulkhead or Firefox
-  restarts after you remove the exit.
+  Bulkhead was off keeps its exit. Settings lists it as "Deleted container".
+  Its tabs use that exit until you remove it there, and are blocked
+  afterwards. The hold on WebRTC, and on prefetching if it was on Tor, lasts
+  until Bulkhead or Firefox restarts after you remove the exit. A container
+  that was blocked because its number was used before stays blocked when you
+  delete it. The old exit stays stored, and tabs still open in the container
+  use it after a restart.
 - **A new container on a blocked number.** If a new container gets the
   number of a deleted one that is blocked, it is blocked too, until you
   choose an exit for it in Settings or allow it without one. If Bulkhead saw

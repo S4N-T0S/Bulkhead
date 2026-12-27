@@ -498,6 +498,8 @@
   /** @param {KillswitchState} state @returns {{ any: boolean, tor: boolean }} */
   function removedHold (state) {
     const had = state.removedOn instanceof Map ? [...state.removedOn.values()] : []
+    // a blocked number's stored exit counts like one in force
+    if (state.heldExit) for (const c of state.heldExit.values()) had.push(c.provider === 'tor' ? 'tor' : 'exit')
     return { any: had.length > 0, tor: had.some(on => on !== 'exit') }
   }
 

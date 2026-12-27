@@ -183,7 +183,7 @@
   const CHANGED = 'Nothing was changed. Firefox now lists a container with another name here.'
   const MADE = {
     refusal: 'Nothing was changed. Firefox has given out this container\'s number more than once. Restart Firefox, then try again.',
-    line: 'Firefox has given out this container\'s number more than once, so this exit cannot be changed or removed until Firefox restarts.'
+    line: 'Firefox has given out this container\'s number more than once, so this exit cannot be removed until Firefox restarts.'
   }
   const OTHER_EXIT = 'Nothing was changed. Another exit is set here now.'
   const UNSAVED = 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.'
@@ -915,11 +915,23 @@
   const HELD = {
     pill: 'Blocked: no exit chosen',
     badge: 'Blocked: no exit chosen. Choose one in Settings.',
-    line: 'Bulkhead cannot tell this container from a deleted one that had an exit. It stays blocked until you choose.',
-    popup: 'Bulkhead cannot tell this container from a deleted one that had an exit, so it is blocked until you choose in Settings.',
+    line: 'Bulkhead cannot tell this container from an earlier one that had an exit. It stays blocked until you choose.',
+    popup: 'Bulkhead cannot tell this container from an earlier one that had an exit, so it is blocked until you choose in Settings.',
     restart: 'To allow it without an exit, restart Firefox first.',
     allow: 'Allow without an exit',
     keep: 'Keep blocked'
+  }
+
+  /** @param {string[]} was labels of the exits the number had @returns {string} */
+  function heldWords (was) {
+    if (!was.length) return HELD.line
+    return `Bulkhead cannot tell this container from ${was.length > 1 ? 'earlier ones' : 'an earlier one'} that used ${nameList(was.map(shown))}. It stays blocked until you choose.`
+  }
+
+  // the presses the background takes for a container
+  /** @param {{ set: boolean, held: boolean, gone: boolean, made: boolean }} x @returns {{ choose: boolean, remove: boolean, allow: boolean }} */
+  function rowOffers (x) {
+    return { choose: !x.gone, remove: x.set && (x.gone || !x.made), allow: x.held && !x.made }
   }
 
   /** @param {string} name @returns {{ group: string, name: string, text: string, go: string, stay: string }} */
@@ -927,7 +939,7 @@
     return {
       group: `Allow ${name} without an exit?`,
       name: `Allow ${name} without an exit`,
-      text: `Without an exit, ${name} uses ${ORDINARY}. A tab restored from the deleted container would use it too.`,
+      text: `Without an exit, ${name} uses ${ORDINARY}. So does any tab restored from the earlier container, and a site you opened there may recognise the same session if its cookies are still there.`,
       go: HELD.allow,
       stay: HELD.keep
     }
@@ -1066,7 +1078,7 @@
     'tor-webrtc': 'Switch off whatever else controls WebRTC in Firefox, most likely another extension. This page then loads by itself. Tor cannot carry calls, so a call from this container would show your real or VPN address, and Bulkhead blocks the container until it can keep WebRTC to proxies again.',
     'tor-prefetch': 'Switch off whatever keeps prefetching on in Firefox, most likely another extension. This page then loads by itself. With prefetching on, Firefox can look up the name of a link outside Tor, so Bulkhead blocks this container until prefetching is off again.',
     'container-gone': 'Close this tab. This container was deleted, so Bulkhead blocks the tabs that are still open in it.',
-    'container-held': 'Open Settings and choose what this container uses. Bulkhead cannot tell it from a deleted one that had an exit, so it is blocked until you choose.',
+    'container-held': 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that had an exit, so it is blocked until you choose.',
     'container-freed': 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.',
     'error': 'Press Re-check and retry. Something went wrong inside Bulkhead, so it blocked the request rather than let it through. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
   })
@@ -1251,6 +1263,12 @@
     return `${said} Move ${nameList(names)} to another exit first, and remove ${theirs} in the table above.`
   }
 
+  /** @param {string[]} names of blocked containers @param {'exit' | 'port' | 'tor'} what @returns {string} */
+  function storedWords (names, what) {
+    const many = names.length > 1
+    return `${what === 'exit' ? 'This exit' : what === 'port' ? 'This Tor' : 'Tor'} is kept while ${nameList(names)} ${many ? 'are' : 'is'} blocked. Choose another exit for ${many ? 'each of them' : names[0]} first.`
+  }
+
   // Who else is on a host, by name. An id the badge cache has not named yet
   // was assigned moments ago, not deleted.
   /** @param {Map<string, string[]>} assigned @param {Record<string, string>} names @returns {Record<string, string[]>} */
@@ -1258,7 +1276,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

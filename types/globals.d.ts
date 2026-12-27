@@ -123,6 +123,18 @@ interface Issued {
   used?: boolean
 }
 
+/** Kept for a container number that was used before */
+interface KeptRecord {
+  /** Name hashes of containers made on it that nobody chose for */
+  ask: string[]
+  /** Name hash of the container the choice was for. null once it is gone, absent before any choice */
+  now?: string | null
+  /** Allowed without an exit */
+  bare?: 'yes'
+  /** Hosts of its earlier exits, the oldest last */
+  was: string[]
+}
+
 interface KillswitchState {
   ready: boolean
   hydrateError?: string
@@ -143,6 +155,8 @@ interface KillswitchState {
   removed?: Set<string>
   /** What each of those had: 'tor', 'exit' for any other, 'unread' where nobody could say. One that had no exit is not here */
   removedOn?: Map<string, string>
+  /** Exits still stored for blocked container ids */
+  heldExit?: Map<string, ContainerConfig>
   /** The background page's own address, which its requests carry as origin and document */
   self: string
   /** Token to what it was issued for. Read by the router and the gate alike */
@@ -287,6 +301,14 @@ declare var providers: {
   readContainer(raw: unknown): ContainerConfig | undefined
   goneMark(): { provider: '', gone: true }
   isGone(raw: unknown): boolean
+  keptRecord(raw: unknown): KeptRecord
+  ASKED_KEPT: number
+  sha256(data: Uint8Array): string
+  readSalt(raw: unknown): string
+  nameHash(salt: string, name: string): string
+  alsoAsked(ask: string[], hash: string): string[]
+  usedBefore(was: string[], host: unknown): string[]
+  judgeRecord(r: KeptRecord, entry: unknown, hash: string | null | undefined): 'shut' | 'stored' | 'open'
   assignments(raw: unknown): Record<string, unknown> | undefined
   records(list: unknown): Record<string, unknown>[]
   strings(list: unknown): string[]
@@ -369,6 +391,9 @@ declare var fmt: {
   STRIPS: { doh: string, setup: string, webrtc: string }
   GONE: { name: string, pill: string, badge: string, stopTip: string, text: string }
   HELD: { pill: string, badge: string, line: string, popup: string, restart: string, allow: string, keep: string }
+  heldWords(was: string[]): string
+  storedWords(names: string[], what: 'exit' | 'port' | 'tor'): string
+  rowOffers(x: { set: boolean, held: boolean, gone: boolean, made: boolean }): { choose: boolean, remove: boolean, allow: boolean }
   allowWords(name: string): { group: string, name: string, text: string, go: string, stay: string }
   goneName(id: string, listed: boolean): string
   tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean, closed?: unknown): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean, held?: boolean }[]
@@ -655,8 +680,10 @@ interface StateSnapshot {
   removed: boolean
   /** Every closed id. Empty in the popup */
   closed: string[]
-  /** Ids given to a new container while they had an exit or were closed. Empty in the popup */
+  /** Ids given to a new container while they had an exit or were closed. The popup only gets its own tab's */
   made: string[]
+  /** Per closed number with a record, labels of the exits it had. Settings only */
+  was: Record<string, string[]>
   /** Closed ids with no mark in storage. The popup only gets its own tab's */
   unsaved: string[]
   torNoticeDone: boolean

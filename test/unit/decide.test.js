@@ -1541,6 +1541,13 @@ test('what a removed container had goes on holding WebRTC and Link Preview while
   const many = new Map(Array.from({ length: 50 }, (_, i) => [`firefox-container-${i + 10}`, 'exit']))
   assert.deepEqual(removedHold(st({ removedOn: many })), { any: true, tor: false })
   assert.deepEqual(removedHold(st({ removedOn: new Map([...many, [GONE, 'tor']]) })), { any: true, tor: true })
+  // an exit still kept for a blocked number holds as one in force does
+  for (const [c, tor] of /** @type {[any, boolean][]} */ ([[{ provider: 'custom' }, false], [{ provider: 'tor' }, true]])) {
+    for (const removedOn of [new Map(), undefined]) {
+      const s = st({ containers: {}, removedOn, heldExit: new Map([[GONE, c]]) })
+      assert.deepEqual([removedHold(s), limitsWebRTC(s), limitsWebRTC({ ...s, limitWebRTC: false }), refusesPreview(s, preview)], [{ any: true, tor }, true, tor, true])
+    }
+  }
   assert.equal(limitsWebRTC(left('tor', { ready: false })), null)
   assert.equal(refusesPreview(left('exit', { ready: false }), preview), true)
   for (const removedOn of [undefined, null, new Map(), [[GONE, 'tor']], { [GONE]: 'tor' }, new Set([GONE]), 'tor']) {

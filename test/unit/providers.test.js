@@ -1,8 +1,9 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
+const { createHash } = require('node:crypto')
 const providers = require('../../src/providers.js')
-const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isGone, goneMark, CHECKERS, CHECKS_FOR } = providers
+const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isGone, goneMark, CHECKERS, CHECKS_FOR, sha256, nameHash } = providers
 const { usableProxy, opensWith, startingHealth, exitState } = require('../../src/decide.js')
 
 const RELAY = { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
@@ -1574,4 +1575,27 @@ test('the mark left for a container deleted with an exit is known by its flag, a
   const read = /** @type {any} */ (readContainer(goneMark()))
   assert.equal(usableProxy(read), false)
   assert.equal(exitState({ ...read, health: 'up' }).open, false)
+})
+
+test('a name is hashed with SHA-256 over the salt and its UTF-8 bytes', () => {
+  const bytes = (/** @type {string} */ text) => new Uint8Array(Buffer.from(text, 'utf8'))
+  // FIPS 180-4 and NIST's examples
+  for (const [text, digest] of [
+    ['', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+    ['abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+    ['abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1'],
+    ['a'.repeat(1_000_000), 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0']
+  ]) assert.equal(sha256(bytes(text)), digest, text.slice(0, 60))
+  // padding differs by length
+  for (let n = 0; n < 200; n++) {
+    const data = Uint8Array.from({ length: n }, (_, i) => (i * 37 + n) & 255)
+    assert.equal(sha256(data), createHash('sha256').update(data).digest('hex'), String(n))
+  }
+  const salt = '00ff10a55a3c7e81900b0c0d0e0f1f2e'
+  for (const name of ['', 'Work', 'Caf\u00E9', '\u05E2\u05D1\u05D5\u05D3\u05D4', '\u4ED5\u4E8B', '\u{1F9E6} socks', '\u0000', '\u007F\u0080\u07FF\u0800\uFFFF\u{10000}\u{10FFFF}', '\u4ED5x'.repeat(3000)]) {
+    assert.equal(nameHash(salt, name), createHash('sha256').update(Buffer.from(salt, 'hex')).update(name, 'utf8').digest('hex'), name.slice(0, 20))
+  }
+  // lone surrogates have no UTF-8 of their own
+  assert.equal(new Set(['\uD800', '\uD801', '\uDC00', '\uFFFD'].map(name => nameHash(salt, name))).size, 4)
+  assert.notEqual(nameHash(salt, 'Work'), nameHash(salt.replace('00', '01'), 'Work'))
 })

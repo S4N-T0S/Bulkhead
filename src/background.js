@@ -103,6 +103,7 @@ const state = {
   containers: Object.create(null),
   removed: new Set(),
   removedOn: new Map(),
+  heldExit: new Map(),
   self: location.href,
   issued: new Map()
 }
@@ -131,6 +132,34 @@ let madeStored = ''
 let madeRetry = 0
 let listTaken = false
 let appStarted = false
+// what Firefox reported before the first read
+/** @type {['made' | 'gone' | 'renamed', string, unknown][]} */
+let early = []
+/** @type {Record<string, KeptRecord>} */
+let kept = Object.create(null)
+let keptStored = '{}'
+// salts the hashes in kept, made with the first of them
+let nameSalt = ''
+// marked ids that aren't blocked, never in removed as well
+/** @type {Set<string>} */
+const letGo = new Set()
+// ids in removed whose stored exit stays
+/** @type {Set<string>} */
+const onHold = new Set()
+const heldExit = /** @type {Map<string, ContainerConfig>} */ (state.heldExit)
+// cookieStoreId -> hash of the last name seen there
+/** @type {Map<string, string | null | undefined>} */
+const called = new Map()
+/** @type {Set<string>} */
+const judged = new Set()
+// cookieStoreId -> hashes of names reported before it was judged
+/** @type {Map<string, (string | null | undefined)[]>} */
+const renames = new Map()
+const JUDGE_MS = 1000
+const JUDGE_RETRY_MS = 2000
+const JUDGE_TRIES = 5
+let judgeTries = 0
+let judging = false
 
 // token -> the proxy the gate saw carrying that probe, or null for a request
 // that travelled direct. A probe answers "did this reach the network", and
@@ -249,9 +278,11 @@ function serialize (fn) {
   return next
 }
 
-async function hydrate () {
+/** @param {any[]} [given] a list to judge by */
+async function hydrate (given) {
   return serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening', 'madeOn'])
+    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening', 'madeOn', 'kept', 'nameSalt'])
+    const list = given || await listToJudge(s.kept)
     // Read as none, every container that had an exit would go direct. A list
     // that reads again after damage was put there by something else.
     const reads = lost(s.containers) ? undefined : providers.assignments(s.containers)
@@ -268,7 +299,8 @@ async function hydrate () {
     const { containers, stale } = relaylib.mergeAssignments(state.containers, readContainers(s), startingHealth)
     const marks = Object.keys(reads).filter(id => marked(id, reads[id]))
     marksRead = new Set(marks)
-    if (!listTaken) takeMade(s.madeOn, reads)
+    if (!listTaken) takeMade(s, reads)
+    judge(list, reads)
     // only the first clean read says what a container removed before it had
     const settle = () => {
       if (state.ready || state.damaged) return
@@ -276,13 +308,15 @@ async function hydrate () {
     }
     settle()
     // same turn as the list below, so no request sees a closed id as unmanaged
-    for (const id of marks) removed.add(id)
+    for (const id of marks) if (!letGo.has(id)) removed.add(id)
     // a removed container's assignment can still be stored, and is not taken up again
     for (const id of removed) {
       if (!(id in containers)) continue
-      noteRemovedOn(id, containers[id])
+      if (onHold.has(id)) heldExit.set(id, containers[id])
+      else noteRemovedOn(id, containers[id])
       delete containers[id]
       if (stale.includes(id)) stale.splice(stale.indexOf(id), 1)
+      if (onHold.has(id)) continue
       unassign(id, true, true).catch(() => null)
     }
     const wasInert = !Object.keys(state.containers).length
@@ -343,6 +377,7 @@ async function hydrate () {
     for (const told of afterRead.splice(0)) told()
     syncWebRTC()
     syncPrefetch()
+    judgeAgain()
   })
 }
 
@@ -1820,6 +1855,7 @@ browser.alarms.onAlarm.addListener((a) => {
   }
   if (a.name !== 'tick') return
   if (removed.size) retitle()
+  judgeAgain()
 
   const now = Date.now()
   const today = new Date(now).toDateString()
@@ -1966,6 +2002,8 @@ async function containerName (id) {
 
 browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   const id = contextualIdentity.cookieStoreId
+  if (!listTaken) early.push(['renamed', id, contextualIdentity.name])
+  else if (kept[id] || called.has(id)) renamedOn(id, hashOf(contextualIdentity.name))
   if (!(id in state.containers)) return
   names.set(id, contextualIdentity.name)
   unlisted.delete(id)
@@ -1981,36 +2019,206 @@ browser.contextualIdentities.onCreated.addListener((created) => {
   seenFor.delete(id)
   // a waiting press was meant for the old container
   openable.delete(id)
+  noteMade(id, identity.name)
+  unlisted.delete(id)
   if (removed.has(id)) {
     reused.add(id)
     updateAllBadges()
   }
-  noteMade(id)
-  if (!Object.hasOwn(state.containers, id)) return
-  const c = state.containers[id]
-  // that address was seen on the old login
-  if (c.provider === 'tor' && exitState(c).open) c.exitIp = ''
-  names.set(id, identity.name)
-  unlisted.delete(id)
-  updateAllBadges()
 })
 
-/** @param {string} id */
-function noteMade (id) {
-  if (!CONTAINER_ID.test(id) || (listTaken && !Object.hasOwn(state.containers, id) && !removed.has(id))) return
-  made.add(id)
-  madeNow.add(id)
-  storeMade()
+/** @param {string} name @returns {string} */
+function hashed (name) {
+  if (!nameSalt) nameSalt = randomToken()
+  return providers.nameHash(nameSalt, name)
 }
 
-/** @param {unknown} stored @param {Record<string, unknown>} assigned */
-function takeMade (stored, assigned) {
+/** @param {unknown} name @returns {string | null | undefined} undefined for none, null for no text */
+function hashOf (name) {
+  return typeof name === 'string' ? hashed(name) : name === undefined ? undefined : null
+}
+
+/** @param {string} id @param {unknown} name */
+function noteMade (id, name) {
+  if (!CONTAINER_ID.test(id) || (listTaken && !Object.hasOwn(state.containers, id) && !removed.has(id) && !kept[id])) return
+  made.add(id)
+  madeNow.add(id)
+  // an id removed before the first read may have had no exit
+  const stored = kept[id] || Object.hasOwn(state.containers, id) || marksRead.has(id) || removedOn.has(id) || heldExit.has(id)
+  if (listTaken && stored) madeOver(id, name, state.containers[id])
+  else if (!listTaken) early.push(['made', id, name])
+  storeNotes()
+}
+
+/** @param {string} id @param {unknown} name @param {ContainerConfig} [had] */
+function madeOver (id, name, had) {
+  const r = kept[id] || { ask: [], was: [] }
+  const hash = hashed(typeof name === 'string' ? name : '')
+  kept[id] = { ...r, ask: providers.alsoAsked(r.ask, hash) }
+  called.set(id, hash)
+  judged.add(id)
+  hold(id, had)
+}
+
+/** @param {string} id @param {ContainerConfig} [had] */
+function hold (id, had) {
+  if (removed.has(id)) return
+  shut(id, had)
+  onHold.add(id)
+  if (had) heldExit.set(id, had)
+}
+
+/** @param {string} id @param {ContainerConfig} [had] */
+function shut (id, had) {
+  letGo.delete(id)
+  removed.add(id)
+  if (had) noteRemovedOn(id, had)
+  delete state.containers[id]
+  torLogins.forget(id)
+  seenFor.delete(id)
+  updateAllBadges()
+}
+
+/** @param {string} id @param {unknown} name @param {ContainerConfig} [had] */
+function goneFrom (id, name, had) {
+  const r = kept[id]
+  const hash = hashOf(name)
+  let wasShut = removed.has(id)
+  if (!judged.has(id)) {
+    const verdict = providers.judgeRecord(r, had || providers.goneMark(), hash)
+    // after a rename it may be one nobody chose for
+    wasShut = verdict === 'shut' || (verdict === 'stored' && (!had || renames.has(id)))
+  }
+  judged.add(id)
+  names.delete(id)
+  const at = hash ? r.ask.indexOf(hash) : -1
+  if (wasShut && (at >= 0 || !hash || r.now !== hash)) {
+    hold(id, had)
+    // a full list may have dropped another of that name
+    if (at >= 0 && r.ask.length < providers.ASKED_KEPT) r.ask.splice(at, 1)
+    if (!r.ask.length && r.now === undefined) delete kept[id]
+  } else {
+    kept[id] = { ask: r.ask, now: null, was: providers.usedBefore(r.was, had && had.host) }
+    onHold.delete(id)
+    heldExit.delete(id)
+    shut(id, had)
+    unassign(id, true).catch(() => null)
+  }
+  storeNotes()
+}
+
+/** @param {string} id @param {string | null | undefined} hash */
+function renamedOn (id, hash) {
+  const r = kept[id]
+  if (r && !judged.has(id)) {
+    renames.set(id, [...(renames.get(id) || []), hash])
+    // another container may have had that name until now
+    if (r.now === hash) delete r.bare
+    storeNotes()
+    return
+  }
+  const from = called.get(id)
+  if (from === hash) return
+  called.set(id, hash)
+  if (!r) return
+  const at = removed.has(id) && from ? r.ask.indexOf(from) : -1
+  if (at >= 0) r.ask[at] = hash || hashed('')
+  if (!removed.has(id) && from && r.now === from) r.now = hash || null
+  else if (r.now === hash) {
+    // another container took the name the choice was for
+    r.now = null
+    delete r.bare
+  }
+  storeNotes()
+}
+
+/** @param {unknown} stored @returns {Promise<any[] | null>} */
+async function listToJudge (stored) {
+  const ids = Object.keys(listTaken ? kept : providers.assignments(stored) || {})
+  return ids.every(id => judged.has(id)) ? null : listWithin(JUDGE_MS)
+}
+
+/** @param {number} ms @returns {Promise<any[] | null>} */
+function listWithin (ms) {
+  const asked = (async () => browser.contextualIdentities.query({}))().then(list => Array.isArray(list) ? list : null, () => null)
+  return Promise.race([asked, new Promise(resolve => setTimeout(() => resolve(null), ms))])
+}
+
+function unjudged () {
+  return Object.keys(kept).some(id => !judged.has(id))
+}
+
+// outside the queue, so a slow Firefox holds up no write
+async function judgeAgain () {
+  if (judging || !unjudged()) return
+  judging = true
+  const list = await listWithin(LOOK_MS)
+  judging = false
+  if (list) await hydrate(list).catch(() => null)
+  else if (judgeTries++ < JUDGE_TRIES) setTimeout(judgeAgain, JUDGE_RETRY_MS)
+}
+
+/** @param {any[] | null} list @param {Record<string, unknown>} assigned */
+function judge (list, assigned) {
+  for (const id of Object.keys(kept)) {
+    const lacks = !Object.hasOwn(assigned, id)
+    if (judged.has(id) && !lacks) continue
+    const here = list && list.find(i => i && i.cookieStoreId === id)
+    const hash = here ? hashOf(here.name) : undefined
+    const hashes = (!judged.has(id) && renames.get(id)) || []
+    const at = hash ? hashes.lastIndexOf(hash) : -1
+    const r = kept[id]
+    // the list already has the new name, so the old one can't be known
+    if (hash && at >= 0 && r.now === undefined && !r.ask.includes(hash)) {
+      r.ask = providers.alsoAsked(r.ask, hash)
+      storeNotes()
+    }
+    const verdict = list ? providers.judgeRecord(kept[id], assigned[id], hash) : 'shut'
+    letGo.delete(id)
+    if (verdict === 'shut') {
+      removed.add(id)
+      onHold.add(id)
+    } else unblock(id)
+    if (verdict === 'open') letGo.add(id)
+    if (!list) continue
+    judged.add(id)
+    renames.delete(id)
+    if (!here) continue
+    called.set(id, hash)
+    // renames newer than the list
+    for (const later of hashes.slice(at + 1)) renamedOn(id, later)
+  }
+}
+
+/** @param {Record<string, any>} s @returns {string} '' when none is stored */
+function takeSalt (s) {
+  const salt = providers.readSalt(s.nameSalt)
+  nameSalt = nameSalt || salt
+  return salt
+}
+
+/** @param {Record<string, any>} s @param {Record<string, unknown>} assigned */
+function takeMade (s, assigned) {
+  // records from presses before this read
+  const pressed = kept
+  kept = Object.create(null)
+  const records = providers.assignments(s.kept)
+  const salt = takeSalt(s)
+  if (!records) log('[bulkhead] the records of used container numbers cannot be read')
+  for (const id of Object.keys(records || {})) {
+    if (!CONTAINER_ID.test(id)) continue
+    const r = providers.keptRecord(/** @type {Record<string, unknown>} */ (records)[id])
+    // without the salt no name can match
+    kept[id] = salt ? r : { ask: [], now: null, was: r.was }
+  }
+  keptStored = JSON.stringify(kept)
+  Object.assign(kept, pressed)
   for (const id of madeNow) {
-    if (Object.hasOwn(assigned, id)) continue
+    if (Object.hasOwn(assigned, id) || kept[id]) continue
     made.delete(id)
     madeNow.delete(id)
   }
-  const before = providers.strings(stored).filter(id => CONTAINER_ID.test(id))
+  const before = providers.strings(s.madeOn).filter(id => CONTAINER_ID.test(id))
   madeStored = String(before)
   for (const id of appStarted ? [] : before) {
     made.add(id)
@@ -2019,40 +2227,107 @@ function takeMade (stored, assigned) {
     removedOn.delete(id)
   }
   listTaken = true
-  storeMade()
+  takeEarly(assigned)
+  storeNotes()
 }
 
-function storeMade () {
+/** @param {Record<string, unknown>} assigned */
+function takeEarly (assigned) {
+  const reported = early
+  early = []
+  // goneFrom tells by name whose removal it was
+  for (const [what, id] of reported) {
+    if (what !== 'gone' || !kept[id]) continue
+    removed.delete(id)
+  }
+  for (const [what, id, name] of reported) {
+    const had = Object.hasOwn(assigned, id) && !marked(id, assigned[id]) ? providers.readContainer(assigned[id]) || NO_EXIT : undefined
+    if (what === 'made' && made.has(id)) madeOver(id, name, had)
+    if (what === 'made' || !kept[id]) continue
+    if (what === 'renamed') {
+      renamedOn(id, hashOf(name))
+      continue
+    }
+    goneFrom(id, name, had)
+  }
+}
+
+function storeNotes () {
   if (!listTaken) return
-  serialize(async () => {
-    const madeOn = [...made]
-    if (String(madeOn) === madeStored) return
-    await browser.storage.local.set({ madeOn })
-    madeStored = String(madeOn)
-  }).catch(() => {
+  // while settings are damaged, a reset or a save stores them
+  serialize(async () => state.damaged ? undefined : setNoted({})).catch(() => {
     clearTimeout(madeRetry)
-    madeRetry = setTimeout(storeMade, 5000)
+    madeRetry = setTimeout(storeNotes, 5000)
   })
 }
 
-/** @param {string} id @param {Record<string, unknown>} containers @returns {boolean} */
-function keptForOld (id, containers) {
-  if (!made.has(id)) return false
-  if (Object.hasOwn(containers, id)) return !marked(id, containers[id])
-  // the old container has nothing stored
-  if (!removed.has(id)) {
+// one write, so an exit is never stored without the record of whose it is
+/** @param {Record<string, unknown>} items @param {Record<string, KeptRecord>} [records] */
+async function setNoted (items, records = kept) {
+  const madeOn = [...made]
+  const text = JSON.stringify(records)
+  const all = { ...items }
+  if (listTaken && String(madeOn) !== madeStored) all.madeOn = madeOn
+  if (listTaken && text !== keptStored) all.kept = JSON.parse(text)
+  if (all.kept) all.nameSalt = text === '{}' ? '' : nameSalt
+  if (!Object.keys(all).length) return
+  await browser.storage.local.set(all)
+  if (all.madeOn) madeStored = String(madeOn)
+  if (all.kept) keptStored = text
+}
+
+/** @param {string} id @returns {boolean} */
+function usedNumber (id) {
+  return removed.has(id) || made.has(id) || Boolean(kept[id])
+}
+
+// a used number can't be judged before the first read
+/** @param {string} id @param {Record<string, any>} s @param {Record<string, unknown>} containers @returns {{ ok: false, code: string, error: string } | null} */
+function tooEarly (id, s, containers) {
+  if (listTaken) return null
+  // the press may hash a name before the first read
+  takeSalt(s)
+  const used = marked(id, containers[id])
+    || Object.hasOwn(providers.assignments(s.kept) || {}, id)
+    || (!appStarted && providers.strings(s.madeOn).includes(id))
+    || (made.has(id) && Object.hasOwn(containers, id))
+  return used ? { ok: false, code: 'starting', error: fmt.STARTING.text } : null
+}
+
+// the record a choice leaves, none for a number never used before
+/** @param {string} id @param {unknown} name @param {unknown} entry what is stored for it @param {string} [host] the exit chosen, none for no exit @returns {KeptRecord | undefined} */
+function answered (id, name, entry, host) {
+  if (!removed.has(id) && !kept[id] && entry === undefined) {
     made.delete(id)
     madeNow.delete(id)
-    storeMade()
+    storeNotes()
+    return undefined
   }
-  return false
+  if (!usedNumber(id)) return undefined
+  const hash = hashOf(name)
+  called.set(id, hash)
+  const had = marked(id, entry) ? undefined : providers.readContainer(entry)
+  const was = kept[id] ? kept[id].was : []
+  /** @type {KeptRecord} */
+  const r = { ask: [], now: hash || null, was }
+  if (host === undefined) r.bare = 'yes'
+  r.was = had && had.host !== host ? providers.usedBefore(was, had.host) : was
+  return r
+}
+
+// only after the record is stored
+/** @param {string} id @param {KeptRecord} r */
+function take (id, r) {
+  kept[id] = { ...r, now: called.get(id) || null }
+  judged.add(id)
+  storeNotes()
 }
 
 // doesn't fire when only Bulkhead reloads
 browser.runtime.onStartup.addListener(() => {
   appStarted = true
   for (const id of made) if (!madeNow.has(id)) made.delete(id)
-  storeMade()
+  storeNotes()
 })
 
 // in the same turn Firefox reports it, since a request can come in before
@@ -2115,6 +2390,11 @@ browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
   if (typeof id !== 'string' || !CONTAINER_ID.test(id)) return
   openable.delete(id)
   if (reused.delete(id)) updateAllBadges()
+  if (!listTaken) early.push(['gone', id, contextualIdentity.name])
+  else if (kept[id]) {
+    goneFrom(id, contextualIdentity.name, state.containers[id] || heldExit.get(id))
+    return
+  }
   if (made.has(id)) {
     containerName(id).then(updateAllBadges)
     return
@@ -2122,7 +2402,7 @@ browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
   // before settings are read nobody knows whether it had an exit, and one
   // with none is not kept
   if ((!state.ready || Object.hasOwn(state.containers, id)) && !markRemoved(id)) return
-  unassign(id, true).catch(() => null)
+  unassign(id, true, false, { early: !listTaken }).catch(() => null)
 })
 
 /** @param {string} url @param {number} timeoutMs @param {number} maxBytes @returns {Promise<unknown>} */
@@ -2220,6 +2500,7 @@ async function refreshNotices () {
 
 // banner is empty after a restart, so ask once when settings is opened
 async function settingsOpened () {
+  if (unjudged()) await readBack()
   if (installOpened) {
     installOpened = false
     return
@@ -2360,8 +2641,8 @@ async function listed (id) {
 
 /** @param {string} cookieStoreId @param {string} host @param {unknown} [shown] the name the page showed @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
 async function assign (cookieStoreId, host, shown) {
-  const closed = removed.has(cookieStoreId)
-  // listed() answers yes when Firefox won't say, too lax for a closed id
+  const closed = usedNumber(cookieStoreId)
+  // listed() answers yes when Firefox won't say, too lax for a used number
   const here = assignable(cookieStoreId) && typeof host === 'string' && await (closed ? firefoxLists : listed)(cookieStoreId)
   if (here === null) return unsaid()
   if (here && closed && shown !== undefined && !sameName(here, shown)) return changed()
@@ -2454,14 +2735,19 @@ async function assign (cookieStoreId, host, shown) {
   if (!usableProxy(config)) return { ok: false, error: 'Refused an unroutable proxy configuration.' }
 
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'recents'])
+    const s = await browser.storage.local.get(['containers', 'recents', 'madeOn', 'kept', 'nameSalt'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
-    if (removed.has(cookieStoreId) && !closed) return NOT_THERE
-    if (keptForOld(cookieStoreId, containers)) return usedBefore()
+    const unread = tooEarly(cookieStoreId, s, containers)
+    if (unread) return unread
+    if (usedNumber(cookieStoreId) && !since) return NOT_THERE
+    /** @type {KeptRecord | undefined} */
+    let record
     if (since) {
-      const { here, no } = await lookAgain(cookieStoreId, shown, since)
+      const { here, name, no } = await lookAgain(cookieStoreId, shown, since)
       if (no || !here) return no || NOT_THERE
+      if (typeof name !== 'string') return unsaid()
+      record = answered(cookieStoreId, name, containers[cookieStoreId], config.host)
     }
     const was = { ...containers }
     containers[cookieStoreId] = config
@@ -2470,14 +2756,15 @@ async function assign (cookieStoreId, host, shown) {
     // relay would be recorded and then silently dropped at render -- costing
     // a real server its place in a list of six.
     const listed = config.provider === 'mullvad' && config.host !== MULLVAD_DIRECT.host
-    await browser.storage.local.set({
+    await setNoted({
       containers,
       recents: listed ? [config.host, ...recents.filter(h => h !== config.host)].slice(0, 6) : recents
-    })
+    }, record && { ...kept, [cookieStoreId]: record })
     if (since && openable.get(cookieStoreId) !== since) {
-      await browser.storage.local.set({ containers: was, recents })
+      await setNoted({ containers: was, recents })
       return NOT_THERE
     }
+    if (record) take(cookieStoreId, record)
     if (closed) reopen(cookieStoreId)
     return { ok: true }
   })
@@ -2510,9 +2797,17 @@ const NOT_THERE = Object.freeze({ ok: false, error: 'bad assignment', code: 'gon
 // its exit is stored but not read yet, so unheld it would go direct
 /** @param {string} id */
 function reopen (id) {
+  unblock(id)
+  letGo.delete(id)
+  holdShut(id)
+}
+
+/** @param {string} id */
+function unblock (id) {
   removed.delete(id)
   reused.delete(id)
-  holdShut(id)
+  onHold.delete(id)
+  heldExit.delete(id)
 }
 
 // A container given its first exit is in nobody's list until that is read,
@@ -2539,11 +2834,12 @@ async function assignTor (cookieStoreId, host, shown, since) {
   let read
   // read inside the queue, so "Offer Tor" going off in another page can't race this
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled', 'limitWebRTC', 'torNoticeDone'])
+    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled', 'limitWebRTC', 'torNoticeDone', 'madeOn', 'kept', 'nameSalt'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
-    if (removed.has(cookieStoreId) && !since) return NOT_THERE
-    if (keptForOld(cookieStoreId, containers)) return usedBefore()
+    const unread = tooEarly(cookieStoreId, s, containers)
+    if (unread) return unread
+    if (usedNumber(cookieStoreId) && !since) return NOT_THERE
     if (s.torEnabled === false) return { ok: false, error: TOR_OFF }
     const port = providers.torPorts(s.torPorts).find(p => `tor:${p.id}` === host)
     if (!port) return { ok: false, error: PORT_GONE }
@@ -2556,20 +2852,26 @@ async function assignTor (cookieStoreId, host, shown, since) {
       await Promise.all([syncWebRTC(), syncPrefetch()])
       // read again after both, as the gate will
       const now = await readLocks()
+      /** @type {unknown} */
+      let name
       if (since) {
-        const { here, no } = await lookAgain(cookieStoreId, shown, since)
-        if (no || !here) return no || NOT_THERE
+        const look = await lookAgain(cookieStoreId, shown, since)
+        if (look.no || !look.here) return look.no || NOT_THERE
+        if (typeof look.name !== 'string') return unsaid()
+        name = look.name
       }
       if (!now || locks.webrtc !== true) return { ok: false, error: WEBRTC_HELD }
       if (locks.prefetch !== true) return { ok: false, error: PREFETCH_HELD }
+      const record = since && answered(cookieStoreId, name, containers[cookieStoreId], config.host)
       const was = { ...containers }
       containers[cookieStoreId] = config
-      await browser.storage.local.set({ containers, limitWebRTC: true, torNoticeDone: true })
+      await setNoted({ containers, limitWebRTC: true, torNoticeDone: true }, record && { ...kept, [cookieStoreId]: record })
       if (since && openable.get(cookieStoreId) !== since) {
-        await browser.storage.local.set({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true })
+        await setNoted({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true })
         return NOT_THERE
       }
       stored = true
+      if (record) take(cookieStoreId, record)
       if (since) reopen(cookieStoreId)
       return { ok: true }
     } finally {
@@ -2638,8 +2940,10 @@ function onTor (stored) {
 async function refusal (ids, what) {
   const here = await Promise.all(ids.map(listed))
   const live = ids.filter((_, i) => here[i])
-  const called = await Promise.all(live.map(containerName))
-  return fmt.inUseWords(called.map(fmt.shown), ids.length - live.length, what, removed.size >= REMOVED_MAX, ids.some(id => made.has(id)))
+  const blocked = live.filter(id => onHold.has(id))
+  if (blocked.length) return fmt.storedWords((await Promise.all(blocked.map(containerName))).map(fmt.shown), what)
+  const named = await Promise.all(live.map(containerName))
+  return fmt.inUseWords(named.map(fmt.shown), ids.length - live.length, what, removed.size >= REMOVED_MAX, ids.some(id => onHold.has(id)))
 }
 
 /** @param {unknown} rawPort @param {unknown} rawLabel @param {unknown} rawCheck @returns {Promise<{ ok: boolean, error?: string, id?: string }>} */
@@ -2995,40 +3299,59 @@ async function deleteCustomExit (id) {
  * @param {string} cookieStoreId
  * @param {boolean} [gone]
  * @param {boolean} [still] only if the id is still closed when its turn comes
- * @param {{ host?: unknown, gone?: boolean, name?: unknown, since?: object }} [press] what the page showed, and the id's token from watch()
+ * @param {{ host?: unknown, gone?: boolean, name?: unknown, since?: object, early?: boolean }} [press] what the page showed, and the id's token from watch()
  * @returns {Promise<{ ok: boolean, error?: string, code?: string }>}
  */
 async function unassign (cookieStoreId, gone = false, still = false, press = {}) {
   let wrote = false
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(listTaken ? 'containers' : ['containers', 'madeOn'])
+    const s = await browser.storage.local.get(listTaken ? 'containers' : ['containers', 'madeOn', 'kept'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     if (still && !removed.has(cookieStoreId)) return { ok: true }
-    if (made.has(cookieStoreId) && !removed.has(cookieStoreId)) return usedBefore()
-    // stored ids only join made at the first read
-    if (!listTaken && !appStarted && providers.strings(s.madeOn).includes(cookieStoreId)) return usedBefore()
+    // the first read already settled this removal
+    if (press.early && listTaken) return { ok: true }
+    const unread = tooEarly(cookieStoreId, s, containers)
+    if (unread) return unread
+    // the page still showed the old container's exit
+    if (onHold.has(cookieStoreId)) return NOT_THERE
     if (Object.hasOwn(containers, cookieStoreId) && !marked(cookieStoreId, containers[cookieStoreId])) {
       const was = { ...containers }
       const exit = providers.readContainer(was[cookieStoreId]) || NO_EXIT
       if (fmt.otherExit(press.host, exit.host)) return { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+      /** @type {KeptRecord | undefined} */
+      let record
       if (press.since) {
-        const { here, no } = await lookAgain(cookieStoreId, press.name, press.since)
+        const { here, name, no } = await lookAgain(cookieStoreId, press.name, press.since)
         if (here && press.gone) return listedAgain()
         if (no) return no
+        if (onHold.has(cookieStoreId)) return NOT_THERE
         gone = gone || !here
+        if (!gone && !removed.has(cookieStoreId) && usedNumber(cookieStoreId)) {
+          if (typeof name !== 'string') return unsaid()
+          if (made.has(cookieStoreId)) return usedBefore()
+          record = answered(cookieStoreId, name, was[cookieStoreId])
+        }
       }
       // it can be removed while the press waits
       if (removed.has(cookieStoreId)) gone = true
       // its id goes on record first, or the assignment stays
       if (gone && !markRemoved(cookieStoreId, exit)) return { ok: false, code: 'full', error: fmt.FULL }
-      if (gone) containers[cookieStoreId] = providers.goneMark()
+      if (gone && press.since) {
+        const r = kept[cookieStoreId] || { ask: [], was: [] }
+        kept[cookieStoreId] = { ask: r.ask, now: null, was: providers.usedBefore(r.was, exit.host) }
+        judged.add(cookieStoreId)
+      }
+      if (gone || record) containers[cookieStoreId] = providers.goneMark()
       else delete containers[cookieStoreId]
-      await browser.storage.local.set({ containers })
+      await setNoted({ containers }, record && { ...kept, [cookieStoreId]: record })
       if (press.since && !gone && openable.get(cookieStoreId) !== press.since) {
-        await browser.storage.local.set({ containers: was })
+        await setNoted({ containers: was })
         // a removal is queued behind this and stores the mark
-        if (!removed.has(cookieStoreId)) return NOT_THERE
+        if (!removed.has(cookieStoreId) || onHold.has(cookieStoreId)) return NOT_THERE
+      } else if (record) {
+        take(cookieStoreId, record)
+        letGo.add(cookieStoreId)
       }
       wrote = true
     }
@@ -3064,13 +3387,13 @@ function watch (id) {
 const LOOK_MS = 5000
 
 // holds the write queue, so it can't wait on a Firefox that never answers
-/** @param {string} id @param {unknown} shown @param {object} since @returns {Promise<{ here: boolean, no?: { ok: false, code: string, error: string } }>} */
+/** @param {string} id @param {unknown} shown @param {object} since @returns {Promise<{ here: boolean, name?: unknown, no?: { ok: false, code: string, error: string } }>} */
 async function lookAgain (id, shown, since) {
   const here = await Promise.race([firefoxLists(id), new Promise(resolve => setTimeout(() => resolve(null), LOOK_MS))])
   if (here === null) return { here: false, no: unsaid() }
   if (!here) return { here: false }
   if (shown !== undefined && !sameName(here, shown)) return { here: true, no: changed() }
-  return openable.get(id) === since ? { here: true } : { here: true, no: NOT_THERE }
+  return openable.get(id) === since ? { here: true, name: here.name } : { here: true, no: NOT_THERE }
 }
 
 /** @returns {{ ok: false, code: string, error: string }} */
@@ -3083,6 +3406,7 @@ function changed () {
   return { ok: false, code: 'changed', error: fmt.CHANGED }
 }
 
+// a tab or worker of the old container would go direct too
 /** @returns {{ ok: false, code: string, error: string }} */
 function usedBefore () {
   return { ok: false, code: 'made', error: fmt.MADE.refusal }
@@ -3107,7 +3431,7 @@ async function takeOff (id, shownGone, shown, host) {
   return unassign(id, !here, false, { host, gone: shownGone, name: shown, since: watch(id) })
 }
 
-// the one way a closed id goes without an exit, after its mark leaves storage
+// the one way a closed id goes without an exit, once its record is stored
 /** @param {unknown} id @param {unknown} shown the name the question showed @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
 async function allowBare (id, shown) {
   if (typeof id !== 'string' || !CONTAINER_ID.test(id) || !removed.has(id)) return NOT_THERE
@@ -3119,19 +3443,23 @@ async function allowBare (id, shown) {
   const out = await serialize(async () => {
     const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
     if (!containers) return refusedDamaged()
-    if (made.has(id)) return usedBefore()
-    if (!removed.has(id) || (Object.hasOwn(containers, id) && !marked(id, containers[id]))) return NOT_THERE
-    const { here, no } = await lookAgain(id, shown, since)
+    if (!listTaken || !removed.has(id) || (Object.hasOwn(containers, id) && !marked(id, containers[id]) && !onHold.has(id))) return NOT_THERE
+    const { here, name, no } = await lookAgain(id, shown, since)
     if (no || !here) return no || NOT_THERE
-    const was = { ...containers }
-    delete containers[id]
-    await browser.storage.local.set({ containers })
+    if (typeof name !== 'string') return unsaid()
+    if (made.has(id)) return usedBefore()
+    const record = answered(id, name, containers[id])
+    if (!record) return NOT_THERE
+    const was = { [id]: providers.goneMark(), ...containers }
+    containers[id] = providers.goneMark()
+    await setNoted({ containers }, { ...kept, [id]: record })
     if (openable.get(id) !== since) {
-      await browser.storage.local.set({ containers: { ...was, [id]: providers.goneMark() } })
+      await setNoted({ containers: was })
       return NOT_THERE
     }
-    removed.delete(id)
-    reused.delete(id)
+    take(id, record)
+    unblock(id)
+    letGo.add(id)
     return { ok: true }
   })
   return out.ok ? inForce(out) : out
@@ -3170,7 +3498,7 @@ async function getHardening () {
   return {
     ready: state.ready,
     enabled: stored.hardening === true,
-    heldBy: await torHeldBy(state.containers),
+    heldBy: await torHeldBy({ ...state.containers, ...Object.fromEntries(heldExit) }),
     webRTC: {
       value: webrtc.value,
       ok: webrtc.value === WEBRTC_POLICY,
@@ -3348,10 +3676,13 @@ async function getState (tabId, settings = false) {
   let tab
   /** @type {string[]} */
   let gone = []
+  /** @type {string[]} */
+  let noted = []
   if (typeof tabId === 'number') {
     try {
       const id = (await browser.tabs.get(tabId)).cookieStoreId
       gone = id && removed.has(id) ? [id] : []
+      noted = id && made.has(id) ? [id] : []
       const site = id ? await siteOfTab(tabId, id) : ''
       if (id && site) tab = { forSite: seenFor.get(id) === site, since: torLogins.since(id, site) }
     } catch {}
@@ -3408,13 +3739,30 @@ async function getState (tabId, settings = false) {
     tab,
     removed: gone.length > 0,
     closed: settings ? [...removed] : [],
-    made: settings ? [...made] : [],
-    unsaved: (settings ? [...removed] : gone).filter(id => !marksRead.has(id)),
+    made: settings ? [...made] : noted,
+    was: settings ? exitsBefore(s.customExits) : {},
+    unsaved: (settings ? [...removed] : gone).filter(id => !marksRead.has(id) && !onHold.has(id)),
     torNoticeDone: s.torNoticeDone === true,
     torAboutFolded: s.torAboutFolded === true,
     cookieNoteOff: s.cookieNoteOff === true,
     version: VERSION
   }
+}
+
+// only labels, and only of exits that still exist
+/** @param {unknown} exits @returns {Record<string, string[]>} */
+function exitsBefore (exits) {
+  /** @param {string} host */
+  const label = (host) => {
+    if (host.startsWith('custom:')) return (storedExits(exits).find(e => `custom:${e.id}` === host) || { label: '' }).label
+    const port = torPortList.find(p => `tor:${p.id}` === host)
+    if (host.startsWith('tor:')) return port ? fmt.exitName(providers.torConfig(port)) : ''
+    return fmt.exitName({ ...NO_EXIT, provider: 'mullvad', host })
+  }
+  return Object.fromEntries([...removed].filter(id => kept[id]).map((id) => {
+    const now = heldExit.get(id)
+    return /** @type {[string, string[]]} */ ([id, [...new Set([now ? now.host : '', ...kept[id].was].filter(Boolean).map(label).filter(Boolean))]])
+  }).filter(([, labels]) => labels.length))
 }
 
 const OPTIONS_PAGE = browser.runtime.getURL('options/options.html')
@@ -3463,31 +3811,40 @@ let wasReset = false
 // exit is left out.
 /** @returns {Record<string, Record<string, unknown>>} */
 function closedMarks () {
-  return Object.fromEntries([...removed].filter(id => marksRead.has(id) || removedOn.has(id)).map(id => [id, providers.goneMark()]))
+  return Object.fromEntries([...[...removed].filter(id => marksRead.has(id) || removedOn.has(id) || onHold.has(id)), ...letGo].map(id => [id, providers.goneMark()]))
 }
 
 /** @returns {Promise<{ ok: boolean, already?: boolean, error?: string }>} */
 async function resetAssignments () {
   const before = wasReset
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get('containers')
+    const s = await browser.storage.local.get(['containers', 'kept'])
     // A list that reads is never wiped, unless damage is on record and it came
     // from outside. One a save or reset of ours has just stored stays.
     if ((!state.damaged || mended) && providers.assignments(s.containers)) return { ok: true, already: true }
     wasReset = true
     mended = true
     try {
-      await browser.storage.local.set({ containers: closedMarks() })
+      await setNoted({ containers: closedMarks(), ...(s.kept === undefined ? {} : { kept: {} }) }, {})
     } catch (e) {
       wasReset = before
       mended = false
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
+    forgetUsed()
     return { ok: true }
   })
   // outside the queue, since hydrate waits in it
   if (out.ok) await hydrate().catch(() => null)
   return out
+}
+
+function forgetUsed () {
+  for (const seen of [letGo, onHold, heldExit, called, judged, renames]) seen.clear()
+  early = []
+  kept = Object.create(null)
+  keptStored = '{}'
+  nameSalt = ''
 }
 
 /** @returns {Promise<{ ok: boolean, already?: boolean, error?: string }>} */
@@ -3499,15 +3856,17 @@ async function saveAssignments () {
     if (!state.ready) return { ok: false, error: fmt.DAMAGE.notHeld }
     /** @type {Record<string, Record<string, unknown>>} */
     const containers = {}
-    for (const [id, c] of Object.entries(state.containers)) {
+    for (const [id, c] of [...Object.entries(state.containers), ...heldExit]) {
       containers[id] = { ...c }
       // a verdict is never stored
       for (const left of ['health', 'healthDetail', 'healthAt', 'exitIp']) delete containers[id][left]
     }
-    Object.assign(containers, closedMarks())
+    for (const [id, mark] of Object.entries(closedMarks())) if (!heldExit.has(id)) containers[id] = mark
     mended = true
+    // the records may be damaged too
+    if (Object.keys(kept).length) keptStored = ''
     try {
-      await browser.storage.local.set({ containers })
+      await setNoted({ containers })
     } catch (e) {
       mended = false
       return { ok: false, error: e instanceof Error ? e.message : String(e) }

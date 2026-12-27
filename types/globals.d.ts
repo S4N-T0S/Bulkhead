@@ -684,7 +684,7 @@ interface StateSnapshot {
   made: string[]
   /** Per closed number with a record, labels of the exits it had. Settings only */
   was: Record<string, string[]>
-  /** Closed ids with no mark in storage. The popup only gets its own tab's */
+  /** Closed ids that need a mark and have none in storage. The popup only gets its own tab's */
   unsaved: string[]
   torNoticeDone: boolean
   torAboutFolded: boolean

@@ -6023,7 +6023,7 @@ test('a number blocked with an exit still kept for it holds WebRTC, and prefetch
     const off = await session({ ...w.store, limitWebRTC: false }, { [SIX]: 'New' })
     assert.deepEqual([meets(off, SIX), await holds(off)], ['nowhere', [tor, tor]], had.host)
 
-    // deleted unanswered, the exit is still kept, and ends where it is removed
+    // deleted before a choice, its exit stays stored until it is removed in Settings
     /** @type {Record<string, string>} */
     const list = { [SIX]: 'New' }
     const dropped = await session(w.store, list)

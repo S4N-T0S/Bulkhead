@@ -181,6 +181,10 @@
   const UNSAID = 'Nothing was changed. Bulkhead could not find out whether this container still exists.'
   const LISTED = 'Nothing was changed. Firefox now lists a container here.'
   const CHANGED = 'Nothing was changed. Firefox now lists a container with another name here.'
+  const MADE = {
+    refusal: 'Nothing was changed. Firefox has given out this container\'s number more than once. Restart Firefox, then try again.',
+    line: 'Firefox has given out this container\'s number more than once, so this exit cannot be changed or removed until Firefox restarts.'
+  }
   const OTHER_EXIT = 'Nothing was changed. Another exit is set here now.'
   const UNSAVED = 'The deleted container\'s exit is off for now, but Bulkhead may not have saved that. If the exit is back after a restart, remove it again.'
 
@@ -913,6 +917,7 @@
     badge: 'Blocked: no exit chosen. Choose one in Settings.',
     line: 'Bulkhead cannot tell this container from a deleted one that had an exit. It stays blocked until you choose.',
     popup: 'Bulkhead cannot tell this container from a deleted one that had an exit, so it is blocked until you choose in Settings.',
+    restart: 'To allow it without an exit, restart Firefox first.',
     allow: 'Allow without an exit',
     keep: 'Keep blocked'
   }
@@ -1231,16 +1236,18 @@
    * @param {number} gone how many more are deleted containers
    * @param {'exit' | 'port' | 'tor'} what
    * @param {boolean} [full] no room to close one more
+   * @param {boolean} [restart] one of them keeps its exit until Firefox restarts
    * @returns {string}
    */
-  function inUseWords (names, gone, what, full) {
+  function inUseWords (names, gone, what, full, restart) {
     const many = names.length + gone > 1
     const holds = what === 'tor' ? `${many ? 'are' : 'is'} on Tor` : `${many ? 'use' : 'uses'} this ${what === 'port' ? 'Tor' : 'exit'}`
     const said = `${withGone(names, gone)} ${holds}.`
-    if (!gone) return `${said} Move ${many ? 'them' : 'it'} to another exit first.`
+    if (!gone) return restart ? `${said} Restart Firefox, then move ${many ? 'them' : 'it'} to another exit.` : `${said} Move ${many ? 'them' : 'it'} to another exit first.`
     const theirs = gone > 1 ? 'the deleted containers\' exits' : 'the deleted container\'s exit'
     if (full) return `${said} Bulkhead already keeps 1,000 deleted containers blocked and has no room for another, so ${names.length ? theirs : gone > 1 ? 'their exits' : 'its exit'} ${gone > 1 ? 'stay' : 'stays'} set.`
-    if (!names.length) return `${said} Remove ${many ? 'their exits' : 'its exit'} in the table above first.`
+    if (!names.length) return restart ? `${said} Restart Firefox, then remove ${many ? 'their exits' : 'its exit'} in the table above.` : `${said} Remove ${many ? 'their exits' : 'its exit'} in the table above first.`
+    if (restart) return `${said} Restart Firefox, then move ${nameList(names)} to another exit and remove ${theirs} in the table above.`
     return `${said} Move ${nameList(names)} to another exit first, and remove ${theirs} in the table above.`
   }
 
@@ -1251,7 +1258,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, OTHER_EXIT, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

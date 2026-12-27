@@ -112,7 +112,7 @@ button {
   cursor: pointer;
   white-space: nowrap;
 }
-button:hover:not(:disabled) { background: var(--well); }
+button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--well); }
 button:disabled { opacity: 0.55; cursor: default; }
 button.primary {
   background: var(--accent-fill);
@@ -122,8 +122,8 @@ button.primary {
 }
 button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-fill) 88%, #000); }
 button.quiet { border-color: color-mix(in srgb, var(--line-strong) 45%, transparent); color: var(--muted); }
-button.quiet:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
-button.danger:hover:not(:disabled) {
+button.quiet:hover:not(:disabled, [aria-disabled="true"]) { color: var(--text); border-color: var(--line-strong); }
+button.danger:hover:not(:disabled, [aria-disabled="true"]) {
   color: var(--bad);
   border-color: color-mix(in srgb, var(--bad) 55%, transparent);
   background: var(--bad-bg);

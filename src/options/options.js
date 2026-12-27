@@ -490,8 +490,8 @@
     // outside a container plus the extension's own requests, and private
     // windows are the one place traffic would otherwise always go direct
     const rows = fmt.tableRows(identities, st0.containers, listed, st0.closed)
-    if (ui.stopAsk && !containerOf(ui.stopAsk)) ui.stopAsk = ''
-    if (ui.allowAsk && !rows.some(r => r.held && r.cookieStoreId === ui.allowAsk)) ui.allowAsk = ''
+    if (ui.stopAsk && (!containerOf(ui.stopAsk) || st0.made.includes(ui.stopAsk))) ui.stopAsk = ''
+    if (ui.allowAsk && !rows.some(r => r.held && r.cookieStoreId === ui.allowAsk && !st0.made.includes(r.cookieStoreId))) ui.allowAsk = ''
     const about = rows.find(r => r.cookieStoreId === (ui.stopAsk || ui.allowAsk))
     if (about && (about.name !== ui.asked.name || (about.gone === true) !== ui.asked.gone || fmt.otherExit(ui.asked.host, containerOf(about.cookieStoreId)?.host))) ui.stopAsk = ui.allowAsk = ''
     if (ui.failed.id && !rows.some(r => r.cookieStoreId === ui.failed.id)) ui.failed = { id: '', text: '', of: '' }
@@ -531,7 +531,8 @@
       const early = unknown ? { look: 'down', pill: fmt.DAMAGE.pill } : { look: 'unknown', pill: fmt.STARTING.pill }
       const held = ident.held === true && !blind
       const statusCell = h('td', null, blind && !shut ? pill(early) : held ? pill({ look: 'down', pill: fmt.HELD.pill }) : pill(st))
-      if (held) statusCell.append(h('span', { class: 'sub', text: fmt.HELD.line }))
+      const waits = held && st0.made.includes(id)
+      if (held) statusCell.append(h('span', { class: 'sub', text: waits ? `${fmt.HELD.line} ${fmt.HELD.restart}` : fmt.HELD.line }))
       if (c && !shut) {
         statusCell.append(h('span', { class: 'sub', text: reroute
           ? [
@@ -540,12 +541,14 @@
             ].filter(Boolean).join(' · ')
           : [st.short, st.line].filter(Boolean).join(' · ') }))
         if (st.raw) statusCell.append(h('code', { class: 'sub', text: st.raw }))
+        if (st0.made.includes(id)) statusCell.append(h('span', { class: 'sub', text: fmt.MADE.line }))
       }
       if (shut) statusCell.append(h('span', { class: 'sub', text: 'Firefox hides private windows from extensions until you allow it.' }))
       tr.append(statusCell)
 
       const actions = h('div', { class: 'row rowacts' })
       if (c) {
+        const fixed = st0.made.includes(id)
         if (!(c.provider === 'custom' && c.check === 'off') || st.retry) {
           const word = st.retry || 'Re-check'
           // busy and still focusable, since disabled would drop the focus to the page
@@ -558,7 +561,9 @@
             await refresh()
           } }))
         }
-        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, text: 'Change exit', onclick: () => openPicker(id) }))
+        if (!locked && !ident.gone) actions.append(h('button', { type: 'button', dataK: `ch:${id}`, dataHas: '1', ariaLabel: `Change exit for ${who}`, ariaDisabled: fixed ? 'true' : null, text: 'Change exit', onclick: () => {
+          if (!fixed) openPicker(id)
+        } }))
         if (port && port.found !== false) {
           const words = fmt.circuitWords({ perSite: st0.torPerSite, scope: 'all', name: who, now: Date.now() })
           actions.append(h('button', { type: 'button', class: 'quiet', dataK: `nc:${id}`, ariaLabel: words.name, title: words.tip, text: words.button, onclick: () => newCircuits(id, who) }))
@@ -570,10 +575,12 @@
             dataK: `st:${id}`,
             dataPress: 'takes',
             ariaLabel: `${fmt.REMOVE} for ${who}`,
-            ariaExpanded: st0.cookieNoteOff ? null : String(ui.stopAsk === id),
-            title: ident.gone ? fmt.GONE.stopTip : fmt.STOP_TIP,
+            ariaDisabled: fixed ? 'true' : null,
+            ariaExpanded: fixed || st0.cookieNoteOff ? null : String(ui.stopAsk === id),
+            title: fixed ? null : ident.gone ? fmt.GONE.stopTip : fmt.STOP_TIP,
             text: fmt.REMOVE,
             onclick: (/** @type {MouseEvent} */ e) => {
+              if (fixed) return
               if (snapshot && snapshot.cookieNoteOff) return stop(id, false, { gone: ident.gone === true, name: who, host: c.host })
               ui.stopAsk = id
               ui.stopMute = false
@@ -602,7 +609,7 @@
         const ready = st0.prefsAck && !st0.dohActive
         actions.append(h('button', { type: 'button', class: ready && !primaryUsed ? 'primary' : '', dataK: `ch:${id}`, ariaLabel: `Choose exit for ${who}`, text: 'Choose exit…', onclick: () => openPicker(id) }))
         if (ready) primaryUsed = true
-        if (held) {
+        if (held && !waits) {
           actions.append(h('button', {
             type: 'button',
             class: 'quiet danger',

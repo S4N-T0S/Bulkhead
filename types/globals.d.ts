@@ -360,6 +360,7 @@ declare var fmt: {
   UNSAID: string
   LISTED: string
   CHANGED: string
+  MADE: { refusal: string, line: string }
   OTHER_EXIT: string
   UNSAVED: string
   otherExit(shown: unknown, now: unknown): boolean
@@ -367,7 +368,7 @@ declare var fmt: {
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
   GONE: { name: string, pill: string, badge: string, stopTip: string, text: string }
-  HELD: { pill: string, badge: string, line: string, popup: string, allow: string, keep: string }
+  HELD: { pill: string, badge: string, line: string, popup: string, restart: string, allow: string, keep: string }
   allowWords(name: string): { group: string, name: string, text: string, go: string, stay: string }
   goneName(id: string, listed: boolean): string
   tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean, closed?: unknown): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean, held?: boolean }[]
@@ -414,7 +415,7 @@ declare var fmt: {
   blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
   blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
-  inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor', full?: boolean): string
+  inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor', full?: boolean, restart?: boolean): string
   checkedNow(names: string[], gone: number): string
   usedBy(assigned: Map<string, string[]>, names: Record<string, string>): Record<string, string[]>
 }
@@ -654,6 +655,8 @@ interface StateSnapshot {
   removed: boolean
   /** Every closed id. Empty in the popup */
   closed: string[]
+  /** Ids given to a new container while they had an exit or were closed. Empty in the popup */
+  made: string[]
   /** Closed ids with no mark in storage. The popup only gets its own tab's */
   unsaved: string[]
   torNoticeDone: boolean

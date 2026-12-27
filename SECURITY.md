@@ -66,8 +66,11 @@ signs releases.
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
   tabs left open in a deleted container that had no exit, a new container
-  on the exit of an old one whose number Firefox gave it, WebRTC in a page
-  of a deleted container once Bulkhead or Firefox has restarted,
+  on the exit of an old one whose number Firefox gave it, a container
+  Firefox makes on a used number while Bulkhead is off or has not started
+  yet (removing its exit can send the old container with that number out on
+  the ordinary connection), WebRTC in a page of a deleted container once
+  Bulkhead or Firefox has restarted,
   exits nobody checks, what a check service can learn, the gaps of a
   circuit per site, pages already open when a Tor lock is lost, and the
   extension being disabled.

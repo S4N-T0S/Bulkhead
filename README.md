@@ -319,6 +319,19 @@ Nothing is preselected for a custom exit. These are the choices:
   circuits. Firefox's four default containers get their numbers back after
   every such reset, so they keep their exits. Look over the table in
   Settings afterwards.
+- **An exit on a used number can't be changed right away.** When Bulkhead
+  sees Firefox make a container on a number that has an exit stored, you
+  can't change or remove that exit until Firefox restarts. This protects the
+  old container if Firefox had only lost its list for a while. The restart
+  counts only if Bulkhead was installed and switched on before it. If
+  Firefox is set to never remember history, no restart counts, and the exit
+  stays as it is until you turn that setting off.
+- **A used number Bulkhead didn't see.** Bulkhead can't see a container that
+  was made while it was off or before it had started, for example by another
+  extension as Firefox starts. The old container isn't protected then.
+  Removing the new one's exit can leave the old one on your ordinary
+  connection, and changing it changes the old one's too. Deleting the new
+  one can cost the old one its exit, and Bulkhead blocks it.
 - **Tabs left open in a deleted container.** If the container had an exit
   and Bulkhead was running when it was deleted, its tabs are blocked, also
   after a restart, so close them. WebRTC leaks stay blocked as they were
@@ -328,13 +341,16 @@ Nothing is preselected for a custom exit. These are the choices:
   WebRTC and prefetching, but tabs left open then use your ordinary
   connection. So do tabs of a deleted container that had no exit.
 - **Deleted containers that still have an exit.** A container deleted while
-  Bulkhead was off keeps its exit. Settings lists it as "Deleted container".
-  Its tabs use that exit until you remove it there, and are blocked
-  afterwards. The hold on WebRTC, and on prefetching if it was on Tor, lasts
-  until Bulkhead or Firefox restarts after you remove the exit.
+  Bulkhead was off keeps its exit, and so does one that Bulkhead saw get a
+  used number. Settings lists it as "Deleted container". Its tabs use that
+  exit until you remove it there, and are blocked afterwards. For the one on
+  a used number, that takes a restart of Firefox first. The hold on WebRTC,
+  and on prefetching if it was on Tor, lasts until Bulkhead or Firefox
+  restarts after you remove the exit.
 - **A new container on a blocked number.** If a new container gets the
   number of a deleted one that is blocked, it is blocked too, until you
-  choose an exit for it in Settings or allow it without one. Bulkhead
+  choose an exit for it in Settings or allow it without one. If Bulkhead saw
+  it being made, you can allow it only after Firefox restarts. Bulkhead
   keeps up to 1,000 deleted containers blocked, and forgets them if its
   saved settings are found damaged at a start and you reset them. While one
   is blocked, Bulkhead refuses preconnects the same way it does while a

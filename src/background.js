@@ -122,6 +122,15 @@ let reused = new Set()
 // cookieStoreId -> token for a press on it, dropped when Firefox reports a change
 /** @type {Map<string, object>} */
 const openable = new Map()
+// ids with an exit or a mark that Firefox gave to a new container, until Firefox restarts
+/** @type {Set<string>} */
+const made = new Set()
+/** @type {Set<string>} */
+const madeNow = new Set()
+let madeStored = ''
+let madeRetry = 0
+let listTaken = false
+let appStarted = false
 
 // token -> the proxy the gate saw carrying that probe, or null for a request
 // that travelled direct. A probe answers "did this reach the network", and
@@ -242,7 +251,7 @@ function serialize (fn) {
 
 async function hydrate () {
   return serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening'])
+    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening', 'madeOn'])
     // Read as none, every container that had an exit would go direct. A list
     // that reads again after damage was put there by something else.
     const reads = lost(s.containers) ? undefined : providers.assignments(s.containers)
@@ -259,6 +268,7 @@ async function hydrate () {
     const { containers, stale } = relaylib.mergeAssignments(state.containers, readContainers(s), startingHealth)
     const marks = Object.keys(reads).filter(id => marked(id, reads[id]))
     marksRead = new Set(marks)
+    if (!listTaken) takeMade(s.madeOn, reads)
     // only the first clean read says what a container removed before it had
     const settle = () => {
       if (state.ready || state.damaged) return
@@ -1975,6 +1985,7 @@ browser.contextualIdentities.onCreated.addListener((created) => {
     reused.add(id)
     updateAllBadges()
   }
+  noteMade(id)
   if (!Object.hasOwn(state.containers, id)) return
   const c = state.containers[id]
   // that address was seen on the old login
@@ -1982,6 +1993,66 @@ browser.contextualIdentities.onCreated.addListener((created) => {
   names.set(id, identity.name)
   unlisted.delete(id)
   updateAllBadges()
+})
+
+/** @param {string} id */
+function noteMade (id) {
+  if (!CONTAINER_ID.test(id) || (listTaken && !Object.hasOwn(state.containers, id) && !removed.has(id))) return
+  made.add(id)
+  madeNow.add(id)
+  storeMade()
+}
+
+/** @param {unknown} stored @param {Record<string, unknown>} assigned */
+function takeMade (stored, assigned) {
+  for (const id of madeNow) {
+    if (Object.hasOwn(assigned, id)) continue
+    made.delete(id)
+    madeNow.delete(id)
+  }
+  const before = providers.strings(stored).filter(id => CONTAINER_ID.test(id))
+  madeStored = String(before)
+  for (const id of appStarted ? [] : before) {
+    made.add(id)
+    // any removal so far was the new container's
+    removed.delete(id)
+    removedOn.delete(id)
+  }
+  listTaken = true
+  storeMade()
+}
+
+function storeMade () {
+  if (!listTaken) return
+  serialize(async () => {
+    const madeOn = [...made]
+    if (String(madeOn) === madeStored) return
+    await browser.storage.local.set({ madeOn })
+    madeStored = String(madeOn)
+  }).catch(() => {
+    clearTimeout(madeRetry)
+    madeRetry = setTimeout(storeMade, 5000)
+  })
+}
+
+/** @param {string} id @param {Record<string, unknown>} containers @returns {boolean} */
+function keptForOld (id, containers) {
+  if (!made.has(id)) return false
+  if (Object.hasOwn(containers, id)) return !marked(id, containers[id])
+  // the old container has nothing stored
+  if (!removed.has(id)) {
+    made.delete(id)
+    madeNow.delete(id)
+    storeMade()
+  }
+  return false
+}
+
+// doesn't fire when only Bulkhead reloads
+browser.runtime.onStartup.addListener(() => {
+  appStarted = true
+  for (const id of made) if (!madeNow.has(id)) made.delete(id)
+  storeMade()
 })
 
 // in the same turn Firefox reports it, since a request can come in before
@@ -2044,6 +2115,10 @@ browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
   if (typeof id !== 'string' || !CONTAINER_ID.test(id)) return
   openable.delete(id)
   if (reused.delete(id)) updateAllBadges()
+  if (made.has(id)) {
+    containerName(id).then(updateAllBadges)
+    return
+  }
   // before settings are read nobody knows whether it had an exit, and one
   // with none is not kept
   if ((!state.ready || Object.hasOwn(state.containers, id)) && !markRemoved(id)) return
@@ -2383,6 +2458,7 @@ async function assign (cookieStoreId, host, shown) {
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     if (removed.has(cookieStoreId) && !closed) return NOT_THERE
+    if (keptForOld(cookieStoreId, containers)) return usedBefore()
     if (since) {
       const { here, no } = await lookAgain(cookieStoreId, shown, since)
       if (no || !here) return no || NOT_THERE
@@ -2467,6 +2543,7 @@ async function assignTor (cookieStoreId, host, shown, since) {
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     if (removed.has(cookieStoreId) && !since) return NOT_THERE
+    if (keptForOld(cookieStoreId, containers)) return usedBefore()
     if (s.torEnabled === false) return { ok: false, error: TOR_OFF }
     const port = providers.torPorts(s.torPorts).find(p => `tor:${p.id}` === host)
     if (!port) return { ok: false, error: PORT_GONE }
@@ -2562,7 +2639,7 @@ async function refusal (ids, what) {
   const here = await Promise.all(ids.map(listed))
   const live = ids.filter((_, i) => here[i])
   const called = await Promise.all(live.map(containerName))
-  return fmt.inUseWords(called.map(fmt.shown), ids.length - live.length, what, removed.size >= REMOVED_MAX)
+  return fmt.inUseWords(called.map(fmt.shown), ids.length - live.length, what, removed.size >= REMOVED_MAX, ids.some(id => made.has(id)))
 }
 
 /** @param {unknown} rawPort @param {unknown} rawLabel @param {unknown} rawCheck @returns {Promise<{ ok: boolean, error?: string, id?: string }>} */
@@ -2924,10 +3001,13 @@ async function deleteCustomExit (id) {
 async function unassign (cookieStoreId, gone = false, still = false, press = {}) {
   let wrote = false
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get('containers')
+    const s = await browser.storage.local.get(listTaken ? 'containers' : ['containers', 'madeOn'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     if (still && !removed.has(cookieStoreId)) return { ok: true }
+    if (made.has(cookieStoreId) && !removed.has(cookieStoreId)) return usedBefore()
+    // stored ids only join made at the first read
+    if (!listTaken && !appStarted && providers.strings(s.madeOn).includes(cookieStoreId)) return usedBefore()
     if (Object.hasOwn(containers, cookieStoreId) && !marked(cookieStoreId, containers[cookieStoreId])) {
       const was = { ...containers }
       const exit = providers.readContainer(was[cookieStoreId]) || NO_EXIT
@@ -3004,6 +3084,11 @@ function changed () {
 }
 
 /** @returns {{ ok: false, code: string, error: string }} */
+function usedBefore () {
+  return { ok: false, code: 'made', error: fmt.MADE.refusal }
+}
+
+/** @returns {{ ok: false, code: string, error: string }} */
 function unsaid () {
   return { ok: false, code: 'unsaid', error: fmt.UNSAID }
 }
@@ -3034,6 +3119,7 @@ async function allowBare (id, shown) {
   const out = await serialize(async () => {
     const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
     if (!containers) return refusedDamaged()
+    if (made.has(id)) return usedBefore()
     if (!removed.has(id) || (Object.hasOwn(containers, id) && !marked(id, containers[id]))) return NOT_THERE
     const { here, no } = await lookAgain(id, shown, since)
     if (no || !here) return no || NOT_THERE
@@ -3322,6 +3408,7 @@ async function getState (tabId, settings = false) {
     tab,
     removed: gone.length > 0,
     closed: settings ? [...removed] : [],
+    made: settings ? [...made] : [],
     unsaved: (settings ? [...removed] : gone).filter(id => !marksRead.has(id)),
     torNoticeDone: s.torNoticeDone === true,
     torAboutFolded: s.torAboutFolded === true,

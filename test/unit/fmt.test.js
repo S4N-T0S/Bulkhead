@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, OTHER_EXIT, UNSAVED, allowWords, checkedNow, otherExit
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, checkedNow, otherExit
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -1834,4 +1834,23 @@ test('a shown exit counts as another than the one set only where both can be tol
   for (const odd of [undefined, null, '', 0, false, 7, ['custom:a'], { a: 1 }]) {
     for (const [shown, now] of [[odd, 'custom:a'], ['custom:a', odd], [odd, odd], [odd, structuredClone(odd)]]) assert.equal(otherExit(shown, now), false, JSON.stringify([shown, now]))
   }
+})
+
+test('a container on a number that was used before is told of the restart its exit waits for', () => {
+  assert.equal(MADE.refusal, 'Nothing was changed. Firefox has given out this container\'s number more than once. Restart Firefox, then try again.')
+  for (const what of /** @type {('assign' | 'remove' | 'allow')[]} */ (['assign', 'remove', 'allow'])) {
+    for (const inTab of [true, false]) assert.equal(failed(what, { ok: false, code: 'made', error: MADE.refusal }, inTab), MADE.refusal)
+  }
+  assert.equal(MADE.line, 'Firefox has given out this container\'s number more than once, so this exit cannot be changed or removed until Firefox restarts.')
+})
+
+test('an exit whose holders wait for a restart is refused with the restart first', () => {
+  assert.equal(inUseWords(['Mail'], 0, 'exit', false, true), 'Mail uses this exit. Restart Firefox, then move it to another exit.')
+  assert.equal(inUseWords(['Mail', 'Games'], 0, 'port', false, true), 'Mail and Games use this Tor. Restart Firefox, then move them to another exit.')
+  assert.equal(inUseWords([], 1, 'tor', false, true), 'A deleted container is on Tor. Restart Firefox, then remove its exit in the table above.')
+  assert.equal(inUseWords([], 2, 'exit', false, true), '2 deleted containers use this exit. Restart Firefox, then remove their exits in the table above.')
+  assert.equal(inUseWords(['Work'], 2, 'exit', false, true), 'Work and 2 deleted containers use this exit. Restart Firefox, then move Work to another exit and remove the deleted containers\' exits in the table above.')
+  // with no room left a restart changes nothing
+  assert.equal(inUseWords(['Work'], 1, 'tor', true, true), inUseWords(['Work'], 1, 'tor', true))
+  assert.equal(HELD.restart, 'To allow it without an exit, restart Firefox first.')
 })

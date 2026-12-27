@@ -153,6 +153,7 @@ function world (storage = {}, windows = [], rig) {
         return w.identities.map(id => ({ cookieStoreId: id, name: id }))
       },
       onUpdated: ev('identityUpdated'),
+      onCreated: ev('identityCreated'),
       onRemoved: ev('identityRemoved')
     },
     runtime: { id: 'bulkhead@test', getManifest: () => ({ version: '0' }), getURL: (/** @type {string} */ p) => `${BASE}${p}`, onMessage: ev('message'), onInstalled: ev('installed'), openOptionsPage: async () => {

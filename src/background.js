@@ -1931,6 +1931,22 @@ browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   updateAllBadges()
 })
 
+// a reused id must not ride the old container's circuits
+browser.contextualIdentities.onCreated.addListener((created) => {
+  const identity = created && created.contextualIdentity
+  const id = identity && identity.cookieStoreId
+  if (typeof id !== 'string') return
+  torLogins.forget(id)
+  seenFor.delete(id)
+  if (!Object.hasOwn(state.containers, id)) return
+  const c = state.containers[id]
+  // that address was seen on the old login
+  if (c.provider === 'tor' && exitState(c).open) c.exitIp = ''
+  names.set(id, identity.name)
+  unlisted.delete(id)
+  updateAllBadges()
+})
+
 // in the same turn Firefox reports it, since a request can come in before
 // the read that follows
 /** @param {string} id @param {ContainerConfig} [had] @returns {boolean} false when there is no room */

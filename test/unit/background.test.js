@@ -2743,6 +2743,69 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   assert.deepEqual(await mute.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, POPUP), { ok: false, error: 'bad assignment', code: 'gone' })
 })
 
+test('a container Firefox creates on a number that has an exit keeps the exit and starts on a Tor login of its own', LIMIT, async () => {
+  const CHECKED = { ...TOR, check: 'torproject' }
+  const THIRD = 'firefox-container-3'
+  const w = world({ containers: { [ID]: CHECKED, [OTHER]: { ...TOR, host: `tor:${PORT.id}`, port: PORT.port }, [THIRD]: ON_EXIT }, customExits: [EXIT], torPorts: [{ id: 'tor', check: 'torproject' }, PORT] })
+  w.answer = () => ({ status: 200, body: JSON.stringify({ IsTor: true, IP: '185.220.101.34' }) })
+  w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+  await w.advance(2000)
+  w.eval(`seenFor.set('${ID}', 'example.com')`)
+  w.eval('updateAllBadges()')
+  await w.advance(50)
+  /** @param {string} cookieStoreId @param {string} [url] */
+  const sent = async (cookieStoreId, url = 'https://example.com/') => {
+    const d = w.request({ cookieStoreId, url })
+    const a = await w.route(d)
+    return [a[0].host, a[0].port, a[0].username, a[0].password, w.gate({ ...d, proxyInfo: w.via(a) }).cancel === true]
+  }
+  const old = { one: await sent(ID), two: await sent(ID, 'https://example.org/'), other: await sent(OTHER), third: await sent(THIRD) }
+  assert.deepEqual(old.one.slice(0, 2), ['127.0.0.1', 9050])
+  assert.deepEqual(await sent(ID), old.one)
+  assert.match(w.badges[4].title, /address for this site last seen 185\.220\.101\.34/)
+  const before = kept(w)
+
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Fresh' } })
+  const now = { one: await sent(ID), two: await sent(ID, 'https://example.org/') }
+  for (const k of /** @type {('one' | 'two')[]} */ (['one', 'two'])) {
+    assert.deepEqual([now[k].slice(0, 3), now[k][4]], [old[k].slice(0, 3), false], k)
+    assert.match(String(now[k][3]), /^[0-9a-f]{32,64}$/, k)
+    assert.notEqual(now[k][3], old[k][3], k)
+  }
+  assert.deepEqual([await sent(OTHER), await sent(THIRD)], [old.other, old.third])
+  assert.deepEqual([w.eval(`state.containers['${ID}'].exitIp`), w.eval(`seenFor.has('${ID}')`), w.eval(`state.containers['${ID}'].health`)], ['', false, 'up'])
+  await w.advance(50)
+  assert.equal(w.badges[4].title, 'On Tor, port 9050')
+  assert.equal((await w.message({ cmd: 'getState' })).names[ID], 'Fresh')
+  assert.deepEqual([kept(w), w.eval('state.removed.size'), Object.keys(w.eval('state.containers'))], [before, 0, [ID, OTHER, THIRD]])
+
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: THIRD, name: 'Third' } })
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: 'firefox-container-9', name: 'Nine' } })
+  for (const odd of [undefined, {}, { contextualIdentity: null }, { contextualIdentity: {} }, { contextualIdentity: { cookieStoreId: 7 } }]) w.fire('identityCreated', odd)
+  await w.advance(50)
+  assert.deepEqual([await sent(THIRD), await sent(ID), kept(w)], [old.third, now.one, before])
+  const names = (await w.message({ cmd: 'getState' })).names
+  assert.deepEqual([names[THIRD], 'firefox-container-9' in names], ['Third', false])
+  assert.deepEqual(await w.route(w.request({ cookieStoreId: 'firefox-container-9' })), { type: 'direct' })
+
+  // a refused exit keeps its address, since the title names it
+  w.eval(`markHealth('${ID}', 'nottor', '', '198.51.100.77')`)
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Fresh' } })
+  await w.advance(50)
+  assert.match(w.badges[4].title, /^Blocked: not a Tor exit\. The Tor Project does not list 198\.51\.100\.77 /)
+  const shut = w.request()
+  assert.deepEqual(w.gate({ ...shut, proxyInfo: w.via(await w.route(shut)) }), { cancel: true })
+
+  // settings aren't read yet, so there's no login to forget
+  const early = world({ containers: { [ID]: TOR } })
+  early.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: 'Early' } })
+  assert.deepEqual([early.eval('state.ready'), early.eval('torLogins.ids().length')], [false, 0])
+  await early.advance(50)
+  const d = early.request()
+  const a = await early.route(d)
+  assert.deepEqual([a[0].host, a[0].port, early.gate({ ...d, proxyInfo: early.via(a) }), early.eval('state.removed.size'), Object.keys(early.store.containers)], ['127.0.0.1', 9050, {}, 0, [ID]])
+})
+
 test('"Remove exit" for a container Firefox does not list closes its number, so a tab still open in it goes nowhere', LIMIT, async () => {
   const ours = { value: 'proxy_only', levelOfControl: 'controlled_by_this_extension' }
   const off = { value: false, levelOfControl: 'controlled_by_this_extension' }
@@ -3688,6 +3751,23 @@ test('a listed container that is called "Deleted container" is still named among
   await w.eval('updateAllBadges()')
   await w.advance(50)
   assert.equal(w.badges[6].title.split('Deleted container').length, 5)
+})
+
+test('a container made on a number that was seen unlisted is not counted as a deleted one', LIMIT, async () => {
+  const DEAD = 'firefox-container-7'
+  const DEAD2 = 'firefox-container-8'
+  const w = world({ containers: { [DEAD]: ON_EXIT, [DEAD2]: ON_EXIT, [OTHER]: ON_EXIT }, customExits: [EXIT] })
+  w.identities = [ID, OTHER]
+  w.tabs = [{ id: 6, cookieStoreId: 'firefox-container-3', url: 'https://example.net/' }]
+  await w.advance(50)
+  assert.deepEqual((await w.message({ cmd: 'getState' })).unlisted, [DEAD, DEAD2])
+  w.identities = [ID, OTHER, DEAD]
+  w.fire('identityCreated', { contextualIdentity: { cookieStoreId: DEAD, name: 'Deleted container' } })
+  await w.advance(50)
+  assert.deepEqual((await w.message({ cmd: 'getState' })).unlisted, [DEAD2])
+  for (const id of [DEAD, DEAD2]) w.eval(`markHealth('${id}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await w.advance(50)
+  assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Deleted container')
 })
 
 test('a container\'s name is drawn in a refusal and in the notice as the pages draw it', LIMIT, async () => {

@@ -281,8 +281,8 @@
 
   function unassigned () {
     const st0 = /** @type {StateSnapshot} */ (snapshot)
-    const head = [containerRow(statusOf(undefined)), h('p', { class: 'sub', text: fmt.noExitWords(cookieStoreId) })]
-    if (st0.damaged) return head
+    const head = [containerRow(statusOf(undefined)), h('p', { class: 'sub', text: fmt.noExitWords(cookieStoreId, left) })]
+    if (st0.damaged || left) return head
     const rows = fmt.providerRows({
       torEnabled: st0.torEnabled,
       mullvadDown: fmt.mullvadAllDown(st0.containers),

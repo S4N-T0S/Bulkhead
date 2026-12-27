@@ -1200,6 +1200,7 @@ test('a tab with no exit is told what that means, in its own number', () => {
   assert.equal(noExitWords('firefox-container-3'), `This container has no exit, meaning no server of its own to go out through. It uses ${ORDINARY}. Once it has an exit, Bulkhead blocks it if that exit stops working.`)
   assert.equal(noExitWords('firefox-private'), `Private windows have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`)
   assert.equal(noExitWords('firefox-default'), `Tabs outside any container have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`)
+  assert.equal(noExitWords('firefox-container-3', true), 'This container no longer exists, so it cannot be given an exit. Close this tab.')
 })
 
 test('the provider rows of a tab with no exit speak up only when something is wrong', () => {

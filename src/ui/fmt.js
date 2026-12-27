@@ -907,8 +907,9 @@
     ]
   }
 
-  /** @param {string} id @returns {string} */
-  function noExitWords (id) {
+  /** @param {string} id @param {boolean} [gone] @returns {string} */
+  function noExitWords (id, gone) {
+    if (gone) return `${NO_CONTAINER} Close this tab.`
     const many = (/** @type {string} */ who) => `${who} have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`
     if (id === 'firefox-private') return many('Private windows')
     if (!id.startsWith('firefox-container-')) return many('Tabs outside any container')

@@ -1741,3 +1741,14 @@ test('the containers a new check starts with are named once each, and deleted on
   assert.equal(checkedNow(['Work'], 1), 'Work and a deleted container are checked one at a time when you press the button.')
   assert.equal(checkedNow(['Work', 'Banking'], 2), 'Work, Banking and 2 deleted containers are checked one at a time when you press the button.')
 })
+
+test('the blocked page tells of "Load without an exit" only where it has the button', () => {
+  for (const [reason, container, without] of /** @type {[string, boolean, string][]} */ ([
+    ['no-exit-since-reset', false, 'Open the page again. This request had no container, so there is no exit to choose for it.']
+  ])) {
+    assert.equal(blockedWords(reason, undefined, { container, target: false }).advice, without)
+    assert.match(blockedWords(reason, undefined, { container, target: true }).advice, /Press Load without an exit /)
+  }
+  const reset = blockedWords('no-exit-since-reset', undefined, { container: true })
+  assert.equal(blockedWords('no-exit-since-reset', undefined, { container: true, target: false }).advice, reset.advice)
+})

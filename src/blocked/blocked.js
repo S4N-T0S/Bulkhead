@@ -58,7 +58,7 @@
   function draw () {
     const c = last ? own(last) : undefined
     const port = last ? portOf(last, c) : undefined
-    const words = fmt.blockedWords(shown, c, { container: container !== '', port, via: shown === 'rerouted' ? via : undefined })
+    const words = fmt.blockedWords(shown, c, { container: container !== '', port, via: shown === 'rerouted' ? via : undefined, target: safeTarget !== '' })
     // keep the slug for bug reports, but it is not an explanation
     write($('reason'), words.label)
     $('reason').title = shown

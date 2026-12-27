@@ -401,7 +401,7 @@ declare var fmt: {
   cardHead(c: ContainerView): { place: string, addr: string, cc: string }
   cardCheck(c: ContainerView): { text: string, warn: boolean, link: string, name: string }
   torLabel(port: { user?: unknown, label?: unknown, port?: unknown } | undefined): string
-  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
+  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
   blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
   inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor'): string

@@ -1029,6 +1029,11 @@
   const UNRECORDED = 'Press Re-check and retry. Bulkhead blocked this request but did not record why.'
   const AFTER_RESET = `Choose an exit for this container in Settings. The page loads by itself once that exit works. The assignments were reset, so without an exit it would use ${ORDINARY}.`
   const AFTER_RESET_BARE = 'Press Load without an exit to try again. This request had no container, so there is no exit to choose for it.'
+  // for a blocked page with no address to load
+  /** @type {Record<string, string>} */
+  const NO_TARGET = {
+    'no-exit-since-reset': 'Open the page again. This request had no container, so there is no exit to choose for it.'
+  }
   // a page opened on one of these loads by itself, so its box is no alarm
   const AMBER = new Set(['proxy-unverified', 'tor-checking', 'no-exit-since-reset'])
   const TRY_AGAIN = new Set(['rerouted', 'tor-not-exit', 'pages-failing'])
@@ -1069,7 +1074,7 @@
   /**
    * @param {string} reason
    * @param {ContainerView | undefined} c
-   * @param {{ container: boolean, port?: TorPortView, via?: string }} x
+   * @param {{ container: boolean, port?: TorPortView, via?: string, target?: boolean }} x
    * @returns {{ label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }}
    */
   function blockedWords (reason, c, x) {
@@ -1080,6 +1085,7 @@
     const own = exitAdvice(reason, c, x.port)
     let advice = own === undefined ? EXPLAIN[reason] || UNRECORDED : own || `Press ${retry}.`
     if (reset) advice = x.container ? AFTER_RESET : AFTER_RESET_BARE
+    if (x.target === false && reset && !x.container) advice = NO_TARGET[reason]
     if (reason === 'rerouted' && x.via !== undefined) advice += ` The other route: ${x.via || 'no proxy at all'}.`
     // the port answers again, so what stops the container is a check nobody has run
     const label = own !== undefined && own.startsWith('Press Re-check and retry. Something is listening') ? 'Tor check not run yet' : reasonLabel(reason)

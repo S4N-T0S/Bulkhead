@@ -1301,6 +1301,8 @@ function lookFound (port, found, pressed) {
       if (opensWith(c) === 'unchecked') markHealth(id, 'unchecked', '')
       else if (pressed) probe(id, { asked: true })
       else updateBadgesFor(id)
+    } else {
+      updateBadgesFor(id)
     }
   }
 }

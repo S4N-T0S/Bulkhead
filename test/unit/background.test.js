@@ -4554,6 +4554,19 @@ test('a container made on a number that was seen unlisted is not counted as a de
   assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Deleted container')
 })
 
+test('the toolbar title follows a look that found Tor, with no tab event', LIMIT, async () => {
+  const w = world({ containers: { [ID]: TOR } })
+  w.tabs = [{ id: 5, cookieStoreId: ID, url: 'https://example.org/' }]
+  await w.advance(50)
+  assert.equal(w.badges[5].title, 'Sent to port 9050')
+  w.answer = () => ({ status: 501, statusText: 'Tor is not an HTTP Proxy' })
+  const done = w.message({ cmd: 'lookForTor', ports: [9050] })
+  await w.advance(400)
+  await done
+  await w.advance(50)
+  assert.equal(w.badges[5].title, 'Sent to Tor, port 9050')
+})
+
 test('a title left alone past midnight gets the day of its check', LIMIT, async () => {
   const w = world({ containers: { [ID]: { ...TOR, check: 'torproject' } }, torPorts: [{ id: 'tor', check: 'torproject' }] })
   w.answer = () => ({ status: 200, body: JSON.stringify({ IsTor: true, IP: '185.220.101.34' }) })

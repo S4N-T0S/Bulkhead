@@ -174,8 +174,15 @@
   function contextName (id) {
     if (id === 'firefox-default') return 'No container'
     if (id === 'firefox-private') return 'Private windows'
-    return id
+    return fmt.goneName(id, listed)
   }
+
+  /** @param {string} id @returns {boolean} */
+  function deleted (id) {
+    return listed && id !== 'firefox-default' && id !== 'firefox-private' && !identities.some(i => i.cookieStoreId === id)
+  }
+
+  const REMOVE_BELOW = 'Remove its exit in the table below.'
 
   // -- offline warnings
 
@@ -224,10 +231,16 @@
       // two containers can share a name, and their banners must not compare equal
       b.dataset.for = id
       const p = document.createElement('div')
-      p.textContent = host
-        ? `Mullvad appears to have renamed ${c.host} to ${host}. Traffic for “${who}” is blocked until you confirm, because a different server name is also what a real misroute looks like.`
-        : `“${who}” is blocked: traffic came out at a different server than ${c.host}. Its server may have been retired. Pick another to carry on.`
+      p.textContent = deleted(id)
+        ? `A deleted container is still set to use ${c.host}, ${host ? `which Mullvad appears to have renamed to ${host}` : 'and its traffic came out at a different server'}. ${REMOVE_BELOW}`
+        : host
+          ? `Mullvad appears to have renamed ${c.host} to ${host}. Traffic for “${who}” is blocked until you confirm, because a different server name is also what a real misroute looks like.`
+          : `“${who}” is blocked: traffic came out at a different server than ${c.host}. Its server may have been retired. Pick another to carry on.`
       b.append(p)
+      if (deleted(id)) {
+        box.push(b)
+        continue
+      }
       const row = document.createElement('div')
       row.className = 'row'
       if (host) {
@@ -261,10 +274,16 @@
       const p = document.createElement('div')
       const b = document.createElement('strong')
       b.textContent = o.host
+      const gone = deleted(o.cookieStoreId)
+      const whose = gone ? 'a deleted container' : `“${who}”`
       p.append(b, document.createTextNode((o.listed
-        ? `: Mullvad has taken the server set for “${who}” out of service. `
-        : `: the server set for “${who}” has left Mullvad's server list. `) + trafficNote(c, o.listed)))
+        ? `: Mullvad has taken the server set for ${whose} out of service. `
+        : `: the server set for ${whose} has left Mullvad's server list. `) + (gone ? REMOVE_BELOW : trafficNote(c, o.listed))))
       banner.append(p)
+      if (gone) {
+        box.push(banner)
+        continue
+      }
 
       const row = document.createElement('div')
       row.className = 'row'
@@ -774,7 +793,8 @@
     nameOf: (id) => {
       const ident = identities.find(i => i.cookieStoreId === id)
       return ident ? ident.name : contextName(id)
-    }
+    },
+    goneOf: deleted
   })
 
   async function land () {
@@ -810,7 +830,7 @@
       const tr = body.insertRow()
       tr.insertCell().textContent = new Date(b.t).toLocaleTimeString()
       tr.insertCell().textContent = fmt.reasonLabel(b.reason)
-      tr.insertCell().textContent = names.get(b.container) || (b.container ? 'Deleted container' : '—')
+      tr.insertCell().textContent = names.get(b.container) || (b.container ? contextName(b.container) : '—')
       tr.insertCell().textContent = b.type || ''
       const urlCell = tr.insertCell()
       urlCell.className = 'urlcell'

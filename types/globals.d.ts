@@ -357,8 +357,10 @@ declare var fmt: {
   REMOVE: string
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
-  GONE: { name: string, pill: string, text: string }
+  GONE: { name: string, pill: string, badge: string, text: string }
+  goneName(id: string, listed: boolean): string
   tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean }[]
+  nameList(names: string[], gone?: number): string
   frontClock(): { see(front: boolean, now: number): void, settled(now: number): boolean }
   pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean }): boolean
   bounced(detail: number, openedAt: number, now: number): boolean
@@ -401,7 +403,8 @@ declare var fmt: {
   blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
   blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
-  nameList(names: string[]): string
+  inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor'): string
+  checkedNow(names: string[], gone: number): string
   usedBy(assigned: Map<string, string[]>, names: Record<string, string>): Record<string, string[]>
 }
 
@@ -464,6 +467,8 @@ declare var parts: {
 interface CardWorld {
   snapshot: StateSnapshot
   nameOf(id: string): string
+  /** True when Firefox no longer lists it */
+  goneOf(id: string): boolean
 }
 interface CardEditor {
   el: HTMLElement
@@ -480,7 +485,7 @@ declare var cardForms: {
 
 // options/cards.js
 declare var providerCards: {
-  init(o: { mount: HTMLElement, said: HTMLElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, nameOf: (id: string) => string }): void
+  init(o: { mount: HTMLElement, said: HTMLElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, nameOf: (id: string) => string, goneOf: (id: string) => boolean }): void
   /** keep: a redraw nobody pressed for, which leaves an open list and an open form alone */
   render(snapshot: StateSnapshot, focus?: { keep?: boolean, cx?: boolean, sel?: string | string[] }): void
   /** A place from openSettings: tor-add, custom, damaged, checks:tor:<id> or checks:custom:<id> */
@@ -505,8 +510,8 @@ interface PickerOptions {
   recents: string[]
   favorites: string[]
   currentHost: string
-  /** host -> names of the other contexts already using it */
-  assigned?: Record<string, string[]>
+  /** host -> who else uses it, worded to follow "used by", and how many */
+  assigned?: Record<string, { who: string, n: number }>
   onPick(host: string): void
   onFavorite(host: string, on: boolean): void
 }
@@ -613,6 +618,8 @@ interface StateSnapshot {
   reroutedTabs: Record<string, { id: string, via: string, at: number, main: boolean }>
   /** Context names as the badge titles them; filled a beat after hydrate */
   names: Record<string, string>
+  /** Ids in names that Firefox doesn't list */
+  unlisted: string[]
   privateAllowed: boolean
   prefsAck: boolean
   recents: string[]

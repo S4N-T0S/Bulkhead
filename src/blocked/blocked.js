@@ -111,8 +111,11 @@
       browser.contextualIdentities.get(container).then((ident) => {
         name = fmt.shown(ident.name)
         $('container').replaceChildren(...[h('span', { text: name }), nameTag(container, name)].filter(Boolean))
-      }, () => {
-        if (!gone) write($('container'), container)
+      }, async () => {
+        const listed = await browser.contextualIdentities.query({}).then(() => true, () => false)
+        if (gone) return
+        name = fmt.goneName(container, listed)
+        write($('container'), name)
       })
     }
     if (name) write($('container'), name)

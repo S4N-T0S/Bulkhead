@@ -2250,7 +2250,7 @@ test('a command that changes an assignment or the circuits answers once the chan
   assert.equal(w.eval(`state.containers['${ID}'].host`), 'mullvad-direct')
 })
 
-test('a container Firefox reports removed is blocked for the rest of the session, and its id is nobody\'s to go direct on', LIMIT, async () => {
+test('a container Firefox reports removed is blocked, its exit is replaced by a mark, and its id is nobody\'s to go direct on', LIMIT, async () => {
   const THIRD = 'firefox-container-3'
   const w = world({ containers: { [ID]: RELAY, [OTHER]: TOR, [THIRD]: ON_EXIT, 'firefox-default': TUNNEL, 'firefox-private': RELAY2 }, customExits: [EXIT] })
   w.answer = named
@@ -2315,7 +2315,7 @@ test('a container Firefox reports removed is blocked for the rest of the session
   assert.equal(kept(w), before)
   await w.advance(20)
   assert.equal(w.badges[4].text, '!')
-  assert.match(w.badges[4].title, /^Blocked/)
+  assert.equal(w.badges[4].title, 'Blocked: container deleted. Close this tab.')
   assert.ok(!w.badges[5].title.includes('elsewhere'), w.badges[5].title)
   await w.advance(24 * 60 * 60 * 1000)
   stopped()
@@ -2644,7 +2644,7 @@ test('an exit left for a container Firefox does not list can be taken off, and n
     await w.advance(8000)
     assert.deepEqual([w.eval(`'${DEAD}' in state.containers`), w.eval('state.removed.size + state.removedOn.size'), w.webrtc, w.prediction], [true, 0, ours, off], String(start))
     const h = await w.message({ cmd: 'getHardening' })
-    assert.deepEqual([h.webRTC.on, h.webRTC.lockedBy, h.prediction.lockedBy], [true, ['Tor, port 9051'], ['Tor, port 9051']])
+    assert.deepEqual([h.webRTC.on, h.webRTC.lockedBy, h.prediction.lockedBy], [true, ['Deleted container'], ['Deleted container']])
     assert.deepEqual(h.heldBy, { names: [], stored: true, gone: false })
     assert.match((await w.message({ cmd: 'setLimitWebRTC', on: false })).error, LOCKED)
     assert.equal((await w.message({ cmd: 'setTorEnabled', on: false })).ok, false)
@@ -2672,8 +2672,8 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   blind.identities = null
   await blind.advance(8000)
   h = await blind.message({ cmd: 'getHardening' })
-  assert.deepEqual([h.webRTC.lockedBy, h.heldBy], [['Tor, port 9051'], { names: ['Tor, port 9051'], stored: false, gone: false }])
-  assert.match((await blind.message({ cmd: 'setLimitWebRTC', on: false })).error, /^Locked on while Tor, port 9051 is on Tor\. /)
+  assert.deepEqual([h.webRTC.lockedBy, h.heldBy], [[DEAD], { names: [DEAD], stored: false, gone: false }])
+  assert.match((await blind.message({ cmd: 'setLimitWebRTC', on: false })).error, /^Locked on while firefox-container-7 is on Tor\. /)
   h = await w.message({ cmd: 'setLimitWebRTC', on: true })
   assert.deepEqual([h.ok === false, h.webRTC.on, w.webrtc], [false, true, ours])
   h = await w.message({ cmd: 'setLimitWebRTC', on: false })
@@ -2742,6 +2742,78 @@ test('an exit left for a container Firefox does not list can be taken off, and n
   mute.fire('identityRemoved', { contextualIdentity: { cookieStoreId: DEAD } })
   await mute.advance(50)
   assert.deepEqual(await mute.message({ cmd: 'assign', cookieStoreId: DEAD, host: 'mullvad-direct' }, POPUP), { ok: false, error: 'bad assignment', code: 'gone' })
+})
+
+test('a container Firefox does not list is named as its row in the table is, never after its exit', LIMIT, async () => {
+  const DEAD = 'firefox-container-7'
+  const DEAD2 = 'firefox-container-8'
+  const ON_PORT = { ...TOR, host: `tor:${PORT.id}`, port: PORT.port }
+  const lone = 'Remove its exit in the table above first.'
+  const w = world({ containers: { [DEAD]: ON_EXIT, [OTHER]: RELAY }, customExits: [EXIT], torPorts: [PORT] })
+  w.identities = [ID, OTHER]
+  w.answer = named
+  w.tabs = [{ id: 5, cookieStoreId: OTHER, url: 'https://example.org/' }, { id: 6, cookieStoreId: 'firefox-container-3', url: 'https://example.net/' }]
+  await w.advance(50)
+  assert.deepEqual((await w.message({ cmd: 'getState' })).names, { [DEAD]: 'Deleted container', [OTHER]: OTHER })
+  assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).error, `A deleted container uses this exit. ${lone}`)
+  w.eval(`markHealth('${DEAD}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await w.advance(50)
+  assert.match(w.badges[5].title, /^Protected: se-got-wg-001 · checked \S+( \S+)? · blocked elsewhere: Deleted container$/)
+  assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container')
+
+  await w.set({ containers: { [DEAD]: ON_EXIT, [ID]: ON_EXIT, [DEAD2]: ON_PORT } })
+  await w.advance(50)
+  assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).error, `${ID} and a deleted container use this exit. Move ${ID} to another exit first, and remove the deleted container's exit in the table above.`)
+  assert.equal((await w.message({ cmd: 'removeTorPort', id: PORT.id })).error, `A deleted container uses this Tor. ${lone}`)
+  assert.equal((await w.message({ cmd: 'setTorEnabled', on: false })).error, `A deleted container is on Tor. ${lone}`)
+  const h = await w.message({ cmd: 'getHardening' })
+  assert.deepEqual([h.webRTC.lockedBy, h.heldBy], [['Deleted container'], { names: [], stored: true, gone: false }])
+  await w.set({ containers: { [DEAD]: ON_EXIT, [DEAD2]: ON_EXIT, [ID]: ON_PORT, [OTHER]: ON_PORT } })
+  await w.advance(50)
+  assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).error, '2 deleted containers use this exit. Remove their exits in the table above first.')
+  assert.equal((await w.message({ cmd: 'removeTorPort', id: PORT.id })).error, `${ID} and ${OTHER} use this Tor. Move them to another exit first.`)
+  assert.deepEqual([w.store.customExits, w.store.torPorts.length, w.store.torEnabled], [[EXIT], 1, undefined])
+  for (const id of [DEAD, DEAD2]) w.eval(`markHealth('${id}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await w.advance(50)
+  assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container')
+  assert.deepEqual((await w.message({ cmd: 'getState' })).unlisted, [DEAD, DEAD2])
+  for (const cookieStoreId of [ID, OTHER]) {
+    w.fire('identityUpdated', { contextualIdentity: { cookieStoreId, name: 'Twin' } })
+    w.eval(`markHealth('${cookieStoreId}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+  }
+  await w.advance(50)
+  assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Twin, Twin')
+
+  const blind = world({ containers: { [DEAD]: ON_EXIT, [ID]: ON_EXIT }, customExits: [EXIT] })
+  blind.identities = null
+  await blind.advance(50)
+  assert.deepEqual((await blind.message({ cmd: 'getState' })).names, { [DEAD]: DEAD, [ID]: ID })
+  assert.equal((await blind.message({ cmd: 'customDelete', id: EXIT.id })).error, `${DEAD} and ${ID} use this exit. Move them to another exit first.`)
+})
+
+test('the notice for a server Mullvad took away tells a deleted container to have its exit removed', LIMIT, async () => {
+  const DEAD = 'firefox-container-7'
+  const out = { ts: T0 - HOUR, relays: [{ ...STORED[0], active: false }] }
+  /** @param {Record<string, unknown>} containers @param {unknown} relayCache @returns {Promise<string[]>} */
+  const told = async (containers, relayCache) => {
+    const w = world({ containers, relayCache })
+    w.identities = [ID]
+    /** @type {string[]} */
+    const said = []
+    w.ctx.browser.notifications.create = (/** @type {string} */ id, /** @type {{ title: string, message: string }} */ o) => said.push(o.title, o.message)
+    mullvad(w)
+    await w.advance(40_000)
+    return said
+  }
+  assert.deepEqual(await told({ [DEAD]: RELAY }, out), ['se-got-wg-001 is out of service', 'The server set for a deleted container is out of service. Remove its exit in Bulkhead\'s settings.'])
+  assert.deepEqual(await told({ [ID]: RELAY }, out), ['se-got-wg-001 is out of service', `The server set for "${ID}" is out of service. Pick another in Bulkhead's settings.`])
+  assert.deepEqual(await told({ [DEAD]: RELAY2 }, listAged(25)), ['se-sto-wg-001 has left Mullvad\'s server list', 'The server set for a deleted container is no longer listed. Remove its exit in Bulkhead\'s settings.'])
+  assert.deepEqual(await told({ [ID]: RELAY2 }, listAged(25)), ['se-sto-wg-001 has left Mullvad\'s server list', `The server set for "${ID}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`])
+  // the one that still exists is named, whatever the order
+  for (const containers of [{ [DEAD]: RELAY, [ID]: RELAY }, { [ID]: RELAY, [DEAD]: RELAY }, { [DEAD]: RELAY, 'firefox-container-8': RELAY, [ID]: RELAY }]) {
+    assert.deepEqual(await told(containers, out), ['se-got-wg-001 is out of service', `The server set for "${ID}" is out of service. Pick another in Bulkhead's settings.`], Object.keys(containers).join())
+  }
+  assert.deepEqual(await told({ [DEAD]: RELAY, 'firefox-container-8': RELAY }, out), ['se-got-wg-001 is out of service', 'The server set for a deleted container is out of service. Remove its exit in Bulkhead\'s settings.'])
 })
 
 test('a container with no exit that is removed while the first read waits for Firefox holds nothing', LIMIT, async () => {
@@ -3494,4 +3566,44 @@ test('a page that is neither the popup nor Settings is told how the container of
   assert.deepEqual(await d.message({ cmd: 'resetAssignments' }, SETTINGS), { ok: true })
   const after = await d.message({ cmd: 'getState' }, blockedIn(9, ID))
   assert.deepEqual([after.ready, after.damaged, after.damagedSince, after.wasReset, after.containers], [true, '', '', true, {}])
+})
+
+const CLOSED = 'firefox-container-7'
+
+test('a listed container that is called "Deleted container" is still named among those blocked elsewhere', LIMIT, async () => {
+  const w = world({ containers: { [CLOSED]: ON_EXIT, 'firefox-container-8': ON_EXIT, [ID]: ON_EXIT, [OTHER]: ON_EXIT }, customExits: [EXIT] })
+  w.identities = [ID, OTHER, 'firefox-container-3']
+  const get = w.ctx.browser.contextualIdentities.get
+  w.ctx.browser.contextualIdentities.get = async (/** @type {string} */ id) => ({ ...await get(id), name: fmt.GONE.name })
+  w.tabs = [{ id: 6, cookieStoreId: 'firefox-container-3', url: 'https://example.net/' }]
+  await w.advance(50)
+  for (const id of [CLOSED, 'firefox-container-8', ID, OTHER]) w.eval(`markHealth('${id}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await w.advance(50)
+  assert.equal(w.badges[6].title, 'Not protected: no exit set here · blocked elsewhere: Deleted container, Deleted container, Deleted container')
+  // a deleted one that Firefox lists again under that name
+  w.identities = [ID, OTHER, CLOSED, 'firefox-container-3']
+  await w.eval(`containerName('${CLOSED}')`)
+  await w.eval('updateAllBadges()')
+  await w.advance(50)
+  assert.equal(w.badges[6].title.split('Deleted container').length, 5)
+})
+
+test('a container\'s name is drawn in a refusal and in the notice as the pages draw it', LIMIT, async () => {
+  const w = world({ containers: { [ID]: ON_EXIT, [OTHER]: RELAY }, customExits: [EXIT], relayCache: { ts: T0 - HOUR, relays: [{ ...STORED[0], active: false }] } })
+  /** @type {any[]} */
+  const notices = []
+  w.ctx.browser.notifications.create = (/** @type {string} */ _, /** @type {unknown} */ n) => notices.push(n)
+  w.ctx.browser.contextualIdentities.get = async (/** @type {string} */ id) => ({ cookieStoreId: id, name: 'safe\u202Egnp.exe' })
+  mullvad(w)
+  await w.advance(40_000)
+  assert.equal((await w.message({ cmd: 'customDelete', id: EXIT.id })).error, 'safegnp.exe uses this exit. Move it to another exit first.')
+  assert.match(notices[0].message, /^The server set for "safegnp\.exe" is out of service\./)
+  w.tabs = [{ id: 6, cookieStoreId: 'firefox-container-3', url: 'https://example.net/' }]
+  w.eval(`markHealth('${ID}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await w.eval('updateAllBadges()')
+  await w.advance(50)
+  assert.match(w.badges[6].title, /blocked elsewhere: safegnp\.exe/)
+  await w.set({ containers: { [ID]: TOR } })
+  await w.advance(50)
+  assert.match((await w.message({ cmd: 'setLimitWebRTC', on: false })).error, /while safegnp\.exe is on Tor\./)
 })

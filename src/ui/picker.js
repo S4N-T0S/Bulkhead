@@ -81,27 +81,26 @@
       return b
     }
 
-    /** @param {string} host @returns {string[] | undefined} */
+    /** @param {string} host @returns {{ who: string, n: number } | undefined} */
     function inUse (host) {
-      const names = assigned[host]
-      return Array.isArray(names) && names.length ? names : undefined
+      return Object.hasOwn(assigned, host) ? assigned[host] : undefined
     }
 
     // The current host only shows up in `assigned` when it is already
     // shared; re-picking it never asks.
-    /** @param {string} host @returns {string[] | undefined} */
+    /** @param {string} host @returns {{ who: string, n: number } | undefined} */
     function confirmable (host) {
       return host === opts.currentHost ? undefined : inUse(host)
     }
 
     /** @param {HTMLButtonElement} b @param {string} host */
     function markInUse (b, host) {
-      const names = inUse(host)
-      if (!names) return
+      const users = inUse(host)
+      if (!users) return
       const who = document.createElement('span')
       who.className = 'inuse'
-      who.textContent = `used by ${fmt.nameList(names)}`
-      who.title = `Used by ${fmt.nameList(names)}`
+      who.textContent = `used by ${users.who}`
+      who.title = `Used by ${users.who}`
       b.append(who)
       if (confirmable(host)) b.setAttribute('aria-expanded', 'false')
     }
@@ -117,14 +116,14 @@
 
     /** @param {HTMLButtonElement} b @param {string} host @param {MouseEvent} e */
     function pick (b, host, e) {
-      const names = confirmable(host)
-      if (!names) opts.onPick(host)
-      else if (!pending || pending.row !== b) openConfirm(b, host, names, 'row')
+      const users = confirmable(host)
+      if (!users) opts.onPick(host)
+      else if (!pending || pending.row !== b) openConfirm(b, host, users, 'row')
       else if (!bounce(e)) closeConfirm()
     }
 
-    /** @param {HTMLButtonElement} row @param {string} host @param {string[]} names @param {'row' | 'search'} origin */
-    function openConfirm (row, host, names, origin) {
+    /** @param {HTMLButtonElement} row @param {string} host @param {{ who: string, n: number }} users @param {'row' | 'search'} origin */
+    function openConfirm (row, host, users, origin) {
       closeConfirm()
       const wrap = row.closest('.picker-rowwrap')
       if (!wrap) return
@@ -136,7 +135,7 @@
       block.setAttribute('aria-label', `Share ${host}?`)
       const why = document.createElement('p')
       why.id = 'picker-confirm-why'
-      why.textContent = `Already used by ${fmt.nameList(names)}. Share it and ${names.length > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.`
+      why.textContent = `Already used by ${users.who}. Share it and ${users.n > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.`
 
       const keep = document.createElement('button')
       keep.textContent = 'Keep looking'
@@ -348,8 +347,8 @@
         const first = list.querySelector('.picker-row:not(.picker-tunnel)')
         if (!(first instanceof HTMLButtonElement) || !first.dataset.host) return
         const host = first.dataset.host
-        const names = confirmable(host)
-        if (names) openConfirm(first, host, names, 'search')
+        const users = confirmable(host)
+        if (users) openConfirm(first, host, users, 'search')
         else opts.onPick(host)
       }
     })

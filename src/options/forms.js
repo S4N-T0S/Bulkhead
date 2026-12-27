@@ -125,7 +125,7 @@
    * @param {string} v
    * @param {any} target
    * @param {string} key
-   * @param {{ snapshot: StateSnapshot, nameOf: (id: string) => string }} world
+   * @param {{ snapshot: StateSnapshot, nameOf: (id: string) => string, goneOf: (id: string) => boolean }} world
    * @returns {{ tone: string, lead: string, items: string[] }}
    */
   function costOf (kind, v, target, key, world) {
@@ -140,11 +140,12 @@
           target.found === null ? 'Bulkhead cannot ask this port from here, so "This computer only" checks nothing.' : ''
         ].filter(Boolean) }
       }
-      const on = Object.keys(snap.containers).filter(id => snap.containers[id].provider === 'tor' && snap.containers[id].host === key).map(world.nameOf)
+      const on = Object.keys(snap.containers).filter(id => snap.containers[id].provider === 'tor' && snap.containers[id].host === key)
+      const live = on.filter(id => !world.goneOf(id)).map(world.nameOf)
       return { tone: 'warn', lead: 'What this costs', items: [
         `It runs when a container is put on this Tor, when Firefox starts and when you press Re-check. ${v === 'onion' ? 'Nobody sees the exit address, because an onion address is reached inside Tor.' : `Each time, ${who} sees the exit address.`}`,
         v === 'torproject' ? 'Containers on this Tor are blocked until it says the address is a Tor exit.' : `Containers on this Tor are blocked until ${who} has answered through the port.`,
-        on.length && v !== target.check ? `${fmt.nameList(on)} ${on.length > 1 ? 'are checked one at a time' : 'is checked'} when you press the button.` : '',
+        on.length && v !== target.check ? fmt.checkedNow(live, on.length - live.length) : '',
         ...shared
       ].filter(Boolean) }
     }
@@ -176,7 +177,7 @@
   // the select edits the draft only, since Firefox moves a closed select on
   // every arrow key
   /**
-   * @param {{ kind: 'tor' | 'custom', key: string, label: string, target: () => any, draft: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string }, send: (msg: object) => Promise<any>, done: (changed: boolean) => void, refused?: () => void }} o
+   * @param {{ kind: 'tor' | 'custom', key: string, label: string, target: () => any, draft: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string, goneOf: (id: string) => boolean }, send: (msg: object) => Promise<any>, done: (changed: boolean) => void, refused?: () => void }} o
    * @returns {{ el: HTMLElement, patch: () => void }}
    */
   function chooser (o) {
@@ -303,7 +304,7 @@
   // built once per opening and only patched after, so what was typed, the
   // caret and the undo history outlive every redraw
   /**
-   * @param {{ key: string, exit: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string }, send: (msg: object) => Promise<any>, saved: (id: string) => void, cancelled: () => void }} o
+   * @param {{ key: string, exit: any, world: () => { snapshot: StateSnapshot, nameOf: (id: string) => string, goneOf: (id: string) => boolean }, send: (msg: object) => Promise<any>, saved: (id: string) => void, cancelled: () => void }} o
    * @returns {{ el: HTMLElement, patch: () => void }}
    */
   function exitForm (o) {

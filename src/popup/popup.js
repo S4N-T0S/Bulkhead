@@ -66,7 +66,8 @@
       // a container tab whose identity cannot be read still has a routable
       // cookieStoreId, so fall back to managing it by id rather than
       // pretending there is nothing here
-      identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: cookieStoreId, colorCode: '' }
+      const listed = Boolean(got) || await browser.contextualIdentities.query({}).then(() => true, () => false)
+      identity = got ? { cookieStoreId, name: fmt.shown(got.name), colorCode: got.colorCode } : { cookieStoreId, name: fmt.goneName(cookieStoreId, listed), colorCode: '' }
     }
     await refresh()
     // keep the health pill honest while the popup sits open
@@ -286,7 +287,7 @@
       // what was last seen, and no look is made for it
       torMissing: providers.torCaption(undefined, st0.torPorts).level === 'warn'
     })
-    const box = h('div', { class: 'prows', role: 'group', ariaLabel: `Give ${who()} an exit` },
+    const box = h('div', { class: 'prows', role: 'group', ariaLabel: `Choose exit for ${who()}` },
       rows.map(r => h('button', { type: 'button', class: 'prow', dataK: `prow:${r.id}`, onclick: () => openPicker(r.id) },
         mark(r.id, 22),
         h('span', { class: 'prow-body' },

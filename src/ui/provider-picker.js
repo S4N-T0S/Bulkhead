@@ -65,9 +65,16 @@
     const offered = () => snap.torEnabled ? ['mullvad', 'tor', 'custom'] : ['mullvad', 'custom']
     const exits = () => snap.customExits.filter(e => typeof e.id === 'string' && e.id !== '')
     const perSite = () => snap.torPerSite
-    const usedBy = () => fmt.usedBy(relaylib.assignedElsewhere(snap.containers, o.store), Object.fromEntries(Object.entries(snap.names).map(([id, name]) => [id, fmt.shown(name)])))
+    /** @returns {Record<string, { who: string, n: number }>} */
+    const usedBy = () => {
+      const names = Object.fromEntries(Object.entries(snap.names).map(([id, name]) => [id, fmt.shown(name)]))
+      return Object.fromEntries([...relaylib.assignedElsewhere(snap.containers, o.store)].map(([host, ids]) => {
+        const live = ids.filter(id => !snap.unlisted.includes(id))
+        return [host, { who: fmt.nameList(fmt.usedBy(new Map([[host, live]]), names)[host], ids.length - live.length), n: ids.length }]
+      }))
+    }
     /** @param {string} host */
-    const others = host => usedBy()[host] || []
+    const others = host => usedBy()[host] || { who: '', n: 0 }
 
     // names and ids come from storage, so nothing is found by a selector built from one
     /** @param {string} key @returns {HTMLElement | null} */
@@ -259,7 +266,7 @@
     function seen (p) {
       if (p.found === true) return { text: 'answers like Tor', bad: false }
       // a closed Tor Browser is the ordinary case, so red is for a Tor that containers wait for
-      if (p.found === false) return { text: pk.looked ? 'still nothing listening' : 'nothing listening', bad: others(`tor:${p.id}`).length > 0 }
+      if (p.found === false) return { text: pk.looked ? 'still nothing listening' : 'nothing listening', bad: others(`tor:${p.id}`).n > 0 }
       return { text: p.found === undefined && pk.looking ? 'asking…' : 'cannot tell', bad: false }
     }
 
@@ -506,7 +513,7 @@
           const shared = others(host)
           const isCur = Boolean(cur) && /** @type {ContainerView} */ (cur).host === host
           const asking = pk.ask === host
-          const needAsk = shared.length > 0 && !isCur
+          const needAsk = shared.n > 0 && !isCur
           const check = fmt.checkWords('custom', e)
           const target = { host, provider: 'custom', label: e.label }
           put(rows, h('div', { class: `picker-rowwrap${asking ? ' open' : ''}` },
@@ -528,10 +535,10 @@
             },
             h('span', { class: 'l1' }, isCur ? h('span', { ariaHidden: 'true', text: '✓' }) : null, h('span', { class: 'nm', text: e.label }), h('span', { class: 'addr', text: `${e.host}:${e.port}` })),
             h('span', { class: 'l2' }, check.warn ? h('span', { class: 'warnword', text: check.text }) : check.text),
-            shared.length ? h('span', { class: 'l2', text: `used by ${fmt.nameList(shared)}` }) : null)))
+            shared.n ? h('span', { class: 'l2', text: `used by ${shared.who}` }) : null)))
           if (asking) {
             put(rows, h('div', { class: 'picker-confirm', id: `${prefix}-share`, role: 'group', ariaLabel: `Share ${e.label}?` },
-              h('p', { text: `Already used by ${fmt.nameList(shared)}. Share it and ${shared.length > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.` }),
+              h('p', { text: `Already used by ${shared.who}. Share it and ${shared.n > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.` }),
               h('div', { class: 'row' },
                 h('button', { type: 'button', dataK: 'share-keep', text: 'Keep looking', onclick: () => {
                   pk.ask = ''

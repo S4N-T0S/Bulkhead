@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, checkedNow
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -944,6 +944,11 @@ test('nameList reads as English for one, two and more names', () => {
   assert.equal(nameList(['Work']), 'Work')
   assert.equal(nameList(['Work', 'Banking']), 'Work and Banking')
   assert.equal(nameList(['Work', 'Banking', 'Shopping']), 'Work, Banking and Shopping')
+  // they share one name, so they are counted
+  assert.equal(nameList([], 1), 'a deleted container')
+  assert.equal(nameList([], 2), '2 deleted containers')
+  assert.equal(nameList(['Work'], 1), 'Work and a deleted container')
+  assert.equal(nameList(['Work', 'Banking'], 2), 'Work, Banking and 2 deleted containers')
 })
 
 test('usedBy names the contexts on each host and never shows a raw id', () => {
@@ -1576,6 +1581,39 @@ test('the Settings table has a row for every exit that is set, also for a contai
   assert.deepEqual([list, assigned], [[work], { 'firefox-container-7': TOR }])
 })
 
+test('a container Firefox does not list has one name on every screen, and goes by its id where Firefox gives no list', () => {
+  assert.equal(goneName('firefox-container-7', true), 'Deleted container')
+  assert.equal(goneName('firefox-container-7', true), GONE.name)
+  assert.equal(goneName('firefox-container-7', false), 'firefox-container-7')
+  assert.equal(goneName('firefox-\u202Econtainer-7', false), 'firefox-container-7')
+  for (const listed of [undefined, null, 0, 1, 'true', [], {}]) assert.equal(goneName('firefox-container-7', /** @type {any} */ (listed)), 'firefox-container-7', String(listed))
+  for (const listed of [true, false]) assert.equal(tableRows([], { 'firefox-container-7': TOR }, listed)[2].name, goneName('firefox-container-7', listed))
+})
+
+test('a refusal for an exit in use reads right for one, for several, and for containers that are deleted', () => {
+  const lone = 'Remove its exit in the table above first.'
+  /** @type {[string[], number, 'exit' | 'port' | 'tor', string][]} */
+  const rows = [
+    [['Work'], 0, 'exit', 'Work uses this exit. Move it to another exit first.'],
+    [['Work', 'Banking'], 0, 'exit', 'Work and Banking use this exit. Move them to another exit first.'],
+    [['Work'], 0, 'port', 'Work uses this Tor. Move it to another exit first.'],
+    [['Work', 'Banking', 'Shopping'], 0, 'port', 'Work, Banking and Shopping use this Tor. Move them to another exit first.'],
+    [['Work'], 0, 'tor', 'Work is on Tor. Move it to another exit first.'],
+    [['Work', 'Banking'], 0, 'tor', 'Work and Banking are on Tor. Move them to another exit first.'],
+    [[], 1, 'exit', `A deleted container uses this exit. ${lone}`],
+    [[], 1, 'port', `A deleted container uses this Tor. ${lone}`],
+    [[], 1, 'tor', `A deleted container is on Tor. ${lone}`],
+    [[], 2, 'exit', '2 deleted containers use this exit. Remove their exits in the table above first.'],
+    [[], 3, 'tor', '3 deleted containers are on Tor. Remove their exits in the table above first.'],
+    [['Work'], 1, 'exit', 'Work and a deleted container use this exit. Move Work to another exit first, and remove the deleted container\'s exit in the table above.'],
+    [['Work', 'Banking'], 1, 'port', 'Work, Banking and a deleted container use this Tor. Move Work and Banking to another exit first, and remove the deleted container\'s exit in the table above.'],
+    [['Work'], 2, 'tor', 'Work and 2 deleted containers are on Tor. Move Work to another exit first, and remove the deleted containers\' exits in the table above.'],
+    [['firefox-container-7'], 0, 'exit', 'firefox-container-7 uses this exit. Move it to another exit first.']
+  ]
+  for (const [names, gone, what, said] of rows) assert.equal(inUseWords(names, gone, what), said)
+  for (const [names, gone, what] of rows) assert.doesNotMatch(inUseWords(names, gone, what), /Deleted container|undefined| {2}|\.\./)
+})
+
 test('a press that failed says what was pressed, and a pick for a container that is no more says that', () => {
   const said = { assign: 'Could not set this exit. Try again.', circuit: 'Could not start a new circuit. Try again.', remove: 'Could not remove this exit. Try again.', setting: 'Could not change this setting.' }
   for (const what of /** @type {('assign' | 'circuit' | 'remove' | 'setting')[]} */ (Object.keys(said))) {
@@ -1637,4 +1675,13 @@ test('what is said of a service that hears from another exit follows who it hear
   assert.deepEqual(sharedLines('tor', 'mullvad', { exits: [], mullvad: true, tor: false }), ['Your Mullvad containers are already checked with Mullvad. It can tell your Tor containers belong to the same browser.'])
   assert.deepEqual(sharedLines('tor', 'wtfismyip', { exits: ['VPS Helsinki'], mullvad: false, tor: false }), ['VPS Helsinki is checked with wtfismyip too. It can tell that exit and your Tor containers belong to one browser.'])
   assert.deepEqual(sharedLines('tor', 'wtfismyip', { exits: ['VPS Helsinki', 'home'], mullvad: false, tor: false }), ['VPS Helsinki and home are checked with wtfismyip too. It can tell those exits and your Tor containers belong to one browser.'])
+})
+
+test('the containers a new check starts with are named once each, and deleted ones are counted', () => {
+  assert.equal(checkedNow(['Work'], 0), 'Work is checked when you press the button.')
+  assert.equal(checkedNow(['Work', 'Banking'], 0), 'Work and Banking are checked one at a time when you press the button.')
+  assert.equal(checkedNow([], 1), 'A deleted container is checked when you press the button.')
+  assert.equal(checkedNow([], 2), '2 deleted containers are checked one at a time when you press the button.')
+  assert.equal(checkedNow(['Work'], 1), 'Work and a deleted container are checked one at a time when you press the button.')
+  assert.equal(checkedNow(['Work', 'Banking'], 2), 'Work, Banking and 2 deleted containers are checked one at a time when you press the button.')
 })

@@ -876,7 +876,14 @@
   const GONE = {
     name: 'Deleted container',
     pill: 'Blocked: container deleted',
+    badge: 'Blocked: container deleted. Close this tab.',
     text: 'This container was deleted. Bulkhead blocks the tabs that are still open in it, so close them.'
+  }
+
+  // without Firefox's list it may still exist, so show the id
+  /** @param {string} id @param {boolean} listed @returns {string} */
+  function goneName (id, listed) {
+    return listed === true ? GONE.name : shown(id)
   }
 
   // An exit still set for a container Firefox does not list is in force, and
@@ -894,7 +901,7 @@
       { cookieStoreId: 'firefox-default', name: 'No container', colorCode: '' },
       { cookieStoreId: 'firefox-private', name: 'Private windows', colorCode: '' },
       ...identities,
-      ...left.map(id => listed === true ? { cookieStoreId: id, name: GONE.name, colorCode: '', gone: true } : { cookieStoreId: id, name: shown(id), colorCode: '' })
+      ...left.map(id => listed === true ? { cookieStoreId: id, name: goneName(id, true), colorCode: '', gone: true } : { cookieStoreId: id, name: goneName(id, false), colorCode: '' })
     ]
   }
 
@@ -1139,10 +1146,38 @@
     return tags
   }
 
-  /** @param {string[]} names @returns {string} */
-  function nameList (names) {
+  /** @param {string[]} names @param {number} [gone] how many more are deleted containers @returns {string} */
+  function nameList (names, gone = 0) {
+    if (gone) return nameList([...names, gone > 1 ? `${gone} deleted containers` : 'a deleted container'])
     if (names.length < 2) return names[0] || ''
     return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+  }
+
+  // for the start of a sentence
+  /** @param {string[]} names @param {number} gone @returns {string} */
+  function withGone (names, gone) {
+    return !names.length && gone === 1 ? 'A deleted container' : nameList(names, gone)
+  }
+
+  /** @param {string[]} names @param {number} gone @returns {string} */
+  function checkedNow (names, gone) {
+    return `${withGone(names, gone)} ${names.length + gone > 1 ? 'are checked one at a time' : 'is checked'} when you press the button.`
+  }
+
+  /**
+   * @param {string[]} names
+   * @param {number} gone how many more are deleted containers
+   * @param {'exit' | 'port' | 'tor'} what
+   * @returns {string}
+   */
+  function inUseWords (names, gone, what) {
+    const many = names.length + gone > 1
+    const holds = what === 'tor' ? `${many ? 'are' : 'is'} on Tor` : `${many ? 'use' : 'uses'} this ${what === 'port' ? 'Tor' : 'exit'}`
+    const said = `${withGone(names, gone)} ${holds}.`
+    if (!gone) return `${said} Move ${many ? 'them' : 'it'} to another exit first.`
+    const theirs = gone > 1 ? 'the deleted containers\' exits' : 'the deleted container\'s exit'
+    if (!names.length) return `${said} Remove ${many ? 'their exits' : 'its exit'} in the table above first.`
+    return `${said} Move ${nameList(names)} to another exit first, and remove ${theirs} in the table above.`
   }
 
   // Who else is on a host, by name. An id the badge cache has not named yet
@@ -1152,7 +1187,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

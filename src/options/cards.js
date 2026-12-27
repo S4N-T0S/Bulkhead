@@ -31,6 +31,8 @@
   let refresh
   /** @type {(id: string) => string} */
   let nameOf
+  /** @type {(id: string) => boolean} */
+  let goneOf
   /** @type {StateSnapshot | null} */
   let snap = null
 
@@ -60,7 +62,7 @@
   /** @type {Map<string, { el: HTMLElement, patch: () => void }>} */
   const choosers = new Map()
 
-  const world = () => ({ snapshot: /** @type {StateSnapshot} */ (snap), nameOf })
+  const world = () => ({ snapshot: /** @type {StateSnapshot} */ (snap), nameOf, goneOf })
   const customOpen = () => ui.add || ui.edit.size > 0 || ui.checks.size > 0
   /** @param {string} name @param {boolean} stored */
   const held = (name, stored) => Object.hasOwn(ui.held, name) ? ui.held[name] : stored
@@ -583,9 +585,9 @@
     if (to) to.scrollIntoView({ block: to.tagName === 'SELECT' ? 'center' : 'start' })
   }
 
-  /** @param {{ mount: HTMLElement, said: HTMLElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, nameOf: (id: string) => string }} o */
+  /** @param {{ mount: HTMLElement, said: HTMLElement, send: (msg: object) => Promise<any>, refresh: () => Promise<unknown>, nameOf: (id: string) => string, goneOf: (id: string) => boolean }} o */
   function init (o) {
-    ({ mount, said, send, refresh, nameOf } = o)
+    ({ mount, said, send, refresh, nameOf, goneOf } = o)
     mount.addEventListener('click', clearFlash, true)
     mount.addEventListener('change', clearFlash, true)
   }

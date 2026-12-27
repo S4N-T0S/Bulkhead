@@ -192,6 +192,9 @@ const renamed = Object.create(null)
 // cookieStoreId -> container name, so the badge can be titled synchronously
 /** @type {Map<string, string>} */
 const names = new Map()
+// ids in names that Firefox doesn't list
+/** @type {Set<string>} */
+const unlisted = new Set()
 
 /** @type {{ ts: number, relays: Relay[], offline: OfflineAssignment[] }} */
 let relayMemo = { ts: 0, relays: [], offline: [] }
@@ -270,7 +273,9 @@ async function hydrate () {
       if (!(r.id in containers) || stale.includes(r.id)) rerouted.delete(tabId)
     }
     for (const id of names.keys()) {
-      if (!(id in containers)) names.delete(id)
+      if (id in containers) continue
+      names.delete(id)
+      unlisted.delete(id)
     }
     // The recheck marker follows the config it judged. Left behind across a
     // reassignment, it would deny the new config the second look the old
@@ -1867,7 +1872,7 @@ function badgeTab (tab) {
   })
   if (c) {
     text = st.badge.text
-    title = st.badge.title
+    title = removed.has(/** @type {string} */ (tab.cookieStoreId)) ? fmt.GONE.badge : st.badge.title
     if (text) color = st.warn ? '#8f6400' : '#c50042'
   } else if (managing) {
     // managed elsewhere, but not here -- say so rather than look identical
@@ -1883,7 +1888,10 @@ function badgeTab (tab) {
     return id !== tab.cookieStoreId && (failing(o) || (exitState(o).open && reroutedIn(id) !== undefined))
   })
   if (elsewhere.length && !(c && (failing(c) || reroute))) {
-    title += ` · blocked elsewhere: ${elsewhere.map(id => names.get(id) || id).join(', ')}`
+    const isGone = (/** @type {string} */ id) => unlisted.has(id) && names.get(id) === fmt.GONE.name
+    // deleted containers share one name, so it's listed once
+    const said = elsewhere.filter((id, i) => !isGone(id) || elsewhere.findIndex(isGone) === i).map(id => fmt.shown(names.get(id) || id))
+    title += ` · blocked elsewhere: ${said.join(', ')}`
     if (text === '·') color = '#c50042'
   }
 
@@ -1897,16 +1905,18 @@ browser.tabs.onUpdated.addListener((tabId, info, tab) => {
 /** @param {string} id @returns {Promise<string>} */
 async function containerName (id) {
   let name
+  unlisted.delete(id)
   // neither is a contextual identity, so the lookup below rejects and the
-  // fallback would name the context after its own exit
+  // fallback would call the context deleted
   if (id === 'firefox-default') name = 'No container'
   else if (id === 'firefox-private') name = 'Private windows'
   else {
     try {
       name = (await browser.contextualIdentities.get(id)).name
     } catch {
-      const c = state.containers[id]
-      name = c ? fmt.exitName(c) : id
+      const gone = !(await listed(id))
+      if (gone) unlisted.add(id)
+      name = fmt.goneName(id, gone)
     }
   }
   names.set(id, name)
@@ -1917,6 +1927,7 @@ browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   const id = contextualIdentity.cookieStoreId
   if (!(id in state.containers)) return
   names.set(id, contextualIdentity.name)
+  unlisted.delete(id)
   updateAllBadges()
 })
 
@@ -2145,15 +2156,22 @@ async function checkAssignedOffline () {
   for (const o of offline) {
     if (offlineNotified.has(o.host)) continue
     offlineNotified.add(o.host)
-    const name = await containerName(o.cookieStoreId)
+    // one notice per server, about a container that still exists if there is one
+    const on = offline.filter(x => x.host === o.host).map(x => x.cookieStoreId)
+    const here = await Promise.all(on.map(listed))
+    const live = on.find((_, i) => here[i])
+    const gone = live === undefined
+    const what = `The server set for ${gone ? 'a deleted container' : `"${fmt.shown(await containerName(live))}"`} is ${o.listed ? 'out of service' : 'no longer listed'}.`
     // Absent from the list is not the same as dead: the probe keeps judging
     // the server, and traffic follows its verdict either way.
     browser.notifications.create(`bulkhead-offline-${o.host}`, {
       type: 'basic',
       title: o.listed ? `${o.host} is out of service` : `${o.host} has left Mullvad's server list`,
-      message: o.listed
-        ? `The server set for "${name}" is out of service. Pick another in Bulkhead's settings.`
-        : `The server set for "${name}" is no longer listed. It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`
+      message: gone
+        ? `${what} Remove its exit in Bulkhead's settings.`
+        : o.listed
+          ? `${what} Pick another in Bulkhead's settings.`
+          : `${what} It keeps working while it answers and is blocked if it stops; pick another in Bulkhead's settings when you can.`
     })
   }
 }
@@ -2418,10 +2436,12 @@ function onTor (stored) {
   })
 }
 
-/** @param {string[]} ids @param {string} one @param {string} many @returns {Promise<string>} */
-async function refusal (ids, one, many) {
-  const called = await Promise.all(ids.map(containerName))
-  return `${fmt.nameList(called)} ${called.length === 1 ? one : many}`
+/** @param {string[]} ids @param {'exit' | 'port' | 'tor'} what @returns {Promise<string>} */
+async function refusal (ids, what) {
+  const here = await Promise.all(ids.map(listed))
+  const live = ids.filter((_, i) => here[i])
+  const called = await Promise.all(live.map(containerName))
+  return fmt.inUseWords(called.map(fmt.shown), ids.length - live.length, what)
 }
 
 /** @param {unknown} rawPort @param {unknown} rawLabel @param {unknown} rawCheck @returns {Promise<{ ok: boolean, error?: string, id?: string }>} */
@@ -2456,7 +2476,7 @@ async function removeTorPort (id) {
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     const using = onHost(containers, `tor:${port.id}`)
-    if (using.length) return { ok: false, error: await refusal(using, 'uses this Tor. Move it to another exit first.', 'use this Tor. Move them to another exit first.') }
+    if (using.length) return { ok: false, error: await refusal(using, 'port') }
     await browser.storage.local.set({ torPorts: providers.storedTorPorts(ports.filter(p => p !== port)) })
     return { ok: true }
   })
@@ -2469,7 +2489,7 @@ async function setTorEnabled (on) {
       const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
       if (!containers) return refusedDamaged()
       const held = onTor(containers)
-      if (held.length) return { ok: false, error: await refusal(held, 'is on Tor. Move it to another exit first.', 'are on Tor. Move them to another exit first.') }
+      if (held.length) return { ok: false, error: await refusal(held, 'tor') }
     }
     await browser.storage.local.set({ torEnabled: on })
     return { ok: true }
@@ -2765,7 +2785,7 @@ async function deleteCustomExit (id) {
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     const using = onHost(containers, `custom:${id}`)
-    if (using.length) return { ok: false, error: await refusal(using, 'uses this exit. Move it to another exit first.', 'use this exit. Move them to another exit first.') }
+    if (using.length) return { ok: false, error: await refusal(using, 'exit') }
     const unread = unreadList(s.customExits, 'custom exits')
     if (unread) return unread
     await browser.storage.local.set({ customExits: exits.filter(e => e.id !== id) })
@@ -2919,7 +2939,10 @@ async function setLimitWebRTC (on) {
       const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
       if (!containers) return refusedDamaged()
       const held = await torHolders(containers)
-      if (held.length) return { ok: false, error: fmt.lockWords('webrtc', await torHeldBy(containers)).join('') }
+      if (held.length) {
+        const by = await torHeldBy(containers)
+        return { ok: false, error: fmt.lockWords('webrtc', { ...by, names: by.names.map(fmt.shown) }).join('') }
+      }
     }
     await browser.storage.local.set({ limitWebRTC: on })
     return null
@@ -3044,6 +3067,7 @@ async function getState (tabId) {
       .filter(([, r]) => r !== undefined)),
     reroutedTabs: Object.fromEntries([...rerouted].map(([tabId, r]) => [tabId, { id: r.id, via: r.via, at: r.at, main: r.main }])),
     names: Object.fromEntries(names),
+    unlisted: [...unlisted].filter(id => names.get(id) === fmt.GONE.name),
     prefsAck: s.prefsAck === true,
     recents: providers.strings(s.recents),
     favorites: providers.strings(s.favorites),

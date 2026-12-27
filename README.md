@@ -205,11 +205,11 @@ Nothing is preselected for a custom exit. These are the choices:
 
 | Check | Answered by | Bulkhead learns |
 |---|---|---|
-| Tor Project | The Tor Project, a US non-profit | the exit address, and whether it is a Tor exit |
-| Mullvad | Mullvad VPN AB, Sweden | the exit address, the country, and whether it is a Mullvad server |
+| Tor Project | The Tor Project, a US non-profit | the exit address, and for a Tor port whether it is a Tor exit |
+| Mullvad | Mullvad VPN AB, Sweden | the exit address, and for a Mullvad server which server it is |
 | Reachability only | Mozilla, served by Fastly | that traffic passes, not where it comes out |
-| wtfismyip | operator not named, US | the exit address, country, ISP and a Tor flag |
-| ident.me | one person, Germany | the exit address and country |
+| wtfismyip | operator not named, US | the exit address only |
+| ident.me | one person, Germany | the exit address only |
 | ipify | an open source project | the exit address only |
 | Your own URL (custom exits) | a server you name, HTTPS only | what you set: any 2xx answer, an IP address, or a JSON field |
 | Onion address (Tor ports) | the Tor Project's onion site | that Tor is connected, and no address |

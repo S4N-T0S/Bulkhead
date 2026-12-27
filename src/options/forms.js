@@ -17,16 +17,21 @@
   const LEARNS = {
     local: 'That something answers like Tor on that port. Not whether Tor has connected, and no exit address.',
     onion: 'That Tor is connected and building circuits. No exit address.',
-    torproject: 'The exit address, and whether it is a Tor exit.',
-    mullvad: 'The exit address, the country, and whether it is a Mullvad server.',
+    torproject: 'The exit address only.',
+    mullvad: 'The exit address only.',
     reach: 'That traffic passes through the exit. Nothing about where it comes out.',
-    wtfismyip: 'The exit address, country, ISP and a Tor flag.',
-    identme: 'The exit address and country.',
+    wtfismyip: 'The exit address only.',
+    identme: 'The exit address only.',
     ipify: 'The exit address only.',
     own: 'What you set below. A server you do not control can answer anything.',
     off: 'Only that pages fail to load, once they do.'
   }
   const LEARNS_ON_TOR = 'The exit address, and whether the Tor Project lists it as a Tor exit. No country.'
+
+  /** @param {string} kind @param {string} v @returns {string} */
+  function learnsFrom (kind, v) {
+    return kind === 'tor' && v === 'torproject' ? LEARNS_ON_TOR : LEARNS[v]
+  }
   /** @type {Record<string, string>} */
   const HOST_WORDS = {
     empty: 'Enter a host or IP address.',
@@ -245,7 +250,7 @@
         return
       }
       answered.textContent = answeredBy(kind, v)
-      learns.textContent = kind === 'tor' && v === 'torproject' ? LEARNS_ON_TOR : LEARNS[v]
+      learns.textContent = learnsFrom(kind, v)
       fieldLabel.hidden = d.rule !== 'json'
       ruleRow.className = d.rule === 'json' ? 'grid2' : ''
       cost()
@@ -397,7 +402,7 @@
       if (v === 'off') now = CHECKS_OFF.join(' ')
       else if (v === 'own') now = 'That server sees this exit\'s address about every 10 minutes. A server at home or on your own domain ties the exit to you.'
       else if (v) {
-        const learns = v === 'reach' ? 'that traffic passes, not where it comes out' : `${LEARNS[v][0].toLowerCase()}${LEARNS[v].slice(1, -1)}`
+        const learns = v === 'reach' ? 'that traffic passes, not where it comes out' : `${learnsFrom('custom', v)[0].toLowerCase()}${learnsFrom('custom', v).slice(1, -1)}`
         const also = fmt.sharedNote(v, providers.sharedChecks('custom', v, '', o.world().snapshot))
         now = `${fmt.atStart(fmt.service({ check: v }))} (${shownAt(v)}) sees this exit's address about every 10 minutes. Bulkhead learns ${learns}.${also ? ` ${also}` : ''}`
       }
@@ -535,5 +540,5 @@
       h('button', { type: 'button', class: 'quiet', dataK: 'tor-cancel', text: 'Cancel', onclick: () => o.cancelled() })))
   }
 
-  root.cardForms = { chooser, exitForm, torForm, checkLine, checkDraft }
+  root.cardForms = { chooser, exitForm, torForm, checkLine, checkDraft, learnsFrom }
 })(globalThis)

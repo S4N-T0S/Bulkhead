@@ -62,6 +62,7 @@ signs releases.
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
   tabs left open in a deleted container after Bulkhead or Firefox restarts,
+  a new container on the exit of an old one whose number Firefox gave it,
   exits nobody checks, what a check service can learn, the gaps of a
   circuit per site, pages already open when a Tor lock is lost, and the
   extension being disabled.

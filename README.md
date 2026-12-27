@@ -308,6 +308,17 @@ Nothing is preselected for a custom exit. These are the choices:
   it is asked and can link those visits over time. One service asked about
   several of your exits, or about an exit and your Tor port, can tell they
   belong to the same browser.
+- **Container numbers can come back.** Firefox knows each container by a
+  number, and Bulkhead stores exits under that number. Firefox can hand a
+  number out again: after Container Tabs was switched off, or after the file
+  that lists the containers went missing, could not be read or was replaced
+  by an older copy. A new container can then get the number of an old one.
+  If the number still has an exit stored, the new container uses that exit
+  and not your ordinary connection, whether or not Bulkhead was running at
+  the time. One created while Bulkhead is running starts on new Tor
+  circuits. Firefox's four default containers get their numbers back after
+  every such reset, so they keep their exits. Look over the table in
+  Settings afterwards.
 - **Tabs left open in a deleted container.** They stay blocked until
   Bulkhead or Firefox restarts, and use your ordinary connection after that,
   so close them. If the container still had an exit when it was deleted,

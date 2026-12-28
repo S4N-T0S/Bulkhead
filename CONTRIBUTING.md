@@ -62,7 +62,9 @@ FIREFOX_BINARY=.cache/firefox/142.0-win64/core/firefox.exe npm run test:e2e
 `node test/e2e/transition.mjs --failover-direct=true` is a manual check of
 the moment a tunnel drops: it streams exit checks, disconnects through the
 `mullvad` CLI and counts any request that escapes. It needs the CLI and a
-logged-in app, and puts the tunnel back as it found it.
+logged-in app, and puts the tunnel back as it found it. The requests it
+counts are Bulkhead's own checks. What Firefox sends for itself is outside
+it.
 
 By hand: give two containers different servers and confirm on
 `https://am.i.mullvad.net/json` that they differ. Disconnect Mullvad and

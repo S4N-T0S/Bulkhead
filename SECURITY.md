@@ -73,8 +73,12 @@ signs releases.
   launched outside the tunnel, a request another proxy extension holds
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
-  passkeys shared between sites not working while any container has an
-  exit,
+  Sync and Firefox's other own requests going by No container's route,
+  the ones among them that Firefox sends again without a proxy while
+  `network.proxy.failover_direct` or `network.proxy.allow_bypass` is at its
+  default, the download check, passkeys shared between sites not working
+  while any container has an exit, what a pass over http shows, containers
+  waiting behind one silent check address,
   tabs left open in a deleted container that had no exit, a container
   Firefox makes on a used number while Bulkhead is off or has not started
   yet (it gets the old container's exit, and removing that can send the old
@@ -110,3 +114,10 @@ ten seconds. `npm run test:e2e` drives that path against a real Firefox.
 Its second run covers Tor and custom exits with stand-ins on your own
 machine, so it needs no Tor and no account:
 `node test/e2e/run.mjs --suite=tor`.
+
+For a report about Firefox's own requests (update checks, the lists it
+downloads for itself, telemetry), set `network.proxy.failover_direct` and
+`network.proxy.allow_bypass` to `false` first, and name the Firefox version.
+With either at its default, Firefox sends some of them again without a proxy
+when the proxy fails. The table is in the README under "Does a dead proxy
+leak?". `npm start` sets both. The e2e profile sets only the first.

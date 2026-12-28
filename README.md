@@ -135,8 +135,10 @@ last wins:
   ordinary connection. `No container` is the row for everything outside a
   container, except private windows. Giving it an exit is recommended, because
   it also covers what Firefox loads outside any tab, such as a website in the
-  sidebar, and Bulkhead's own downloads of the server list and status messages.
-  Private windows need `Run in Private Windows` allowed in `about:addons`.
+  sidebar or Firefox Sync, and Bulkhead's own downloads of the server list and
+  status messages. What happens to Firefox's own requests when that exit fails
+  is under [Does a dead proxy leak?](#does-a-dead-proxy-leak). Private windows
+  need `Run in Private Windows` allowed in `about:addons`.
 - **WebRTC leaks blocked** while any container has an exit. Browsers use WebRTC
   for video calls, and sites can use it to link your containers. Blocking it
   stops video calls in every tab. You can switch the block off, except while a
@@ -296,9 +298,19 @@ Nothing is preselected for a custom exit. These are the choices:
   them through a container's exit. They use `No container`'s exit if you gave
   it one, and your ordinary connection if not. While any container has an
   exit, Bulkhead stops Firefox from loading pages again to make thumbnails.
+- **Firefox Sync** goes the same way: through `No container`'s exit, or over
+  your ordinary connection if that row has none. Bulkhead doesn't look whether
+  Sync is on and doesn't warn about it. While that exit is down, Sync fails.
+- **Firefox's update checks, the lists it downloads for itself and its
+  telemetry** go that way too. Some of them try again without the exit when it
+  fails: see [Does a dead proxy leak?](#does-a-dead-proxy-leak).
 - **Passkeys shared between sites.** While any container has an exit, a passkey
   made for one site can't be used on another site of the same company, in any
   tab. A passkey used on the site it was made for works as before.
+- **Download checks.** When you download a program, Firefox can ask Google
+  whether the file is known to be harmful. The request names the file's
+  address and the page it came from. It carries no container, so it uses
+  `No container`'s exit, or your ordinary connection if that row has none.
 - **Certificate status requests (OCSP).** Firefox can ask a certificate
   authority whether a site's certificate is still valid, so the authority
   learns which site you opened. Firefox sends this outside every container,
@@ -317,8 +329,10 @@ Nothing is preselected for a custom exit. These are the choices:
   Reader view fetches, and for the PDF viewer's requests.
 - **The first requests after an exit dies** end in a network error instead of
   the blocked page, because Bulkhead doesn't know yet that the exit is down.
-  Nothing leaks: Firefox doesn't fall back to a direct connection, and no other
-  proxy sits behind the exit.
+  A container's requests don't fall back to a direct connection, and no other
+  proxy sits behind the exit. Some of Firefox's own requests do fall back when
+  the dead exit is `No container`'s: see
+  [Does a dead proxy leak?](#does-a-dead-proxy-leak).
 - **Firefox started by an app you excluded from the VPN** with Mullvad's split
   tunneling is outside the VPN too. This happens, for example, when Steam is
   excluded and you click a link in it while Firefox is closed. Every Mullvad
@@ -348,6 +362,11 @@ Nothing is preselected for a custom exit. These are the choices:
   a dead exit does. So an exit you use only for such sites can stop reaching
   them and never read `Blocked: pages failing`, unless it refuses the
   connection. A check by an `.i2p` or `.onion` address of your own notices it.
+- **Several containers checked by one address of yours.** Checks to one address
+  run one at a time. If an `.i2p` or `.onion` address stops answering, the
+  first open container it checks reads `Blocked: check failed` after about 80
+  seconds, the second after about 170 and the third after about 250. Until
+  then each container's traffic still goes only to its own exit.
 - **What a check service can learn.** It sees the exit's address every time
   it is asked and can link those visits over time. One service asked about
   several of your exits, or about an exit and your Tor port, can tell they
@@ -510,14 +529,70 @@ old one. If any of that happened, look over the table in Settings.
 
 ### Does a dead proxy leak?
 
-Not on current Firefox, for extension-set proxies. The widely repeated
-fallback to DIRECT
-([bug 1528873](https://bugzilla.mozilla.org/show_bug.cgi?id=1528873)) is
-gated behind `network.proxy.failover_direct`, a build flag and
-`LoadBeConservative()`, which Firefox sets on its own internal requests, not
-on page loads. Black-holed and refusing proxies, with the pref on and off,
-let nothing escape; see `test/e2e/transition.mjs`. Setting the pref to
-`false` is still cheap insurance, but Bulkhead doesn't rely on it.
+A container's traffic doesn't. With its exit refusing connections or silent,
+nothing a page asked for arrived anywhere: pages, images, scripts, fetches,
+websockets and workers, with `network.proxy.failover_direct` on and off.
+
+Some of Firefox's own requests do. They carry no container, so they use
+`No container`'s exit, or a proxy set in Firefox's own connection settings.
+When that proxy fails, Firefox sends these again over your ordinary
+connection:
+
+| Firefox's own request | Goes direct past a dead proxy unless |
+|---|---|
+| Update checks for Firefox, add-ons and media plugins | `network.proxy.failover_direct` is `false` |
+| The lists Firefox downloads for itself, such as its add-on blocklist and revoked certificates, and part of its telemetry | `network.proxy.failover_direct` and `network.proxy.allow_bypass` are both `false` |
+
+- **A working exit is not enough for the second row.** With `No container` on
+  a working exit, a request for those lists or that telemetry that failed at
+  the server's end was sent again without the proxy. Only
+  `network.proxy.allow_bypass = false` stopped that.
+- **With both `false`**, nothing went direct past a refusing or a silent proxy.
+  The lists and the update checks then wait for as long as the proxy is down.
+- **Never direct, whatever the two settings:** tabs outside containers, Sync,
+  Safe Browsing updates, the captive portal check and certificate status
+  requests. They fail while the proxy is down.
+- **Bulkhead can't read or change either setting**, and no extension is shown
+  these retries. The setup card takes your word that you set them.
+
+The fallback is how Firefox treats some of its own services (bugs
+[1720221](https://bugzilla.mozilla.org/show_bug.cgi?id=1720221) and
+[1732792](https://bugzilla.mozilla.org/show_bug.cgi?id=1732792)).
+[Bug 1528873](https://bugzilla.mozilla.org/show_bug.cgi?id=1528873), often
+quoted for it, is about something else: Firefox connects directly when an
+extension answers with a proxy it can't use. No setting changes that, and
+[How it works](#how-it-works) says what Bulkhead does about it.
+
+Nothing Bulkhead promises for a container depends on the two settings. They
+decide whether `No container`'s exit also holds for Firefox itself.
+
+### A dead proxy in Firefox's own settings
+
+Some people go further: a SOCKS5 proxy that leads nowhere in Firefox's
+connection settings, so that everything outside their containers fails, and
+exits for the containers in Bulkhead. This was measured on Firefox 153 ESR, 160
+and 162, with the exits on `No checks`:
+
+- **Containers keep their exits.** Everything a container's page loaded used
+  that container's exit, also in a tab restored after a restart. Once the exit
+  was stopped, none of it arrived anywhere.
+- **With the two settings above `false`**, no TCP connection went direct. At
+  their defaults the requests in the table still did, the lists from about the
+  first second after a start.
+- **What still leaves directly:** one name lookup that Bulkhead makes for its
+  DNS-over-HTTPS check (see [Limits](#limits)), and WebRTC from tabs outside
+  containers while `Block WebRTC leaks` is off or no container has an exit.
+- **Keep `Proxy DNS when using SOCKS v5` ticked.** Unticked, Firefox looked up
+  through your computer's resolver every name that a tab outside containers or
+  one of its own services asked for.
+- **What it breaks:** everything outside a container with an exit. That is
+  ordinary tabs, Sync, Safe Browsing updates, certificate status requests, and
+  Bulkhead's own download of Mullvad's server list and status messages. With
+  the two settings `false`, Firefox and your add-ons, Bulkhead included, also
+  stop updating, and the lists Firefox downloads for itself go stale.
+- **It doesn't catch everything.** Firefox's background update task and the
+  Windows service that can download its updates run outside the browser, so
+  Bulkhead neither sees nor routes what they send.
 
 ## How it works
 
@@ -548,15 +623,16 @@ with no I/O, clock or browser APIs, so they can be tested exhaustively.
 - **Nothing is routed until settings load.** The router holds every
   request until they are read, tens of milliseconds at browser start, so
   session restore can't slip out direct. If they can't be read, every
-  request is blocked and routed to a proxy that doesn't exist, Firefox's own
-  included, until they can. A saved list of exits that isn't one counts as
-  a failed read, never as "no exit set".
-- **An exit that can't be routed goes nowhere.** If the router can't
-  produce a container's own exit, or throws, the request is sent to a proxy
-  that doesn't exist. Firefox would otherwise send it direct.
+  request is sent to a proxy that doesn't exist until they can. A saved list
+  of exits that isn't one counts as a failed read, never as "no exit set".
+- **A request whose exit can't be used is sent to a proxy that doesn't
+  exist.** That is what happens if the router can't produce a container's own
+  exit, or throws. Firefox would otherwise send it direct.
 - **Nothing sits behind the exit.** The proxy list ends in `null`, so a
-  refused exit fails outright instead of falling back to a system, PAC or
-  other extension's proxy.
+  refused exit never falls back to a system, PAC or other extension's proxy.
+  A container's request fails there. Some of Firefox's own requests are sent
+  again with no proxy at all: see
+  [Does a dead proxy leak?](#does-a-dead-proxy-leak).
 - **Mullvad's check compares exit names.** `am.i.mullvad.net` reports which
   relay answered (`se-got-wg-socks5-001`). Any other relay, or none, blocks
   the container.

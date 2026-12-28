@@ -1,7 +1,7 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
-const { decide, configOf, refusesStatus, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, ours, issuedFor, ownLook, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, refusesThumbnail, removedHold, routedNowhere, UNROUTABLE_HOST, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME } = require('../../src/decide.js')
+const { decide, configOf, refusesStatus, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, ours, issuedFor, ownLook, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, refusesThumbnail, refusesPasskeyLookup, removedHold, routedNowhere, UNROUTABLE_HOST, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME } = require('../../src/decide.js')
 
 // written out here, since read from the code these tests would follow
 // whatever it came to ask
@@ -1707,6 +1707,81 @@ test('a POST that a page or one of its workers dresses up as a certificate statu
       assert.deepEqual(decide(onTor(), rq({ ...own({ ...shape, cookieStoreId }), proxyInfo: null })), { verdict: 'allow', reason: R.UNMANAGED }, cookieStoreId)
     }
   }
+})
+
+test('Firefox\'s own related-origin request is refused while anything is assigned, and a site\'s request to that address never', () => {
+  // checked against 153.6.0esr and 160.0b2
+  const ask = (over = {}) => ({ url: 'https://other.example/.well-known/webauthn', method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, thirdParty: false, ...over })
+  const GONE = 'firefox-container-7'
+  for (const strict of [true, false]) {
+    for (const allowLocal of [true, false]) {
+      for (const c of [UP, DOWN, UNKNOWN, CUSTOM_UP, TOR_LOCAL, { ...UP, ip: '', port: 0 }]) {
+        for (const id of ['firefox-container-1', 'firefox-default', 'firefox-private']) {
+          const s = st({ strict, allowLocal, containers: { [id]: c } })
+          assert.equal(refusesPasskeyLookup(s, ask()), true, id)
+          assert.equal(refusesPasskeyLookup(s, ask({ frameId: 0 })), true, id)
+        }
+      }
+      assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers: { 'firefox-container-1': DOWN, 'firefox-default': CUSTOM_UP } }), ask()), true)
+      for (const removed of [undefined, new Set()]) assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers: {}, removed }), ask()), false)
+      // a blocked number is all that is left of a deleted container after a restart
+      assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers: {}, removed: new Set([GONE]), removedOn: new Map() }), ask()), true)
+      // the rest of a request that was refused
+      for (const containers of [{}, { 'firefox-container-1': UP }]) {
+        const later = ask({ url: 'https://landed.example/any?x=1' })
+        assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers }), later, true), true)
+        for (const before of [false, undefined]) assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers }), later, before), false)
+        // one that may have been refused, and is not known to be another's
+        for (const over of [{}, { thirdParty: true }, { frameId: 0 }, { cookieStoreId: 'firefox-container-9' }, { cookieStoreId: undefined }]) assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers }), { ...later, ...over }, false, true), true, JSON.stringify(over))
+        for (const over of [{ tabId: 4 }, { method: 'POST' }, { type: 'main_frame' }, { type: 'other' }, { originUrl: 'https://site.example/' }, { documentUrl: 'https://site.example/' }]) assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers }), { ...later, ...over }, false, true), false, JSON.stringify(over))
+        for (const maybe of [false, undefined]) assert.equal(refusesPasskeyLookup(st({ strict, allowLocal, containers }), later, false, maybe), false)
+      }
+      assert.equal(refusesPasskeyLookup(st({ strict, containers: {}, removed: new Set([GONE]), removedOn: new Map([[GONE, 'exit']]) }), ask()), true)
+      for (const containers of [{}, { 'firefox-container-1': UP }]) assert.equal(refusesPasskeyLookup(st({ strict, ready: false, containers }), ask()), true)
+    }
+  }
+
+  const PAGE = 'https://site.example/'
+  // each as a proxy listener is shown it, measured on the same builds
+  const sent = {
+    'a page': { tabId: 4, frameId: 0, originUrl: PAGE, documentUrl: PAGE },
+    'a page asking another site': { tabId: 4, frameId: 0, originUrl: PAGE, documentUrl: PAGE, thirdParty: true },
+    'a worker of a page': { tabId: 4, frameId: 0, originUrl: `${PAGE}w.js`, documentUrl: `${PAGE}w.js` },
+    'a sandboxed frame or a worker with no address of its own': { tabId: 4, frameId: 0, thirdParty: true },
+    'a shared or service worker': { originUrl: `${PAGE}sw.js`, documentUrl: `${PAGE}sw.js` },
+    'a shared worker with no address of its own': { thirdParty: true },
+    'a shared worker from a blob': { originUrl: PAGE, documentUrl: PAGE, thirdParty: true },
+    'another extension': { originUrl: OTHER_EXTENSION, documentUrl: OTHER_EXTENSION },
+    'this page': { originUrl: SELF, documentUrl: SELF }
+  }
+  for (const [who, shape] of Object.entries(sent)) {
+    for (const cookieStoreId of ['firefox-default', 'firefox-container-1', 'firefox-container-9', 'firefox-private', undefined]) {
+      for (const ready of [true, false]) assert.equal(refusesPasskeyLookup(st({ ready }), ask({ ...shape, cookieStoreId })), false, `${who} ${cookieStoreId} ${ready}`)
+    }
+  }
+
+  const s = st()
+  for (const cookieStoreId of ['firefox-container-1', 'firefox-container-9', 'firefox-private']) assert.equal(refusesPasskeyLookup(s, ask({ cookieStoreId })), false, cookieStoreId)
+  // what can't be told goes nowhere
+  for (const cookieStoreId of [undefined, null, '', 7]) assert.equal(refusesPasskeyLookup(s, ask({ cookieStoreId })), true, String(cookieStoreId))
+  for (const tabId of [0, 4, undefined, null, '-1']) assert.equal(refusesPasskeyLookup(s, ask({ tabId })), false, String(tabId))
+  for (const method of ['POST', 'HEAD', 'OPTIONS', 'get', undefined, null]) assert.equal(refusesPasskeyLookup(s, ask({ method })), false, String(method))
+  for (const type of ['other', 'main_frame', 'sub_frame', 'script', 'image', 'json', 'beacon', 'speculative', 'XMLHttpRequest', '', undefined, null]) assert.equal(refusesPasskeyLookup(s, ask({ type })), false, String(type))
+  for (const url of [PAGE, 'data:text/javascript,1', 'about:blank', 'null', 0, false]) {
+    assert.equal(refusesPasskeyLookup(s, ask({ originUrl: url })), false, String(url))
+    assert.equal(refusesPasskeyLookup(s, ask({ documentUrl: url })), false, String(url))
+  }
+  for (const none of [undefined, null, '']) assert.equal(refusesPasskeyLookup(s, ask({ originUrl: none, documentUrl: none })), true, String(none))
+  for (const incognito of [true, undefined]) assert.equal(refusesPasskeyLookup(s, ask({ incognito })), true, String(incognito))
+  assert.equal(refusesPasskeyLookup(s, ask({ thirdParty: true })), false)
+  for (const thirdParty of [false, undefined, null]) assert.equal(refusesPasskeyLookup(s, ask({ thirdParty })), true, String(thirdParty))
+  for (const url of ['https://a.b.example/.well-known/webauthn', 'https://xn--bcher-kva.example/.well-known/webauthn', 'https://localhost/.well-known/webauthn', 'https://[::1]/.well-known/webauthn', 'https://[2001:db8::7]/.well-known/webauthn', 'https://192.0.2.7/.well-known/webauthn', 'https://other.example./.well-known/webauthn', 'https://other.example:8443/.well-known/webauthn', 'https://user@other.example/.well-known/webauthn', 'https://other.example/.well-known/webauthn?x=1', 'https://other.example/.well-known/webauthn#x']) assert.equal(refusesPasskeyLookup(s, ask({ url })), true, url)
+  for (const url of [
+    'http://other.example/.well-known/webauthn', 'https://other.example/.well-known/webauthn/', 'https://other.example/.well-known/webauthn2',
+    'https://other.example/x/.well-known/webauthn', 'https://other.example/?/.well-known/webauthn', 'https://other.example/#/.well-known/webauthn', 'https://other.example/.well-known/WebAuthn', 'https://other.example/xwell-known/webauthn',
+    'https:///.well-known/webauthn', 'xhttps://other.example/.well-known/webauthn', 'https://other.example/', '', undefined, null, 7
+  ]) assert.equal(refusesPasskeyLookup(s, ask({ url })), false, String(url))
+  for (const none of [undefined, null, 'x', 7]) assert.equal(refusesPasskeyLookup(s, none), false)
 })
 
 test('WebRTC is limited while anything is assigned, unless it is switched off, and always while a container is on Tor', () => {

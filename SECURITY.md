@@ -67,6 +67,8 @@ signs releases.
   launched outside the tunnel, a request another proxy extension holds
   while Bulkhead restarts, a certificate status request that goes through
   No container's exit or that another proxy extension sends its own way,
+  passkeys shared between sites not working while any container has an
+  exit,
   tabs left open in a deleted container that had no exit, a container
   Firefox makes on a used number while Bulkhead is off or has not started
   yet (it gets the old container's exit, and removing that can send the old

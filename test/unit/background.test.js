@@ -3708,6 +3708,103 @@ test('a certificate status request goes nowhere while a container is on Tor, unl
   assert.ok(faulty.logs.some(l => l.includes('refusesStatus threw')))
 })
 
+test('Firefox\'s related-origin request goes nowhere while any container has an exit', LIMIT, async () => {
+  const lookup = (/** @type {any} */ w, over = {}) => w.request({ url: 'https://other.example/.well-known/webauthn', method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, thirdParty: false, ...over })
+  const PAGE = 'https://other.example/'
+  for (const [containers, bare] of /** @type {[any, any][]} */ ([[{ [ID]: RELAY }, 'direct'], [{ [ID]: TOR }, 'direct'], [{ [ID]: RELAY, 'firefox-default': TUNNEL }, TUNNEL.ip], [{ 'firefox-default': TUNNEL }, TUNNEL.ip], [{ 'firefox-private': RELAY }, 'direct']])) {
+    for (const strict of [true, false]) {
+      const name = JSON.stringify([Object.keys(containers), strict])
+      const w = world({ containers, strict })
+      w.answer = named
+      await w.advance(50)
+      const quiet = () => JSON.stringify([w.eval('blockLog.length'), w.eval('rerouted.size'), w.badges, w.webrtc, w.prediction, w.store])
+      const before = quiet()
+      for (const frameId of [-1, 0]) assert.ok(nowhere(await w.routed(lookup(w, { frameId }))), name)
+      await w.advance(20)
+      assert.equal(quiet(), before, name)
+      assert.equal(w.logs.filter((/** @type {string} */ l) => l.includes('passkey lookup sent nowhere https://other.example/')).length, 2, name)
+
+      const to = (/** @type {any} */ a) => Array.isArray(a) ? a[0].host : a.type
+      for (const over of [{ tabId: 4, frameId: 0, originUrl: PAGE, documentUrl: PAGE }, { originUrl: `${PAGE}sw.js`, documentUrl: `${PAGE}sw.js` }, { thirdParty: true }, { url: `${PAGE}.well-known/other` }]) {
+        assert.equal(to(await w.routed(lookup(w, over))), bare, `${name} ${JSON.stringify(over)}`)
+      }
+      if (!(ID in containers)) continue
+      const own = lookup(w, { cookieStoreId: ID, tabId: 4, frameId: 0, originUrl: PAGE, documentUrl: PAGE })
+      const a = await w.routed(own)
+      assert.equal(to(a), containers[ID].ip, name)
+      assert.deepEqual(w.gate({ ...own, proxyInfo: w.via(a) }), {}, name)
+    }
+  }
+  const none = await started({ containers: {} })
+  assert.deepEqual(await none.routed(lookup(none)), { type: 'direct' })
+  assert.deepEqual(await none.message({ cmd: 'assign', cookieStoreId: ID, host: 'mullvad-direct' }), { ok: true })
+  assert.ok(nowhere(await none.routed(lookup(none))))
+  assert.deepEqual(await none.message({ cmd: 'unassign', cookieStoreId: ID }), { ok: true })
+  assert.deepEqual(await none.routed(lookup(none)), { type: 'direct' })
+  const faulty = await started({ containers: { [ID]: RELAY } })
+  faulty.ctx.refusesPasskeyLookup = () => {
+    throw new Error('a fault in the rule')
+  }
+  assert.ok(nowhere(await faulty.routed(lookup(faulty))))
+  const left = await started({ containers: { [ID]: MARK } })
+  assert.ok(nowhere(await left.routed(lookup(left))))
+  // on a loopback address too, with the loopback switch on
+  const local = await started({ containers: { [ID]: RELAY }, allowLocal: true })
+  assert.ok(nowhere(await local.routed(lookup(local, { url: 'https://[::1]/.well-known/webauthn' }))))
+})
+
+test('what the router refused as a related-origin request stays refused to its end', LIMIT, async () => {
+  const lookup = (/** @type {any} */ w, /** @type {string} */ requestId, over = {}) => w.request({ requestId, url: 'https://other.example/.well-known/webauthn', type: 'xmlhttprequest', tabId: -1, frameId: -1, cookieStoreId: 'firefox-default', thirdParty: false, ...over })
+  const later = (/** @type {any} */ w, /** @type {string} */ requestId) => lookup(w, requestId, { url: 'https://landed.example/any?x=1' })
+  for (const containers of [{ [ID]: RELAY }, { [ID]: RELAY, 'firefox-default': TUNNEL }]) {
+    const w = await started({ containers })
+    assert.ok(!nowhere(await w.routed(later(w, '70'))))
+    assert.ok(nowhere(await w.routed(lookup(w, '71'))))
+    for (let i = 0; i < 3; i++) assert.ok(nowhere(await w.routed(later(w, '71'))))
+    assert.ok(!nowhere(await w.routed(later(w, '72'))))
+  }
+  const w = await started({ containers: { [ID]: RELAY } })
+  w.eval('state.ready = false')
+  assert.ok(nowhere(await w.routed(lookup(w, '80'))))
+  w.eval('state.ready = true')
+  assert.ok(nowhere(await w.routed(later(w, '80'))))
+})
+
+test('what was refused stays refused once its id is no longer kept', LIMIT, async () => {
+  const PAGE = 'https://other.example/'
+  const lookup = (/** @type {any} */ w, /** @type {string} */ requestId, over = {}) => w.request({ requestId, url: `${PAGE}.well-known/webauthn`, type: 'xmlhttprequest', tabId: -1, frameId: -1, cookieStoreId: 'firefox-default', thirdParty: false, ...over })
+  const later = (/** @type {any} */ w, /** @type {string} */ requestId, over = {}) => lookup(w, requestId, { url: 'https://landed.example/any?x=1', ...over })
+  for (const containers of [{ [ID]: RELAY }, { [ID]: RELAY, 'firefox-default': TUNNEL }]) {
+    const w = await started({ containers })
+    for (let i = 0; i < 1000; i++) await w.routed(lookup(w, String(1000 + i)))
+    // nothing dropped yet, so nothing is in doubt
+    for (const id of ['999', 'x']) assert.ok(!nowhere(await w.routed(later(w, id))), id)
+    for (let i = 1000; i < 2500; i++) await w.routed(lookup(w, String(1000 + i)))
+    assert.equal(w.eval('lookups.size'), 1000)
+    assert.ok(!w.eval('lookups.has("2499")') && w.eval('lookups.has("2500")'))
+    for (const over of [{ tabId: 4 }, { originUrl: PAGE }, { documentUrl: PAGE }, { method: 'POST' }, { type: 'image' }]) {
+      assert.ok(!nowhere(await w.routed(later(w, '1700', over))), JSON.stringify(over))
+    }
+    // above the highest one dropped and not refused
+    assert.ok(!nowhere(await w.routed(later(w, '3500'))))
+    assert.ok(nowhere(await w.routed(later(w, 'x'))))
+    for (const id of ['999', '1000', '1700', '2499', '2500', '3499']) {
+      for (let i = 0; i < 2; i++) assert.ok(nowhere(await w.routed(later(w, id))), id)
+    }
+  }
+  // the highest stays the highest when lower ones go after it
+  const w = await started({ containers: { [ID]: RELAY } })
+  await w.routed(lookup(w, '9000'))
+  for (let i = 1; i <= 1002; i++) await w.routed(lookup(w, String(i)))
+  assert.ok(nowhere(await w.routed(later(w, '9000'))))
+  assert.ok(!nowhere(await w.routed(later(w, '9001'))))
+  // an id that is no number leaves every other in doubt
+  const odd = await started({ containers: { [ID]: RELAY } })
+  await odd.routed(lookup(odd, 'x'))
+  for (let i = 1; i <= 1000; i++) await odd.routed(lookup(odd, String(i)))
+  assert.ok(nowhere(await odd.routed(later(odd, '99999'))))
+})
+
 test('the popup and the blocked page are told whether the container of their tab was removed, and of no other', LIMIT, async () => {
   const NONE = 'firefox-container-7'
   const tabs = [{ id: 4, cookieStoreId: ID, url: 'https://a.example/' }, { id: 5, cookieStoreId: OTHER, url: 'https://b.example/' }, { id: 6, cookieStoreId: NONE, url: 'https://c.example/' }, { id: 7, cookieStoreId: 'firefox-default', url: 'https://d.example/' }]

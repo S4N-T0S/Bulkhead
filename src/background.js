@@ -3,7 +3,7 @@
 // re-implement one; this file's job is state, I/O, health and what the user
 // sees. relays.js owns the relay-list logic.
 
-/* global decide, configOf, exitState, gateState, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
+/* global decide, configOf, exitState, gateState, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, refusesPasskeyLookup, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
 
 // Any extension can open this page's address in a tab. That copy's router
 // would register after the real one and win, from state of its own. First
@@ -673,6 +673,13 @@ function exitFor (d, note) {
     // could opt out of the proxy by pasting one into a URL. Our own request to
     // a check's origin that is not that check goes nowhere, as at the gate.
     if (strayCheck(state, d)) return [UNROUTABLE, null]
+    // ahead of the next rule, so one refused while settings are unread is noted
+    const maybe = lookupsFloor > 0 && !(idNumber(d.requestId) > lookupsFloor)
+    if (refusesPasskeyLookup(state, d, lookups.has(d.requestId), maybe)) {
+      lookupsFloor = Math.max(lookupsFloor, noteId(lookups, d.requestId))
+      log(`[bulkhead] passkey lookup sent nowhere ${String(d.url).slice(0, 100)}`)
+      return [UNROUTABLE, null]
+    }
     if (refusesRoute(state, d, tabbed.has(d.requestId))) return [UNROUTABLE, null]
     // Mirrors the gate's loopback opt-in. Under default prefs Firefox refuses
     // to proxy loopback anyway (network.proxy.allow_hijacking_localhost), so
@@ -876,16 +883,21 @@ function sweepNotes (notes) {
 const IDS_MAX = 1000
 /** @type {Set<string>} */
 const tabbed = new Set()
+// request ids refusesPasskeyLookup refused, for the rest of the request, and
+// the highest one dropped, as notesFloor is for the notes
+/** @type {Set<string>} */
+const lookups = new Set()
+let lookupsFloor = 0
 
-/** @param {Set<string>} ids @param {string} requestId */
+/** @param {Set<string>} ids @param {string} requestId @returns {number} the id dropped for it, 0 for none */
 function noteId (ids, requestId) {
   ids.delete(requestId)
   ids.add(requestId)
-  if (ids.size <= IDS_MAX) return
-  for (const oldest of ids) {
-    ids.delete(oldest)
-    break
-  }
+  if (ids.size <= IDS_MAX) return 0
+  const [oldest] = ids
+  ids.delete(oldest)
+  const n = idNumber(oldest)
+  return Number.isNaN(n) ? Infinity : n
 }
 
 browser.webRequest.onCompleted.addListener((d) => {

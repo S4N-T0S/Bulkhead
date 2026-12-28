@@ -584,6 +584,32 @@
     return !usableProxy(typeof id === 'string' && id !== '' ? configOf(state, id) : undefined)
   }
 
+  const PASSKEY_PATH = '/.well-known/webauthn'
+  /** @param {string} url @returns {boolean} */
+  function atPasskeyPath (url) {
+    try {
+      const { protocol, pathname } = new URL(url)
+      return protocol === 'https:' && pathname === PASSKEY_PATH
+    } catch {
+      return false
+    }
+  }
+
+  // Firefox's own request for a site's list of related origins for passkeys.
+  // The router sends it nowhere while any container has an exit. One refused
+  // before stays so, and so does one that may have been.
+  /** @param {KillswitchState} state @param {{ url: string, tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean }} req @param {boolean} [before] @param {boolean} [maybe] @returns {boolean} */
+  function refusesPasskeyLookup (state, req, before, maybe) {
+    if (before === true) return true
+    if (!req || typeof req !== 'object' || req.tabId !== -1 || req.method !== 'GET' || req.type !== 'xmlhttprequest') return false
+    if (!unnamed(req.originUrl) || !unnamed(req.documentUrl)) return false
+    if (maybe === true) return true
+    if (req.thirdParty === true) return false
+    const id = req.cookieStoreId
+    if (typeof id === 'string' && id !== '' && id !== 'firefox-default') return false
+    return atPasskeyPath(req.url) && anyExitOrBlock(state)
+  }
+
   /** @param {RouteInfo | null | undefined} via @returns {boolean} */
   function routedNowhere (via) {
     return Boolean(via && via.host === UNROUTABLE_HOST)
@@ -594,7 +620,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
+  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, refusesPasskeyLookup, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

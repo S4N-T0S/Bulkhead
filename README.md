@@ -270,6 +270,9 @@ Nothing is preselected for a custom exit. These are the choices:
   them through a container's exit. They use `No container`'s exit if you gave
   it one, and your ordinary connection if not. While any container has an
   exit, Bulkhead stops Firefox from loading pages again to make thumbnails.
+- **Passkeys shared between sites.** While any container has an exit, a passkey
+  made for one site can't be used on another site of the same company, in any
+  tab. A passkey used on the site it was made for works as before.
 - **Certificate status requests (OCSP).** Firefox can ask a certificate
   authority whether a site's certificate is still valid, so the authority
   learns which site you opened. Firefox sends this outside every container,
@@ -348,6 +351,10 @@ Nothing is preselected for a custom exit. These are the choices:
   you delete the container avoids the hold on WebRTC and prefetching, but tabs
   left open then use your ordinary connection. So do tabs of a deleted
   container that had no exit.
+- **After you delete a container that had an exit**, passkeys shared between
+  sites stay refused, also when nothing has an exit any more. That lasts for
+  as long as Bulkhead keeps the deleted container blocked: until a new
+  container gets its number and you choose for that one, so usually for good.
 - **A row called `Deleted container`** is a deleted container whose exit is
   still in force, usually because you deleted it while Bulkhead was off. Tabs
   still open in it use that exit. Remove the exit there to block them. WebRTC

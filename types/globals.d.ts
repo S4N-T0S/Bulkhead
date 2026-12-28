@@ -228,6 +228,7 @@ declare function removedHold(state: KillswitchState): { any: boolean, tor: boole
 declare function refusesThumbnail(state: KillswitchState, req: { type?: string, tabId?: number, cookieStoreId?: string, documentUrl?: string }, hadTab?: boolean): boolean
 declare function refusesPreview(state: KillswitchState, req: { type: string, tabId: number, requestHeaders?: { name: string }[] }): boolean
 declare function refusesStatus(state: KillswitchState, req: { tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean, requestHeaders?: { name: string, value?: string }[] }): boolean
+declare function refusesPasskeyLookup(state: KillswitchState, req: { url: string, tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean }, before?: boolean, maybe?: boolean): boolean
 declare function routedNowhere(via: RouteInfo | null | undefined): boolean
 declare const UNROUTABLE_HOST: string
 declare function ours(state: KillswitchState, req: { tabId?: number, originUrl?: string, documentUrl?: string }): boolean

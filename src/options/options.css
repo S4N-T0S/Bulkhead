@@ -12,7 +12,7 @@ header .hatch { color: var(--accent-fill); }
 
 /* while the gate is unfinished it is the page's main job, so it gets the
    weight instead of competing with a table three cards down */
-#setup.pending { border-color: var(--accent); }
+#setup.pending:not(:has(.tag:not([hidden]))) { border-color: var(--accent); }
 #setup.pending #setup-heading {
   font-size: 15px;
   text-transform: none;
@@ -38,6 +38,8 @@ header .hatch { color: var(--accent-fill); }
 #setup-body { counter-reset: pref; }
 .pref .want { color: var(--accent); font-weight: 600; }
 .pref .row { gap: 10px; }
+.pref:has(.tag:not([hidden])) { outline: 1px solid var(--accent); outline-offset: -1px; }
+.pref .tag { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-ink); }
 
 .steps { margin-top: 12px; }
 .ack { margin-top: 10px; font-weight: 600; }

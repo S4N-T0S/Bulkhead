@@ -3727,9 +3727,12 @@ function pageState (tab) {
   }
 }
 
+// stored beside the tick, so a tick made for fewer settings does not count
+const SETUP_PREFS = 3
+
 /** @param {unknown} [tabId] @param {boolean} [settings] */
 async function getState (tabId, settings = false) {
-  const s = await browser.storage.local.get(['prefsAck', 'recents', 'favorites', 'customExits', 'torNoticeDone', 'torAboutFolded', 'cookieNoteOff'])
+  const s = await browser.storage.local.get(['prefsAck', 'prefsAckCount', 'recents', 'favorites', 'customExits', 'torNoticeDone', 'torAboutFolded', 'cookieNoteOff'])
   // only these leave this page, never a site's name or a login
   /** @type {{ forSite: boolean, since?: number } | undefined} */
   let tab
@@ -3784,7 +3787,8 @@ async function getState (tabId, settings = false) {
     reroutedTabs: Object.fromEntries([...rerouted].map(([tabId, r]) => [tabId, { id: r.id, via: r.via, at: r.at, main: r.main }])),
     names: Object.fromEntries(names),
     unlisted: [...unlisted].filter(id => names.get(id) === fmt.GONE.name),
-    prefsAck: s.prefsAck === true,
+    prefsAck: s.prefsAck === true && s.prefsAckCount === SETUP_PREFS,
+    prefsAckOld: s.prefsAck === true && s.prefsAckCount !== SETUP_PREFS,
     recents: providers.strings(s.recents),
     favorites: providers.strings(s.favorites),
     // same rule as the containers above: no password leaves this page
@@ -4038,7 +4042,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     case 'customDelete':
       return deleteCustomExit(String(msg.id || ''))
     case 'ackPrefs':
-      await browser.storage.local.set({ prefsAck: msg.on === true })
+      await browser.storage.local.set({ prefsAck: msg.on === true, prefsAckCount: SETUP_PREFS })
       return { ok: true }
     case 'favorite':
       return serialize(async () => {
@@ -4069,7 +4073,7 @@ function randomToken () {
 }
 
 browser.runtime.onInstalled.addListener(({ reason }) => {
-  // The two prefs no extension can set are what close the remaining leak;
+  // The three prefs no extension can set are what close the remaining leak;
   // that conversation happens on install, not buried in a README.
   if (reason === 'install') {
     installOpened = true

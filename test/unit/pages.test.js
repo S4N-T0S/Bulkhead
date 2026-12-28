@@ -11,6 +11,7 @@ const { world, BASE } = require('./world.js')
 
 const LIMIT = { timeout: 30_000 }
 const ID = 'firefox-container-1'
+const SETTINGS = { id: 'bulkhead@test', url: `${BASE}options/options.html`, tab: { id: 3, cookieStoreId: 'firefox-default' } }
 const POPUP = { id: 'bulkhead@test', url: `${BASE}popup/popup.html` }
 const ONION = `http://${'a'.repeat(55)}d.onion/`
 
@@ -74,6 +75,20 @@ const onTor = (url) => {
     torPorts: [{ id: 'tor', check: 'own', own }, { id: 'browser', check: 'local' }]
   }
 }
+
+test('Settings shows the "new" mark only to someone who confirmed the card when it asked for less', LIMIT, async () => {
+  for (const [storage, hidden] of /** @type {[Record<string, unknown>, boolean][]} */ ([
+    [{}, true], [{ prefsAck: true }, false], [{ prefsAck: true, prefsAckCount: 3 }, true]
+  ])) {
+    const w = world(storage)
+    await w.advance(50)
+    const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+    const page = open(w, SETTINGS, ['ui/parts.js', 'options/options.js'], { resetCard: card, providerCards: card, createProviderPicker: () => null })
+    await settle()
+    assert.equal(page.$('version').textContent, `v${(await w.message({ cmd: 'getState' }, SETTINGS)).version}`)
+    assert.equal(page.$('setup-new').hidden, hidden, JSON.stringify(storage))
+  }
+})
 
 test('the popup names the user\'s own URL as the check of a container on Tor', LIMIT, async () => {
   const w = world(onTor('https://check.example/'))

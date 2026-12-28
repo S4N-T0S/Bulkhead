@@ -125,6 +125,7 @@
     const body = $('setup-body')
     const ack = /** @type {HTMLInputElement} */ ($('prefs-ack'))
     ack.checked = snapshot.prefsAck
+    $('setup-new').hidden = !snapshot.prefsAckOld
     $('setup-state').hidden = !done
     $('setup-toggle').hidden = !done
     body.hidden = done && !setupOpen

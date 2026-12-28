@@ -63,10 +63,13 @@ default for Tor. See [Checks](#checks).
   servers' proxies can only be reached through the VPN. Tor and custom exits
   need neither.
 - For Tor: a Tor already running on your computer.
-- Two settings in `about:config`, which Bulkhead's settings page walks you
-  through: `network.proxy.failover_direct = false`, and `network.trr.mode = 5`.
-  The second one turns DNS-over-HTTPS off, so that each container's exit looks
-  up the names of its own sites.
+- Three settings in `about:config`, which Bulkhead's settings page walks you
+  through: `network.proxy.failover_direct = false`,
+  `network.proxy.allow_bypass = false` and `network.trr.mode = 5`. The first
+  two stop some of Firefox's own services from trying again without the proxy
+  when it fails (see [Does a dead proxy leak?](#does-a-dead-proxy-leak)). The
+  third turns DNS-over-HTTPS off, so that each container's exit looks up the
+  names of its own sites.
 
 ## Works with Multi-Account Containers
 

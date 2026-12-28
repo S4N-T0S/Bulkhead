@@ -16,9 +16,10 @@ const run = {
   pref: [
     'browser.dom.window.dump.enabled=true',
     'devtools.console.stdout.chrome=true',
-    // the two prefs the extension itself cannot set; the temp profile gets
+    // the three prefs the extension itself cannot set; the temp profile gets
     // them so development always happens in the safe configuration
     'network.proxy.failover_direct=false',
+    'network.proxy.allow_bypass=false',
     'network.trr.mode=5'
   ]
   // Never add keepProfileChanges here. A reused profile caches the permission

@@ -25,15 +25,15 @@
 
   <section class="card" id="setup">
     <div class="row">
-      <h2 id="setup-heading">Two settings to set by hand</h2>
+      <h2 id="setup-heading">Three settings to set by hand</h2>
       <span class="grow"></span>
       <span id="setup-state" class="pill off" hidden>confirmed</span>
       <button id="setup-toggle" class="quiet" hidden>Show</button>
     </div>
     <div id="setup-body">
       <p>
-        Two Firefox settings close gaps no extension can reach. Extensions have no API for
-        them, so set them once, by hand, in <code>about:config</code>.
+        Bulkhead can't change these three Firefox settings, so set them once, by hand, in
+        <code>about:config</code>.
       </p>
       <div class="pref well">
         <div class="row">
@@ -42,9 +42,24 @@
           <button class="copy" data-copy="network.proxy.failover_direct">Copy name</button>
         </div>
         <p class="sub">
-          Defence in depth. As of Firefox 154 a failed container exit does not fall back to a
-          direct connection for ordinary page loads, but that gating has changed between
-          versions and this is one line to set.
+          When the exit of No container, or a proxy in Firefox's own settings, fails, Firefox
+          sends its update checks and add-on update checks over your ordinary connection unless
+          this is false. A container's pages never fall back like that, whatever this is set to.
+        </p>
+      </div>
+      <div class="pref well">
+        <div class="row">
+          <code>network.proxy.allow_bypass</code>
+          <span class="tag" id="setup-new" hidden>new</span>
+          <span class="grow"></span>
+          <span class="sub">set to</span><code class="want">false</code>
+          <button class="copy" data-copy="network.proxy.allow_bypass">Copy name</button>
+        </div>
+        <p class="sub">
+          Firefox also downloads lists for itself, such as its add-on blocklist and revoked
+          certificates, and sends some telemetry. After a failed try through the proxy it sends
+          these again without it, unless this is false too. With these two set, the lists and
+          the update checks wait while that proxy is down.
         </p>
       </div>
       <div class="pref well">
@@ -68,18 +83,18 @@
       </div>
       <p class="sub steps">
         Open a new tab → type <code>about:config</code> → accept the warning → paste the
-        name → set the value. Repeat for the second one.
+        name → set the value. Repeat for the other two.
       </p>
       <label class="row ack">
         <span class="switch"><input type="checkbox" id="prefs-ack"></span>
-        <span>I've set both in about:config</span>
+        <span>I've set all three in about:config</span>
       </label>
       <details>
         <summary class="sub">What Bulkhead can't protect you from</summary>
         <ul class="sub">
           <li>Pages on addons.mozilla.org and other sites Firefox hides from extensions. Bulkhead
             routes them through the container's exit, but can't block them.</li>
-          <li>All your containers sharing one DNS provider. That is what the second setting above is for.</li>
+          <li>All your containers sharing one DNS provider. That is what the third setting above is for.</li>
           <li>Bulkhead being switched off, crashed or uninstalled. Nothing protects you then.</li>
           <li>Anything that leaves Firefox entirely: other browsers, apps, your operating system.</li>
         </ul>

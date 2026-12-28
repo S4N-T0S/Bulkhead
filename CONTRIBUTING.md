@@ -14,8 +14,8 @@ npm start            # web-ext on that Firefox, fresh temp profile
 
 `npm start` always uses a fresh profile. A reused profile keeps the old
 permission grants, so a permission added to the manifest later stays
-silently missing. The temp profile also gets `failover_direct=false` and
-`trr.mode=5`.
+silently missing. The temp profile also gets `failover_direct=false`,
+`allow_bypass=false` and `trr.mode=5`.
 
 | script | |
 |---|---|

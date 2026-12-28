@@ -679,7 +679,10 @@ interface StateSnapshot {
   /** Ids in names that Firefox doesn't list */
   unlisted: string[]
   privateAllowed: boolean
+  /** The setup card was ticked while it asked for the settings it asks for now */
   prefsAck: boolean
+  /** It was ticked while it asked for fewer */
+  prefsAckOld: boolean
   recents: string[]
   favorites: string[]
   customExits: Omit<CustomExit, 'password'>[]

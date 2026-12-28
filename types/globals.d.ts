@@ -221,10 +221,11 @@ declare function opensWith(c: ContainerConfig | undefined): Health | null
 declare function startingHealth(c: ContainerConfig | undefined): Health
 declare const OPENS: Record<string, Record<string, Health>>
 declare const OPEN_REASONS: Set<string>
-declare function refusesRoute(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
+declare function refusesRoute(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string, originUrl?: string, documentUrl?: string }, hadTab?: boolean): boolean
 declare function refusesPreconnect(state: KillswitchState, req: { type: string, tabId: number, cookieStoreId?: string }): boolean
 declare function limitsWebRTC(state: KillswitchState): boolean | null
 declare function removedHold(state: KillswitchState): { any: boolean, tor: boolean }
+declare function refusesThumbnail(state: KillswitchState, req: { type?: string, tabId?: number, cookieStoreId?: string, documentUrl?: string }, hadTab?: boolean): boolean
 declare function refusesPreview(state: KillswitchState, req: { type: string, tabId: number, requestHeaders?: { name: string }[] }): boolean
 declare function refusesStatus(state: KillswitchState, req: { tabId: number, type?: string, method?: string, cookieStoreId?: string, originUrl?: string, documentUrl?: string, thirdParty?: boolean, requestHeaders?: { name: string, value?: string }[] }): boolean
 declare function routedNowhere(via: RouteInfo | null | undefined): boolean
@@ -254,6 +255,7 @@ declare const R: {
   PRE_ROUTE: string
   CHECK_TAKEN: string
   PREVIEW: string
+  THUMBNAIL: string
   ERROR: string
   TOR_DOWN: string
   TOR_CHECKING: string

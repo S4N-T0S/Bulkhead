@@ -46,6 +46,8 @@ Concretely:
 - A certificate status request (OCSP) that Bulkhead lets leave while a
   container is on Tor and No container has no exit. One that another proxy
   extension sends its own way is a stated limit.
+- A page that Firefox loads again to make a thumbnail, while a container has
+  an exit.
 - Any way a web page can reach the extension's message handlers, read which
   exits are stored, or change settings.
 - A second copy of Bulkhead's background scripts, outside its background

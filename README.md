@@ -268,8 +268,8 @@ Nothing is preselected for a custom exit. These are the choices:
   chatbot, another extension's panel) and a page Firefox reads in the
   background carry neither a tab nor your container, so Bulkhead can't send
   them through a container's exit. They use `No container`'s exit if you gave
-  it one, and your ordinary connection if not. The thumbnails Firefox makes of
-  pages use your ordinary connection either way.
+  it one, and your ordinary connection if not. While any container has an
+  exit, Bulkhead stops Firefox from loading pages again to make thumbnails.
 - **Certificate status requests (OCSP).** Firefox can ask a certificate
   authority whether a site's certificate is still valid, so the authority
   learns which site you opened. Firefox sends this outside every container,

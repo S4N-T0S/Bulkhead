@@ -38,6 +38,8 @@
     CHECK_TAKEN: 'check-taken',
     // Link Preview's fetch of a linked page, see refusesPreview.
     PREVIEW: 'preview',
+    // See refusesThumbnail. Blocked, but not flagged or listed.
+    THUMBNAIL: 'thumbnail',
     ERROR: 'error',
     TOR_DOWN: 'tor-down',
     TOR_CHECKING: 'tor-checking',
@@ -376,6 +378,9 @@
       return v(ALLOW, R.PROBE)
     }
 
+    //    Ahead of the rest, or it would be listed as not ready.
+    if (refusesThumbnail(state, req)) return v(BLOCK, R.THUMBNAIL)
+
     // 1. Until storage is hydrated every container would read as unmanaged
     //    and go direct -- a window that lands exactly on session restore,
     //    when a pile of tabs reloads at once. Fail closed through it.
@@ -486,9 +491,9 @@
   // the PDF viewer and Firefox's own requests never reach the gate, so only
   // the router can stop them while settings are unread. No label is let
   // through, since a pinned No container isn't known yet either.
-  /** @param {KillswitchState} state @param {{ type: string, tabId: number, cookieStoreId?: string }} req @returns {boolean} */
-  function refusesRoute (state, req) {
-    return !state.ready || refusesPreconnect(state, req)
+  /** @param {KillswitchState} state @param {{ type: string, tabId: number, cookieStoreId?: string, originUrl?: string, documentUrl?: string }} req @param {boolean} [hadTab] @returns {boolean} */
+  function refusesRoute (state, req, hadTab) {
+    return !state.ready || refusesPreconnect(state, req) || refusesThumbnail(state, req, hadTab)
   }
 
   // A tab of a removed container loads nothing, but its page runs, and WebRTC
@@ -519,6 +524,28 @@
     return Object.keys(state.containers).length > 0 || left.any
   }
 
+  // while settings are unread too, since nothing can be told apart then
+  /** @param {KillswitchState} state @returns {boolean} */
+  function anyExit (state) {
+    return !state.ready || Object.keys(state.containers).length > 0 || removedHold(state).any
+  }
+
+  // a blocked number is all a restart leaves of a deleted container's exit
+  /** @param {KillswitchState} state @returns {boolean} */
+  function anyExitOrBlock (state) {
+    return anyExit(state) || (state.removed instanceof Set && state.removed.size > 0)
+  }
+
+  // Firefox's page loads for thumbnails, stopped while any container has an exit.
+  // At the router too, since not every load reaches the gate.
+  const CONTAINER_LABEL = /^firefox-container-\d+$/
+  /** @param {KillswitchState} state @param {{ type?: string, tabId?: number, cookieStoreId?: string, documentUrl?: string }} req @param {boolean} [hadTab] @returns {boolean} */
+  function refusesThumbnail (state, req, hadTab) {
+    if (req.type !== 'main_frame' || req.tabId !== -1 || hadTab === true) return false
+    if (!unnamed(req.documentUrl)) return false
+    return typeof req.cookieStoreId === 'string' && CONTAINER_LABEL.test(req.cookieStoreId) && anyExitOrBlock(state)
+  }
+
   // Link Preview fetches the linked page with no container and no tab on
   // it, whichever tab asked, so it would take the default route. Only its
   // header marks it. Refused with Strict off too, since only the preview
@@ -528,8 +555,7 @@
     if (req.type !== 'main_frame' || req.tabId !== -1) return false
     const marked = Array.isArray(req.requestHeaders)
       && req.requestHeaders.some(h => h && typeof h.name === 'string' && h.name.toLowerCase() === PREVIEW_HEADER)
-    if (!marked) return false
-    return !state.ready || Object.keys(state.containers).length > 0 || removedHold(state).any
+    return marked && anyExit(state)
   }
 
   // Firefox asks a certificate authority about a site's certificate with a
@@ -568,7 +594,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesPreview, refusesStatus, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
+  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

@@ -3515,6 +3515,123 @@ test('requests that ride alone are given sixty circuits a minute in a container,
   assert.equal(logins.size, 120)
 })
 
+test('a page load with a container and no tab is stopped quietly by the router and the gate', LIMIT, async () => {
+  const load = (/** @type {any} */ w, over = {}) => w.request({ url: 'https://seen.example/inbox?token=1', type: 'main_frame', tabId: -1, cookieStoreId: 'firefox-container-5', originUrl: undefined, documentUrl: undefined, ...over })
+  for (const strict of [true, false]) {
+    for (const containers of [{ [ID]: RELAY }, { [ID]: TOR }, { 'firefox-default': RELAY }, { 'firefox-container-5': RELAY }]) {
+      const name = JSON.stringify([strict, Object.keys(containers)])
+      const w = world({ containers, strict })
+      w.answer = named
+      w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+      await w.advance(50)
+      const quiet = () => JSON.stringify([w.eval('blockLog.length'), w.eval('rerouted.size'), w.eval('Object.values(state.containers).map(c => c.health)'), w.badges, w.webrtc, w.prediction, w.store])
+      const before = quiet()
+      const d = load(w)
+      const a = await w.routed(d)
+      assert.ok(nowhere(a), name)
+      assert.deepEqual(w.gate({ ...d, proxyInfo: w.via(a) }), { cancel: true }, name)
+      w.listeners.error[0]({ ...d, proxyInfo: w.via(a), error: 'NS_ERROR_ABORT' })
+      // a later proxy extension took the answer away
+      const stripped = load(w)
+      await w.routed(stripped)
+      assert.deepEqual(w.gate({ ...stripped, proxyInfo: null }), { cancel: true }, name)
+      await w.advance(20)
+      assert.equal(quiet(), before, name)
+      assert.equal(w.logs.filter((/** @type {string} */ l) => l.includes('BLOCKED thumbnail main_frame https://seen.example/')).length, 2, name)
+      const onward = load(w, { originUrl: 'https://before.example/' })
+      const on = await w.routed(onward)
+      assert.ok(nowhere(on), name)
+      assert.deepEqual(w.gate({ ...onward, proxyInfo: w.via(on) }), { cancel: true }, name)
+      assert.equal(quiet(), before, name)
+
+      if ('firefox-default' in containers) continue
+      const side = load(w, { cookieStoreId: 'firefox-default' })
+      const b = await w.routed(side)
+      assert.deepEqual(b, { type: 'direct' }, name)
+      assert.deepEqual(w.gate({ ...side, proxyInfo: null }), {}, name)
+    }
+    const none = world({ containers: {}, strict })
+    await none.advance(50)
+    const d = load(none)
+    assert.deepEqual(await none.routed(d), { type: 'direct' })
+    assert.deepEqual(none.gate({ ...d, proxyInfo: null }), {})
+  }
+  const early = world({ containers: 'x' })
+  await early.advance(6000)
+  const d = load(early)
+  assert.ok(nowhere(await early.routed(d)))
+  assert.deepEqual(early.gate({ ...d, proxyInfo: null }), { cancel: true })
+  assert.equal(early.eval('blockLog.length'), 0)
+})
+
+test('a container tab moved to another window while its page redirects keeps its route', LIMIT, async () => {
+  const FREE = 'firefox-container-7'
+  const w = world({ containers: { [ID]: RELAY } })
+  w.answer = named
+  await w.advance(50)
+  const first = (/** @type {string} */ requestId, over = {}) => w.request({ requestId, type: 'main_frame', tabId: 9, cookieStoreId: FREE, ...over })
+  // no tab at the router, the tab again at the gate (measured on 153.6.0esr and 160.0b2)
+  const hop = (/** @type {string} */ requestId, over = {}) => first(requestId, { url: 'https://landed.example/', tabId: -1, ...over })
+  for (const cookieStoreId of [FREE, ID]) {
+    const id = `90${cookieStoreId.slice(-1)}`
+    const own = await w.routed(first(id, { cookieStoreId }))
+    assert.deepEqual(w.gate({ ...first(id, { cookieStoreId }), proxyInfo: w.via(own) }), {})
+    for (let i = 0; i < 2; i++) {
+      const a = await w.routed(hop(id, { cookieStoreId }))
+      assert.deepEqual(a, own, cookieStoreId)
+      assert.deepEqual(w.gate({ ...hop(id, { cookieStoreId, tabId: 9 }), proxyInfo: w.via(a) }), {}, cookieStoreId)
+    }
+  }
+  assert.ok(nowhere(await w.routed(hop('950'))))
+  await w.routed(first('949', { tabId: 0 }))
+  assert.ok(!nowhere(await w.routed(hop('949'))))
+  // only a page load counts
+  await w.routed(first('951', { type: 'sub_frame' }))
+  assert.ok(nowhere(await w.routed(hop('951'))))
+  for (const end of ['completed', 'error']) {
+    await w.routed(first('952'))
+    assert.ok(!nowhere(await w.routed(hop('952'))), end)
+    w.listeners[end][0](first('952', { error: 'NS_BINDING_ABORTED' }))
+    assert.ok(nowhere(await w.routed(hop('952'))), end)
+  }
+  // past a thousand the oldest goes, and one routed again counts as new
+  w.eval('tabbed.clear()')
+  for (let i = 0; i < 1000; i++) await w.routed(first(String(1000 + i)))
+  assert.ok(!nowhere(await w.routed(hop('1000'))))
+  await w.routed(first('1000'))
+  await w.routed(first('2000'))
+  assert.equal(w.eval('tabbed.size'), 1000)
+  assert.ok(nowhere(await w.routed(hop('1001'))))
+  for (const id of ['1000', '1002', '1999', '2000']) assert.ok(!nowhere(await w.routed(hop(id))), id)
+  // the gate goes by the tab it is shown
+  assert.deepEqual(w.gate({ ...hop('2000'), proxyInfo: null }), { cancel: true })
+  assert.ok(w.logs.some(l => l.includes('BLOCKED thumbnail')))
+})
+
+test('a page load a service worker asks for in advance keeps its container\'s route', LIMIT, async () => {
+  const PAGE = 'https://site.example/p?v=1'
+  const w = world({ containers: { [ID]: RELAY } })
+  w.answer = named
+  await w.advance(50)
+  for (const [cookieStoreId, to] of [[ID, RELAY.ip], ['firefox-container-7', 'direct'], ['firefox-default', 'direct']]) {
+    const d = w.request({ url: PAGE, type: 'main_frame', tabId: -1, cookieStoreId, originUrl: PAGE, documentUrl: PAGE })
+    const a = await w.routed(d)
+    assert.equal(Array.isArray(a) ? a[0].host : a.type, to, cookieStoreId)
+    assert.deepEqual(w.gate({ ...d, proxyInfo: w.via(a) }), {}, cookieStoreId)
+  }
+})
+
+test('a thumbnail stays stopped after a restart while a deleted container\'s number is blocked', LIMIT, async () => {
+  const w = await started({ containers: { [ID]: MARK } })
+  assert.deepEqual(w.eval('[Object.keys(state.containers).length, removedOn.size]'), [0, 0])
+  const d = w.request({ type: 'main_frame', tabId: -1, cookieStoreId: 'firefox-container-5' })
+  assert.ok(nowhere(await w.routed(d)))
+  assert.deepEqual(w.gate({ ...d, proxyInfo: null }), { cancel: true })
+  assert.equal(w.eval('blockLog.length'), 0)
+  const preview = w.request({ type: 'main_frame', tabId: -1, cookieStoreId: 'firefox-default', requestHeaders: [{ name: 'x-firefox-ai', value: '1' }] })
+  assert.deepEqual(w.listeners.headers[0](preview), {})
+})
+
 test('a certificate status request goes nowhere while a container is on Tor, unless No container has an exit', LIMIT, async () => {
   // as Firefox 142.0, 153.6.0esr and 160.0b2 show one to a proxy listener
   const status = (/** @type {any} */ w, over = {}) => w.request({ url: 'http://ocsp.ca.example/', method: 'POST', type: 'other', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, requestHeaders: [{ name: 'Host', value: 'ocsp.ca.example' }, { name: 'Content-Type', value: 'application/ocsp-request' }, { name: 'Content-Length', value: '75' }], ...over })

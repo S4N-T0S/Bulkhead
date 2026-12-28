@@ -640,6 +640,7 @@ function watchLocks () {
 function route (d, note = true) {
   // Firefox waits for the promise before it goes on to the gate
   if (!firstReadOver) return firstRead.then(() => route(d, note))
+  if (d.type === 'main_frame' && d.tabId >= 0) noteId(tabbed, d.requestId)
   const answer = exitFor(d, note)
   // A request sent bare while its container had no exit could pass the gate
   // later as a load from cache, so anything but an exit is noted too.
@@ -672,7 +673,7 @@ function exitFor (d, note) {
     // could opt out of the proxy by pasting one into a URL. Our own request to
     // a check's origin that is not that check goes nowhere, as at the gate.
     if (strayCheck(state, d)) return [UNROUTABLE, null]
-    if (refusesRoute(state, d)) return [UNROUTABLE, null]
+    if (refusesRoute(state, d, tabbed.has(d.requestId))) return [UNROUTABLE, null]
     // Mirrors the gate's loopback opt-in. Under default prefs Firefox refuses
     // to proxy loopback anyway (network.proxy.allow_hijacking_localhost), so
     // this mostly states intent -- but on a profile that flipped that pref, a
@@ -870,9 +871,27 @@ function sweepNotes (notes) {
   }
 }
 
+// Page loads the router saw with a tab. A moved tab shows none there when its
+// page redirects. Not every end is reported, so past this many the oldest go.
+const IDS_MAX = 1000
+/** @type {Set<string>} */
+const tabbed = new Set()
+
+/** @param {Set<string>} ids @param {string} requestId */
+function noteId (ids, requestId) {
+  ids.delete(requestId)
+  ids.add(requestId)
+  if (ids.size <= IDS_MAX) return
+  for (const oldest of ids) {
+    ids.delete(oldest)
+    break
+  }
+}
+
 browser.webRequest.onCompleted.addListener((d) => {
   routedAt.delete(d.requestId)
   bareAt.delete(d.requestId)
+  tabbed.delete(d.requestId)
   checkRequests.delete(d.requestId)
 }, { urls: ['<all_urls>'] })
 
@@ -990,8 +1009,8 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   }
 
   log(`[bulkhead] BLOCKED ${out.reason} ${d.type} ${String(d.url).slice(0, 100)}`)
-  // Firefox cancels these itself, and listing them would bury real blocks
-  if (out.reason === R.PRE_ROUTE) return { cancel: true }
+  // neither is the user's doing, and listing them would bury real blocks
+  if (out.reason === R.PRE_ROUTE || out.reason === R.THUMBNAIL) return { cancel: true }
   // a taken check already shows on its container, and one every 30 s would
   // push real blocks out of the list
   if (!live || !mine) recordBlock(d, out.reason)
@@ -1107,6 +1126,7 @@ function recordBlock (d, reason) {
 browser.webRequest.onErrorOccurred.addListener((d) => {
   routedAt.delete(d.requestId)
   bareAt.delete(d.requestId)
+  tabbed.delete(d.requestId)
   // A check is issued by this page, so its failure arrives labelled
   // firefox-default, and so does a look's. Charged here it would take down
   // whichever exit the default context uses. The code is kept, since it is how

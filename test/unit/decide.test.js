@@ -1,7 +1,7 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert')
-const { decide, configOf, refusesStatus, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, ours, issuedFor, ownLook, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, removedHold, routedNowhere, UNROUTABLE_HOST, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME } = require('../../src/decide.js')
+const { decide, configOf, refusesStatus, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, ours, issuedFor, ownLook, refusesRoute, refusesPreconnect, limitsWebRTC, refusesPreview, refusesThumbnail, removedHold, routedNowhere, UNROUTABLE_HOST, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME } = require('../../src/decide.js')
 
 // written out here, since read from the code these tests would follow
 // whatever it came to ask
@@ -629,6 +629,7 @@ test('the only allow paths are a check, loopback, an open exit on its own route,
   const LOCKS_LOST = [[{ webrtc: false, prefetch: true }, R.TOR_WEBRTC], [{ webrtc: true, prefetch: false }, R.TOR_PREFETCH], [undefined, R.TOR_WEBRTC]]
   let probes = 0
   let looks = 0
+  let thumbs = 0
   for (const ready of [true, false]) {
     for (const strict of [true, false]) {
       for (const allowLocal of [true, false]) {
@@ -677,6 +678,12 @@ test('the only allow paths are a check, loopback, an open exit on its own route,
                         continue
                       }
                       assert.notEqual(out.reason, R.PROBE, at)
+                      if (type === 'main_frame' && id === 'firefox-container-1' && who === 'absent' && (c || !ready)) {
+                        thumbs++
+                        assert.deepEqual(out, { verdict: 'block', reason: R.THUMBNAIL }, at)
+                        continue
+                      }
+                      assert.notEqual(out.reason, R.THUMBNAIL, at)
                       if (kind === 'look' || kind === 'mislook') {
                         const sees = kind === 'look' && who === 'ours' && ready && proxyInfo === null
                         if (sees) looks++
@@ -741,6 +748,7 @@ test('the only allow paths are a check, loopback, an open exit on its own route,
   }
   assert.equal(probes, 2 * 14 * 3 * 3 * 5 * 8)
   assert.equal(looks, 3 * 15 * 3 * 3 * 5 * 4)
+  assert.equal(thumbs, (14 + 15) * 13 * 11 * 5 * 4)
 })
 
 const BASE = {
@@ -1407,10 +1415,11 @@ test('the router refuses everything until settings are read', () => {
           for (const tabId of [-1, 3]) {
             const req = { type, tabId, cookieStoreId }
             assert.equal(refusesRoute(st({ ready: false, strict, containers }), req), true, `${type} ${cookieStoreId}`)
-            // once they are, only the preconnect rule is left
+            // once they are, only the preconnect and thumbnail rules are left
             const read = st({ strict, containers })
-            assert.equal(refusesRoute(read, req), refusesPreconnect(read, req), `${type} ${cookieStoreId} read`)
-            if (type !== 'speculative') assert.equal(refusesRoute(read, req), false, `${type} ${cookieStoreId} read`)
+            const thumbnail = type === 'main_frame' && tabId === -1 && String(cookieStoreId).startsWith('firefox-container-') && Object.keys(containers).length > 0
+            assert.equal(refusesRoute(read, req), refusesPreconnect(read, req) || thumbnail, `${type} ${cookieStoreId} ${tabId} read`)
+            if (type !== 'speculative') assert.equal(refusesRoute(read, req), thumbnail, `${type} ${cookieStoreId} ${tabId} read`)
           }
         }
       }
@@ -1776,6 +1785,96 @@ test('a link preview is refused while anything is assigned', () => {
   }
   assert.equal(refusesPreview(st(), preview({ tabId: 4 })), false)
   assert.equal(refusesPreview(st(), preview({ tabId: undefined })), false)
+})
+
+test('a page load with a container and no tab is refused while anything is assigned, whatever the container\'s number', () => {
+  // measured on 153.6.0esr and 160.0b2
+  const load = (over = {}) => ({ url: 'https://example.com/a?token=1', type: 'main_frame', tabId: -1, cookieStoreId: 'firefox-container-5', originUrl: undefined, documentUrl: undefined, proxyInfo: null, ...over })
+  const THUMBNAIL = { verdict: 'block', reason: R.THUMBNAIL }
+  for (const strict of [true, false]) {
+    for (const cookieStoreId of ['firefox-container-5', 'firefox-container-1', 'firefox-container-3', 'firefox-container-4294967295']) {
+      for (const c of [UP, DOWN, UNKNOWN, CUSTOM_UP, { ...UP, ip: '', port: 0 }]) {
+        for (const id of ['firefox-container-1', 'firefox-default', 'firefox-private']) {
+          const s = st({ strict, containers: { [id]: c } })
+          assert.equal(refusesThumbnail(s, load({ cookieStoreId })), true, `${cookieStoreId} ${id}`)
+          assert.equal(refusesRoute(s, load({ cookieStoreId })), true, `${cookieStoreId} ${id}`)
+          // whatever route it comes with
+          for (const over of [{ proxyInfo: NOWHERE, unrouted: true }, {}, { unrouted: true }, { proxyInfo: FOREIGN }, { proxyInfo: ROUTE, routed: true }]) {
+            assert.deepEqual(decide(s, load({ cookieStoreId, ...over })), THUMBNAIL, `${cookieStoreId} ${id} ${JSON.stringify(over)}`)
+          }
+        }
+      }
+      for (const containers of [{}, { 'firefox-container-1': UP }]) {
+        for (const damaged of [true, false]) {
+          const unread = st({ strict, ready: false, damaged, containers })
+          assert.equal(refusesThumbnail(unread, load({ cookieStoreId })), true)
+          assert.deepEqual(decide(unread, load({ cookieStoreId })), THUMBNAIL)
+        }
+      }
+      // nothing assigned: inert
+      const none = st({ strict, containers: {} })
+      assert.equal(refusesThumbnail(none, load({ cookieStoreId })), false)
+      assert.equal(refusesRoute(none, load({ cookieStoreId })), false)
+      assert.deepEqual(decide(none, load({ cookieStoreId })), { verdict: 'allow', reason: R.UNMANAGED })
+    }
+    // what had an exit and is still on record holds, as for a link preview
+    const GONE = 'firefox-container-7'
+    assert.equal(refusesThumbnail(st({ strict, containers: {}, removed: new Set([GONE]), removedOn: new Map([[GONE, 'exit']]) }), load()), true)
+    assert.equal(refusesThumbnail(st({ strict, containers: {}, removedOn: new Map(), heldExit: new Map([[GONE, CUSTOM_UP]]) }), load()), true)
+    // a blocked number too, which is all that is left of it after a restart
+    for (const removedOn of [new Map(), undefined]) {
+      const s = st({ strict, containers: {}, removed: new Set([GONE]), removedOn })
+      assert.equal(refusesThumbnail(s, load()), true)
+      assert.deepEqual(decide(s, load()), THUMBNAIL)
+      assert.equal(refusesPreview(s, load({ cookieStoreId: 'firefox-default', requestHeaders: [{ name: 'X-Firefox-Ai' }] })), false)
+    }
+    for (const removed of [new Set(), undefined, null, [GONE], GONE]) assert.equal(refusesThumbnail(st({ strict, containers: {}, removed }), load()), false)
+
+    const s = st({ strict })
+    // sidebars, popups and the chatbot load pages with no tab under No container's label
+    for (const cookieStoreId of ['firefox-default', 'firefox-private', undefined, null, '', 5, ['firefox-container-5'], 'firefox-container-', 'firefox-container-x', 'xfirefox-container-5', 'firefox-container-5x']) {
+      assert.equal(refusesThumbnail(s, load({ cookieStoreId })), false, String(cookieStoreId))
+      assert.equal(refusesRoute(s, load({ cookieStoreId })), false, String(cookieStoreId))
+      assert.notEqual(reason(s, load({ cookieStoreId })), R.THUMBNAIL, String(cookieStoreId))
+    }
+    assert.deepEqual(decide(s, load({ cookieStoreId: 'firefox-default' })), { verdict: 'allow', reason: R.UNMANAGED })
+    // a service worker or reader view in a container has no tab either, but is no page load
+    for (const type of ['sub_frame', 'script', 'xmlhttprequest', 'image', 'websocket', 'beacon', 'object', 'other', undefined]) {
+      assert.equal(refusesThumbnail(s, load({ type })), false, type)
+      assert.deepEqual(decide(s, load({ type })), { verdict: 'allow', reason: R.UNMANAGED }, type)
+    }
+    // a service worker's navigation preload, which names the page (measured on the same builds)
+    const PAGE = 'https://example.com/a?token=1'
+    for (const over of [{ originUrl: PAGE, documentUrl: PAGE }, { documentUrl: PAGE }]) {
+      for (const cookieStoreId of ['firefox-container-1', 'firefox-container-5']) {
+        assert.equal(refusesThumbnail(s, load({ cookieStoreId, ...over })), false, JSON.stringify(over))
+        assert.equal(refusesRoute(s, load({ cookieStoreId, ...over })), false, JSON.stringify(over))
+      }
+      assert.deepEqual(decide(s, load(over)), { verdict: 'allow', reason: R.UNMANAGED }, JSON.stringify(over))
+      assert.deepEqual(decide(s, load({ cookieStoreId: 'firefox-container-1', proxyInfo: ROUTE, routed: true, ...over })), { verdict: 'allow', reason: R.OK }, JSON.stringify(over))
+    }
+    for (const originUrl of [undefined, null, '', PAGE, 'https://other.example/']) {
+      for (const documentUrl of [undefined, null, '']) {
+        for (const cookieStoreId of ['firefox-container-1', 'firefox-container-5']) {
+          assert.equal(refusesThumbnail(s, load({ cookieStoreId, originUrl, documentUrl })), true, String(originUrl))
+          assert.equal(refusesRoute(s, load({ cookieStoreId, originUrl, documentUrl })), true, String(originUrl))
+          for (const via of [{}, { proxyInfo: ROUTE, routed: true }]) assert.deepEqual(decide(s, load({ cookieStoreId, originUrl, documentUrl, ...via })), THUMBNAIL, String(originUrl))
+        }
+      }
+    }
+    for (const tabId of [0, 4, undefined, null, '-1']) {
+      assert.equal(refusesThumbnail(s, load({ tabId })), false, String(tabId))
+      assert.deepEqual(decide(s, load({ tabId })), { verdict: 'allow', reason: R.UNMANAGED }, String(tabId))
+    }
+  }
+  // a tab moved to another window has none at the router when its page redirects
+  assert.equal(refusesThumbnail(st(), load(), true), false)
+  assert.equal(refusesRoute(st(), load(), true), false)
+  assert.equal(refusesRoute(st({ ready: false }), load(), true), true)
+  assert.equal(refusesRoute(st(), load({ type: 'speculative' }), true), true)
+  for (const had of [false, undefined]) assert.equal(refusesRoute(st(), load(), had), true)
+  // a site on this computer too, with the loopback switch on
+  assert.deepEqual(decide(st({ allowLocal: true }), load({ url: 'http://127.0.0.1:8080/' })), THUMBNAIL)
 })
 
 test('the router refuses a preconnect it cannot place', () => {

@@ -38,6 +38,8 @@ const PRECONNECTS = ['update', 'create', 'page', 'reader', 'later', 'control', '
 
 const CHECKS = 'checks.bulkhead.example'
 const PAGES = 'pages.bulkhead.example'
+// names a check may ask over http, as the settings form takes them
+const HIDDEN = { i2p: 'hidden.bulkhead.i2p', onion: `hidden.${'a2b3c4d5'.repeat(7)}.onion` }
 const SERVICES = ['mullvad', 'torproject', 'reach', 'wtfismyip', 'identme', 'ipify', 'own', 'onion']
 const EXITS = ['relay-a', 'relay-b', 'exit-1', 'exit-2', 'exit-3', 'exit-4', 'foreign']
 const TORS = ['tor-1', 'tor-2']
@@ -446,6 +448,7 @@ async function torBench () {
     const answer = () => {
       if (mode.kind === 'stall') return
       if (mode.kind === 'close') return req.socket.destroy()
+      if (mode.kind === 'banner') return req.socket.end('SSH-2.0-OpenSSH_9.6\r\n')
       if (mode.kind === '500') return res.writeHead(500).end('down for maintenance')
       if (mode.kind === 'redirect') return res.writeHead(302, { location: `http://${req.headers.host}/elsewhere` }).end()
       if (mode.kind === 'big') return res.writeHead(200).end(JSON.stringify({ ip, pad: 'x'.repeat(20000) }))
@@ -458,7 +461,8 @@ async function torBench () {
         identme: JSON.stringify({ ip, cc: 'SE', type: 'hosting' }),
         ipify: JSON.stringify({ ip }),
         own: req.url === '/json' ? JSON.stringify({ addr: ip }) : `${ip}\n`,
-        onion: '<!doctype html><title>an onion service</title>'
+        onion: '<!doctype html><title>an onion service</title>',
+        hidden: '<!doctype html><title>a page</title>'.padEnd(20000)
       }[service]
       // a cookie it would like back, to show that none is kept
       res.writeHead(body === undefined ? 404 : 200, { 'set-cookie': 'standin=1' }).end(body || '')
@@ -481,7 +485,7 @@ async function torBench () {
     /** @type {string[]} */
     const carried = []
     const socks = socksServer(target => carried.push(target.host), (target) => {
-      if (target.host.endsWith(`.${CHECKS}`)) return { host: '127.0.0.1', port: servicePort }
+      if (target.host.endsWith(`.${CHECKS}`) || Object.values(HIDDEN).includes(target.host)) return { host: '127.0.0.1', port: servicePort }
       if (target.host.startsWith('page-') && target.host.endsWith(`.${PAGES}`)) return { host: '127.0.0.1', port: canaryPort }
       if (target.host.startsWith('dead-')) return 'drop'
       return 'refuse'
@@ -496,7 +500,7 @@ async function torBench () {
     /** @type {string[]} */
     const carried = []
     const socks = socksServer(target => carried.push(target.host), (target) => {
-      if (target.host.endsWith(`.${CHECKS}`)) return { host: '127.0.0.1', port: servicePort }
+      if (target.host.endsWith(`.${CHECKS}`) || Object.values(HIDDEN).includes(target.host)) return { host: '127.0.0.1', port: servicePort }
       if (/^(page|sub)-\d+\./.test(target.host) && target.host.endsWith(`.${PAGES}`)) return { host: '127.0.0.1', port: canaryPort }
       if (target.host.startsWith('dead-')) return 'drop'
       return 'refuse'
@@ -611,19 +615,19 @@ async function torBench () {
   })
   canaryPort = await listen(canary)
 
-  const names = [...SERVICES.map(s => `${s}.${CHECKS}`), ...PAGE_HOSTS, ...SUB_HOSTS, ...CLOSED_HOSTS]
+  const names = [...SERVICES.map(s => `${s}.${CHECKS}`), ...Object.values(HIDDEN), ...PAGE_HOSTS, ...SUB_HOSTS, ...CLOSED_HOSTS]
   await rm(SOCKET_LOG, { recursive: true, force: true })
   await mkdir(SOCKET_LOG, { recursive: true })
   const ports = Object.fromEntries(Object.entries(exits).map(([name, e]) => [name, e.port]))
   // loaded ahead of background.js, so nothing there runs before the services
   // are stand-ins and the two ways out are shut
-  const config = `globalThis.TEST = ${JSON.stringify({ canary: canaryPort, leak: leakPort, closed: closedPort, shut: shutPort, exits: ports, on9050, checks: CHECKS, pages: PAGES })}
+  const config = `globalThis.TEST = ${JSON.stringify({ canary: canaryPort, leak: leakPort, closed: closedPort, shut: shutPort, exits: ports, on9050, checks: CHECKS, pages: PAGES, hidden: HIDDEN })}
 ;(() => {
   const at = (service, path) => 'http://' + service + '.${CHECKS}:${leakPort}' + path
   const paths = { mullvad: '/json', torproject: '/api/ip', reach: '/success.txt', wtfismyip: '/json', identme: '/json', ipify: '/?format=json', onion: '/' }
   for (const [service, path] of Object.entries(paths)) Object.assign(providers.CHECKERS[service], { url: at(service, path), timeout: 3000 })
   providers.OWN_SCHEMES.push('http:')
-  Object.assign(providers.TIMING, { ownTimeoutMs: 3000, torTimeoutMs: 3000, torRetryMs: 300, gapMinMs: 300, gapMaxMs: 600 })
+  Object.assign(providers.TIMING, { ownTimeoutMs: 3000, i2pTimeoutMs: 3000, torTimeoutMs: 3000, torRetryMs: 300, gapMinMs: 300, gapMaxMs: 600 })
   globalThis.testLookups = []
   globalThis.testLookedOn = []
   browser.dns.resolve = (name) => {
@@ -638,7 +642,7 @@ async function torBench () {
     try {
       host = new URL(String(input)).hostname
     } catch {}
-    if (host === '127.0.0.1' || host.endsWith('.bulkhead.example')) return realFetch(input, init)
+    if (host === '127.0.0.1' || host.endsWith('.bulkhead.example') || Object.values(TEST.hidden).includes(host)) return realFetch(input, init)
     globalThis.testOutside.push(String(input))
     return Promise.reject(new TypeError('e2e: a request to somewhere outside this machine'))
   }
@@ -663,6 +667,7 @@ async function torBench () {
     `[test] R own ip=${pass} json=${pass} any=reachable/none wrongfield=checkfail agree=true`,
     '[test] R own big any=reachable ip=checkfail json=checkfail',
     '[test] R refused no,no,no,no,no,no,no,no words=true stored=own/ip',
+    '[test] H hidden refused=rule,scheme,i2p i2p=reachable/none/1 onion=reachable/none/1 closed=checkfail/1 banner=checkfail/1 redirect=checkfail/1/false back=reachable open=checkfail/2 direct=0',
     '[test] F due third=true mullvad=true',
     '[test] F flood third=0 mullvad=1 errors=true',
     '[test] C copy read=wtfismyip/unknown early=proxy-unverified then=up',
@@ -698,6 +703,7 @@ async function torBench () {
     '[test] T dies before=0 outcome=NS_ERROR_PROXY_CONNECTION_REFUSED/down/nothing listening/false direct=0 blocked=tor-down soon=false later=true/down back=unchecked passed=1 recheck=down>unchecked asked=0 stopped=true logins=true/true',
     '[test] T closed start=unchecked/unchecked then=down/pagesfail outcome=NS_ERROR_PROXY_CONNECTION_REFUSED/NS_ERROR_PROXY_CONNECTION_REFUSED passed=0 direct=0',
     '[test] T chosen true/unknown/tor-checking health=up ip=203.0.113.9 login=true passed=1 nottor=nottor/tor-not-exit/203.0.113.9 silent=checkfail/tor-check-failed/2/true renewed=up/1 onion=reachable/none/reachable back=up',
+    '[test] T own refused=i2p,rule start=true/unknown/tor-checking health=reachable passed=1 asked=1 tor=true stored=own/none moved=checkfail/false direct=0',
     '[test] T quiet errors=true asked=0 due=false looks=0 health=up port=up>down unpressed=down/0/true pressed=up/1',
     '[test] T one at a time start=3 apart=true health=up,up,up mullvad=3 apart=true health=up,up,up',
     '[test] T look tor=true/1 socks=null quick=true closed=false unlisted=false view=closed:false,socks:null,tor:true',
@@ -709,13 +715,14 @@ async function torBench () {
     '[test] T tor off ok=true assign=no/true/true looked=,,true,true connections=0 seen=true view=false',
     '[test] T released webrtc=true/true/0 back=proxy_only private=true',
     '[test] T closed sockets seen=true direct=0 other=0',
+    '[test] G address http=true/false/false/2xx https=false/false/ip torbox=false>true form=true/true>false/false/json',
     '[test] G chooser draft=true stored=no asked=0 pressed=identme/up/true closed=true',
     '[test] G form redrawn=true same=true typed=true saved=false',
-    '[test] G tor tab opened=tab:custom/false/0 mullvad=1 listed=true arrowed=true chosen=true stored=no pressed=true closed=true',
+    '[test] G tor tab opened=tab:custom/false/0 mullvad=1 listed=true arrowed=true chosen=true onion=true stored=no pressed=true closed=true',
     '[test] G cookie note asked=true/true stayed=true moved=tor/true closed=true',
     '[test] Z copy loaded=true asked=0 managed=true',
     '[test] copy ready=0',
-    '[test] W wire services=identme,ipify,mullvad,onion,own,reach,torproject,wtfismyip own=true marker=0 origin=0 referer=0 cookie=0 named=0',
+    '[test] W wire services=hidden,identme,ipify,mullvad,onion,own,reach,torproject,wtfismyip own=true marker=0 origin=0 referer=0 cookie=0 named=0',
     '[test] W lookups named=true mullvad=true plain=true outside=0 direct=0'
   ]
   if (!on9050) expected.push('[test] SKIP 9050')

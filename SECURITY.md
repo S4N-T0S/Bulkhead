@@ -48,6 +48,12 @@ Concretely:
   extension sends its own way is a stated limit.
 - A page that Firefox loads again to make a thumbnail, while a container has
   an exit.
+- A check over http that is credited wrongly: an address taken over http
+  that is not an .i2p or .onion name, a rule other than Any 2xx answer
+  applied over http, an answer that is not HTTP counted as a pass, or a
+  check that Firefox or another extension moved to another address counting
+  as passed or leaving outside the exit. That the exit itself can write an
+  answer over http is a stated limit.
 - Any way a web page can reach the extension's message handlers, read which
   exits are stored, or change settings.
 - A second copy of Bulkhead's background scripts, outside its background

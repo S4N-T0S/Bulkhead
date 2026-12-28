@@ -117,10 +117,11 @@
     return false
   }
 
-  // the caller has already found that it is not that check
+  // The caller has already found that it is not that check. One that carries a
+  // token is stopped at any origin, since Firefox can send a check on to https.
   /** @param {KillswitchState} state @param {GateRequest} req @returns {boolean} */
   function strayCheck (state, req) {
-    return ours(state, req) && atIssuedOrigin(state.issued, req.url)
+    return ours(state, req) && (atIssuedOrigin(state.issued, req.url) || issuedFor(state.issued, req.url) !== null)
   }
 
   const LOOK_RE = /^http:\/\/127\.0\.0\.1(:\d{1,5})?\/$/
@@ -265,7 +266,7 @@
   /** @type {Record<string, Record<string, Health>>} */
   const OPENS = {
     mullvad: { mullvad: 'up' },
-    tor: { local: 'unchecked', onion: 'reachable', reach: 'reachable', torproject: 'up', mullvad: 'up', wtfismyip: 'up', identme: 'up', ipify: 'up' },
+    tor: { local: 'unchecked', onion: 'reachable', reach: 'reachable', torproject: 'up', mullvad: 'up', wtfismyip: 'up', identme: 'up', ipify: 'up', own: 'up' },
     custom: { off: 'unchecked', reach: 'reachable', torproject: 'up', mullvad: 'up', wtfismyip: 'up', identme: 'up', ipify: 'up', own: 'up' }
   }
 

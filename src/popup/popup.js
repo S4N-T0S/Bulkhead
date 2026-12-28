@@ -416,7 +416,7 @@
   /** @param {ContainerView} c @param {TorPortView | undefined} port @param {boolean} locked */
   function torRows (c, port, locked) {
     const st0 = /** @type {StateSnapshot} */ (snapshot)
-    const ck = fmt.checksCell({ provider: 'tor', check: c.check }, port)
+    const ck = fmt.checksCell({ provider: 'tor', check: c.check, own: c.own }, port)
     const local = c.check === 'local' && !ck.warn
     return h('dl', { class: 'torrows' },
       labelRow('Check',

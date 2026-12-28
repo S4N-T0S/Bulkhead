@@ -266,6 +266,21 @@
   const CHECKING = 'Checking this exit. Traffic here is blocked until the check passes.'
   const NOT_ANSWERING = 'This exit is not answering.'
   const NO_CHECK = 'No check is set for this exit. Choose one in Settings.'
+  const MOVED = 'moved-to-https'
+  const HTTPS_ONLY = 'https-only-mode'
+  /** @type {Record<string, { short: string, fix: string, advice: string }>} */
+  const MOVED_WORDS = Object.assign(Object.create(null), {
+    [MOVED]: {
+      short: 'Firefox changed the check address to https, so the check was not sent.',
+      fix: 'Use the https:// address for this check, or choose another check.',
+      advice: 'In Settings, use the https:// address for this check, or choose another check. Firefox changed the address to https, so the check was not sent.'
+    },
+    [HTTPS_ONLY]: {
+      short: 'Firefox\'s HTTPS-Only Mode changed the check address to https, so the check was not sent.',
+      fix: 'In Firefox\'s settings, add an exception for that address or turn the mode off.',
+      advice: 'In Firefox\'s settings, add an exception for the check address or turn off HTTPS-Only Mode. Then press Re-check and retry. The mode changed the address to https, so the check was not sent.'
+    }
+  })
   const SEEN_STALE_MS = 10 * 60 * 1000
 
   /** @param {string} look @param {string} pill @param {string} line @param {string} title @param {string} [ip] @returns {Status} */
@@ -396,6 +411,8 @@
         // the gate gives the same reason for a check nobody can run
         const silent = c.health === 'checkfail' || (tor && c.health === 'misrouted')
         if (!who || !silent) return stopped(why, 'Blocked: check failed', last, NO_CHECK)
+        const moved = MOVED_WORDS[c.healthDetail || '']
+        if (moved) return stopped(why, 'Blocked: check failed', last, moved.short, { note: `${moved.short} ${moved.fix}` })
         const short = tor
           ? `${atStart(who)} did not answer through port ${c.port}. Either Tor has not connected or that service is down.`
           : `${atStart(who)} did not answer through ${exitName(c)}. Either the exit is down or that service is.`
@@ -520,12 +537,12 @@
     onion: 'Onion address'
   })
   /** @type {Record<string, string[]>} */
-  const OWN_CHECKS = { tor: ['local', 'onion'], custom: ['own', 'off'] }
+  const OWN_CHECKS = { tor: ['local', 'onion'], custom: ['off'] }
 
   // the same pairs as providers.CHECKS_FOR
-  /** @param {unknown} kind @param {unknown} check @returns {boolean} */
-  function mayHave (kind, check) {
-    if (typeof check !== 'string' || (kind !== 'tor' && kind !== 'custom')) return false
+  /** @param {unknown} kind @param {{ check?: unknown, own?: unknown }} target @returns {boolean} */
+  function mayHave (kind, { check, own }) {
+    if (typeof check !== 'string' || (kind !== 'tor' && kind !== 'custom') || (check === 'own' && !own)) return false
     if (OWN_CHECKS[kind].includes(check)) return true
     return Boolean(CHECK_NAME[check]) && !OWN_CHECKS.tor.includes(check) && !OWN_CHECKS.custom.includes(check)
   }
@@ -537,14 +554,14 @@
   const MULLVAD_FIXED = MULLVAD_CHECK.join(' ')
 
   /**
-   * @param {{ provider?: unknown, check?: unknown }} c
+   * @param {{ provider?: unknown, check?: unknown, own?: unknown }} c
    * @param {{ found?: boolean | null }} [port]
    * @returns {{ who: string, when: string, warn: boolean, fixed: boolean }}
    */
   function checksCell (c, port) {
     if (c.provider === 'mullvad') return { who: 'Mullvad', when: '', warn: false, fixed: true }
     // a check that is none reads Not set, so it can't pass for one that was chosen
-    if (!mayHave(c.provider, c.check)) return { who: 'Not set', when: '', warn: true, fixed: false }
+    if (!mayHave(c.provider, c)) return { who: 'Not set', when: '', warn: true, fixed: false }
     const check = /** @type {string} */ (c.check)
     if (check === 'local') {
       return port && port.found === null
@@ -556,12 +573,12 @@
 
   /**
    * @param {unknown} kind
-   * @param {{ check?: unknown, found?: boolean | null }} target
+   * @param {{ check?: unknown, own?: unknown, found?: boolean | null }} target
    * @returns {{ text: string, warn: boolean }}
    */
   function checkWords (kind, target) {
     const v = target.check
-    if (!mayHave(kind, v)) return { text: kind === 'tor' ? 'No check is set for this Tor' : 'No check is set for this exit', warn: true }
+    if (!mayHave(kind, target)) return { text: kind === 'tor' ? 'No check is set for this Tor' : 'No check is set for this exit', warn: true }
     if (v === 'off') return { text: 'Checks are off', warn: true }
     if (v === 'local') return { text: target.found === null ? 'Nothing is checked: the port cannot be asked' : 'Checked on this computer only', warn: false }
     if (v === 'onion') return { text: 'Checked with an onion address', warn: false }
@@ -1102,6 +1119,7 @@
     const tor = c && c.provider === 'tor' ? c : undefined
     const custom = c && c.provider === 'custom' ? c : undefined
     const who = c ? service(c) : ''
+    const moved = c && MOVED_WORDS[c.healthDetail || '']
     const unset = (/** @type {ContainerView} */ on) => !who || (on.gate.reason === reason && !(on.health === 'checkfail' || (on === tor && on.health === 'misrouted')))
     switch (reason) {
       case 'tor-down':
@@ -1109,6 +1127,8 @@
         if (tor.check !== 'local' && port && port.port === tor.port && (port.found === true || port.found === null)) return `Press Re-check and retry. Something is listening on port ${tor.port} again.`
         if (tor.port === 9150) return 'Start the Tor that listens on port 9150, then press Re-check and retry. Nothing is listening there. Tor Browser only keeps that port open while it is running.'
         return `Start Tor, then press Re-check and retry. Nothing is listening on port ${tor.port}, where this container's Tor should be.`
+      case 'proxy-unverified':
+        return custom && custom.slow ? 'Nothing to do. The page loads by itself once your URL has answered through this exit. Over I2P or Tor that can take a minute.' : undefined
       case 'tor-checking':
         return tor && who ? `Nothing to do. The page loads by itself once ${who} has answered through port ${tor.port}. That can take a while when Tor has just started.` : ''
       case 'tor-not-exit':
@@ -1117,11 +1137,11 @@
       case 'tor-check-failed':
         if (!tor) return ''
         if (unset(tor)) return NO_CHECK
-        return `Press Re-check and retry. ${atStart(who)} did not answer through port ${tor.port}, so either Tor has not connected or that service is down. If Tor works, choose another check in Settings.`
+        return moved ? moved.advice : `Press Re-check and retry. ${atStart(who)} did not answer through port ${tor.port}, so either Tor has not connected or that service is down. If Tor works, choose another check in Settings.`
       case 'check-failed':
         if (!custom) return ''
         if (unset(custom)) return NO_CHECK
-        return `Press Re-check and retry. ${atStart(who)} did not answer through this exit, so either the exit is down or that service is. If the exit works, choose another check in Settings.`
+        return moved ? moved.advice : `Press Re-check and retry. ${atStart(who)} did not answer through this exit, so either the exit is down or that service is. If the exit works, choose another check in Settings.`
       case 'pages-failing':
         return custom ? `Check that ${exitName(custom)} is running, then press Try again. Pages stopped loading through it. Its checks are off, so that is all Bulkhead knows.` : ''
     }
@@ -1276,7 +1296,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

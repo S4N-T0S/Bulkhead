@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const {
   DAMAGE, damageKind, damageFailed, damageDetails, ORDINARY, LEGEND, cookieWords, nowWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, timeAgo, status, stopWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy,
   noExitWords, providerRows, liveLine, damagePopup, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked,
-  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, heldWords, storedWords, checkedNow, otherExit
+  plain, shown, likeBuiltin, frontClock, pressHeld, bounced, knownReason, MOVED, HTTPS_ONLY, MULLVAD_CHECK, MULLVAD_FIXED, STARTING, GONE, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, tableRows, sharedNote, sharedLines, goneName, inUseWords, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, heldWords, storedWords, checkedNow, otherExit
 } = require('../../src/ui/fmt.js')
 const { decide, exitState } = require('../../src/decide.js')
 
@@ -1062,6 +1062,61 @@ test('prefetchState flags a switch that is on while prefetching is still on', ()
   assert.deepEqual(p(true, 'controllable_by_this_extension', true), { kind: 'bad', text: 'Not working.' })
 })
 
+test('a check with an address of the user\'s own reads the same on a Tor port as elsewhere, and http never reads as an address', () => {
+  const own = (/** @type {string} */ url, rule = '2xx') => ({ url, rule, field: '' })
+  const onion = own(`http://${'a2b3c4d5'.repeat(7)}.onion/`)
+  const passed = read(TOR, { check: 'own', own: onion, health: 'reachable' })
+  assert.deepEqual([passed.pill, passed.line, passed.ip], ['On Tor', 'traffic passes · checked 11s ago', ''])
+  assert.equal(read(TOR, { check: 'own', own: own('https://check.example/', 'ip'), health: 'up', exitIp: '203.0.113.9' }).line, 'address last seen 203.0.113.9 · 11s ago')
+  assert.equal(read(TOR, { check: 'own', own: onion, health: 'unknown' }).line, '')
+  assert.equal(read(TOR, { check: 'own', own: onion, health: 'unknown' }).short, 'waiting for your URL to answer through port 9050')
+  assert.equal(read(TOR, { check: 'own', own: onion, health: 'checkfail' }).short, 'Your URL did not answer through port 9050. Either Tor has not connected or that service is down.')
+  assert.equal(read(OWN, { check: 'own', own: own('http://example.i2p/'), health: 'reachable' }).pill, 'Routed: reachable')
+  assert.notEqual(read(OWN, { check: 'own', own: own('http://example.i2p/'), health: 'up', exitIp: '203.0.113.9' }).pill, 'Protected')
+})
+
+test('a check Firefox changed to https names HTTPS-Only Mode only where that mode is on', () => {
+  const own = { url: 'http://example.i2p/', rule: '2xx', field: '' }
+  /** @type {[string, string, string, string][]} */
+  const cases = [
+    [HTTPS_ONLY, 'Firefox\'s HTTPS-Only Mode changed the check address to https, so the check was not sent.',
+      'In Firefox\'s settings, add an exception for that address or turn the mode off.',
+      'In Firefox\'s settings, add an exception for the check address or turn off HTTPS-Only Mode. Then press Re-check and retry. The mode changed the address to https, so the check was not sent.'],
+    [MOVED, 'Firefox changed the check address to https, so the check was not sent.',
+      'Use the https:// address for this check, or choose another check.',
+      'In Settings, use the https:// address for this check, or choose another check. Firefox changed the address to https, so the check was not sent.']
+  ]
+  for (const [base, reason] of /** @type {[object, string][]} */ ([[OWN, 'check-failed'], [TOR, 'tor-check-failed']])) {
+    for (const [healthDetail, short, fix, advice] of cases) {
+      const over = { check: 'own', own, health: 'checkfail', healthDetail }
+      const st = read(base, over)
+      assert.deepEqual([st.pill, st.short, st.note], ['Blocked: check failed', short, `${short} ${fix}`])
+      assert.equal(blockedWords(reason, view(base, over), { container: true }).advice, advice)
+    }
+    for (const healthDetail of ['NetworkError when attempting to fetch resource.', 'HTTP 503', 'constructor', undefined]) {
+      const over = { check: 'own', own, health: 'checkfail', healthDetail }
+      assert.match(read(base, over).short, /^Your URL did not answer through /)
+      assert.match(blockedWords(reason, view(base, over), { container: true }).advice, /^Press Re-check and retry\. Your URL did not answer/)
+    }
+  }
+})
+
+test('the blocked page promises seconds only where the check takes seconds', () => {
+  const at = (/** @type {object} */ over) => blockedWords('proxy-unverified', view(OWN, { check: 'own', own: { url: 'http://example.i2p/', rule: '2xx', field: '' }, health: 'unknown', ...over }), { container: true }).advice
+  assert.equal(at({ slow: true }), 'Nothing to do. The page loads by itself once your URL has answered through this exit. Over I2P or Tor that can take a minute.')
+  for (const slow of [false, undefined]) assert.match(at({ slow }), /within a second or two/)
+})
+
+test('a check by the user\'s own URL with no URL kept reads as none', () => {
+  for (const [base, kind, none] of /** @type {[any, string, string][]} */ ([[TOR, 'tor', 'No check is set for this Tor'], [OWN, 'custom', 'No check is set for this exit']])) {
+    for (const own of [undefined, null]) {
+      assert.equal(checksCell({ ...base, check: 'own', own }).who, 'Not set')
+      assert.deepEqual(checkWords(kind, { check: 'own', own }), { text: none, warn: true })
+    }
+    assert.equal(read(base, { check: 'own', health: 'unknown' }).short, 'No check is set for this exit. Choose one in Settings.')
+  }
+})
+
 test('the Checks column names who answers for an exit, and never makes up a check', () => {
   const fixed = { who: 'Mullvad', when: '', warn: false, fixed: true }
   assert.deepEqual(checksCell(RELAY), fixed)
@@ -1071,7 +1126,7 @@ test('the Checks column names who answers for an exit, and never makes up a chec
   assert.deepEqual(checksCell(TOR, {}), { who: 'This computer only', when: 'nothing leaves it', warn: false, fixed: false })
   assert.deepEqual(checksCell(TOR), { who: 'This computer only', when: 'nothing leaves it', warn: false, fixed: false })
   assert.deepEqual(checksCell(TOR, { found: null }), { who: 'Nothing', when: 'port cannot be asked', warn: true, fixed: false })
-  const who = (/** @type {object} */ c, /** @type {string} */ check) => checksCell({ ...c, check })
+  const who = (/** @type {object} */ c, /** @type {string} */ check) => checksCell({ ...c, check, own: { url: 'https://check.example/', rule: '2xx', field: '' } })
   for (const [check, name] of [['torproject', 'Tor Project'], ['onion', 'Onion address'], ['mullvad', 'Mullvad'], ['wtfismyip', 'wtfismyip'], ['identme', 'ident.me'], ['ipify', 'ipify']]) {
     assert.deepEqual(who(TOR, check), { who: name, when: '', warn: false, fixed: false })
   }
@@ -1082,14 +1137,15 @@ test('the Checks column names who answers for an exit, and never makes up a chec
   assert.deepEqual(who(OWN, 'reach'), { who: 'Mozilla', when: 'reachability only', warn: false, fixed: false })
   assert.deepEqual(who(OWN, 'off'), { who: 'No checks', when: '', warn: true, fixed: false })
   const unset = { who: 'Not set', when: '', warn: true, fixed: false }
-  for (const check of ['off', 'own', '', 'weird', '__proto__', 'constructor', undefined, null, 7]) assert.deepEqual(who(TOR, check), unset, `tor ${String(check)}`)
+  assert.deepEqual(who(TOR, 'own'), { who: 'Your own URL', when: '', warn: false, fixed: false })
+  for (const check of ['off', '', 'weird', '__proto__', 'constructor', undefined, null, 7]) assert.deepEqual(who(TOR, check), unset, `tor ${String(check)}`)
   for (const check of ['local', 'onion', '', 'weird', '__proto__', 'toString', undefined, null, {}]) assert.deepEqual(who(OWN, check), unset, `custom ${String(check)}`)
   assert.deepEqual(checksCell({ provider: 'weird', check: 'mullvad' }), unset)
   assert.deepEqual(checksCell({ check: 'mullvad' }), unset)
 })
 
 test('a picker row says who checks an exit in the tile\'s words, without their full stop', () => {
-  const line = (/** @type {string} */ kind, /** @type {unknown} */ check, /** @type {object} */ more = {}) => checkWords(kind, { check, ...more })
+  const line = (/** @type {string} */ kind, /** @type {unknown} */ check, /** @type {object} */ more = {}) => checkWords(kind, { check, own: { url: 'https://check.example/', rule: '2xx', field: '' }, ...more })
   assert.deepEqual(line('custom', 'off'), { text: 'Checks are off', warn: true })
   assert.deepEqual(line('custom', 'wtfismyip'), { text: 'Checked with wtfismyip', warn: false })
   assert.deepEqual(line('custom', 'torproject'), { text: 'Checked with the Tor Project', warn: false })
@@ -1100,7 +1156,8 @@ test('a picker row says who checks an exit in the tile\'s words, without their f
   assert.deepEqual(line('tor', 'onion'), { text: 'Checked with an onion address', warn: false })
   assert.deepEqual(line('tor', 'mullvad'), { text: 'Checked with Mullvad', warn: false })
   for (const check of ['local', 'onion', '', undefined, 'weird']) assert.deepEqual(line('custom', check), { text: 'No check is set for this exit', warn: true })
-  for (const check of ['off', 'own', '', undefined, 'weird']) assert.deepEqual(line('tor', check), { text: 'No check is set for this Tor', warn: true })
+  assert.deepEqual(line('tor', 'own'), { text: 'Checked with your own URL', warn: false })
+  for (const check of ['off', '', undefined, 'weird']) assert.deepEqual(line('tor', check), { text: 'No check is set for this Tor', warn: true })
   assert.deepEqual(line('mullvad', 'mullvad'), { text: 'No check is set for this exit', warn: true })
 })
 
@@ -1323,7 +1380,7 @@ test('the card names who checks an exit, and offers a change only where there is
   assert.deepEqual(cardCheck(view(OWN, { health: 'checkfail' })), { text: 'Checked with wtfismyip.', warn: false, link: 'Change in Settings', name: 'Change check for ssh box, in Settings' })
   assert.deepEqual(cardCheck(view(OWN, { check: 'off', health: 'unchecked' })), { text: 'Checks are off.', warn: true, link: 'Change in Settings', name: 'Change check for ssh box, in Settings' })
   assert.equal(cardCheck(view(OWN, { check: 'reach', health: 'reachable' })).text, 'Checked for reachability only, with Mozilla.')
-  assert.equal(cardCheck(view(OWN, { check: 'own', health: 'unknown' })).text, 'Checked with your own URL.')
+  assert.equal(cardCheck(view(OWN, { check: 'own', own: { url: 'https://check.example/', rule: '2xx', field: '' }, health: 'unknown' })).text, 'Checked with your own URL.')
   assert.equal(cardCheck(view(OWN, { check: 'torproject', health: 'unknown' })).text, 'Checked with the Tor Project.')
   for (const check of [undefined, 'weird', 'local', 'onion', '__proto__']) assert.deepEqual([cardCheck(view(OWN, { check })).text, cardCheck(view(OWN, { check })).warn], ['No check is set for this exit.', true], String(check))
 })

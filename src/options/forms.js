@@ -12,6 +12,11 @@
   const OPERATOR = { torproject: 'US non-profit', mullvad: 'Mullvad VPN AB, Sweden', reach: 'Mozilla, served by Fastly', wtfismyip: 'operator not named, US', identme: 'one person, Germany', ipify: 'open source project' }
   /** @type {Record<string, string>} */
   const TOR_OPTION = { local: 'This computer only · nothing leaves it', torproject: 'Tor Project check · says whether it is a Tor exit', onion: 'Onion address · no ordinary website' }
+  /** @type {Record<string, string>} */
+  const URL_HINT = {
+    custom: 'Use https://. An .i2p or .onion address can also start with http://, and then any 2xx answer passes.',
+    tor: 'Use https://. An .onion address can also start with http://, and then any 2xx answer passes.'
+  }
   const OWN_RULES = [['2xx', 'Any 2xx answer'], ['ip', 'The answer is an IP address'], ['json', 'A JSON field holds an IP address']]
   /** @type {Record<string, string>} */
   const LEARNS = {
@@ -42,6 +47,19 @@
   const CHOOSE = 'Choose who checks this exit. "No checks" is one of the choices.'
   const LOGIN_NOTE = 'The login is stored unencrypted in this Firefox profile and sent to the server in the clear. SOCKS5 offers nothing better.'
   const CHECKS_OFF = ['With checks off, Bulkhead only notices when pages fail to load.', 'It cannot tell if the exit starts sending your traffic somewhere else.', 'After a browser restart, traffic flows before anything has been checked.']
+
+  // the background refuses the other rules for an http address
+  /** @param {{ url: string }} d @returns {boolean} */
+  const plain = d => /^\s*http:/i.test(d.url)
+  // the draft keeps the rule chosen before, for when the address is https again
+  /** @param {{ url: string, rule: string }} d @returns {string} */
+  const ruleOf = d => plain(d) ? '2xx' : d.rule
+
+  /** @param {any} rule @param {{ url: string, rule: string }} d */
+  function limitRules (rule, d) {
+    rule.value = ruleOf(d)
+    for (const o of rule.options) o.disabled = plain(d) && o.value !== '2xx'
+  }
 
   // read from the table the checks use, so the address shown is the one asked
   /** @param {string} check @param {boolean} [hostOnly] @returns {string} */
@@ -83,14 +101,14 @@
     return [first.map(option), other.length ? h('optgroup', { class: 'lesser', label: 'Other services' }, other.map(option)) : null, last.map(option)]
   }
 
-  /** @param {string} kind @param {{ check?: unknown, found?: boolean | null }} target @returns {{ text: string, warn: boolean }} */
+  /** @param {string} kind @param {{ check?: unknown, own?: unknown, found?: boolean | null }} target @returns {{ text: string, warn: boolean }} */
   function checkLine (kind, target) {
     const v = typeof target.check === 'string' ? target.check : ''
     const who = fmt.service({ check: v })
     const often = kind === 'tor' ? '' : ', about every 10 minutes'
     if (kind === 'tor' && v === 'local') return { text: target.found === null ? 'Nothing is checked: the port cannot be asked.' : 'Checked on this computer only.', warn: false }
     if (kind === 'custom' && v === 'off') return { text: 'Checks are off.', warn: true }
-    if (!providers.offers(kind, v) || !who) return { text: kind === 'tor' ? 'No check is set for this Tor.' : 'No check is set for this exit.', warn: true }
+    if (!providers.offers(kind, v) || !who || (v === 'own' && !target.own)) return { text: kind === 'tor' ? 'No check is set for this Tor.' : 'No check is set for this exit.', warn: true }
     if (v === 'onion') return { text: 'Checked with an onion address.', warn: false }
     if (v === 'reach') return { text: `Checked for reachability only, with Mozilla${often}.`, warn: false }
     if (v === 'own') return { text: `Checked with your own URL${often}.`, warn: false }
@@ -110,7 +128,7 @@
       return { st: fmt.status({ ...c, health: 'unchecked', gate: { open: true, reason: 'unchecked' } }, { ...x, port: { ...target, found } }), after: '' }
     }
     if (v === 'off') return { st: fmt.status({ ...c, health: 'unchecked', gate: { open: true, reason: 'unchecked' } }, x), after: '' }
-    if (v === 'reach' || (v === 'own' && d.rule === '2xx')) return { st: fmt.status({ ...c, health: 'reachable', gate: { open: true, reason: 'reachable' } }, x), after: '' }
+    if (v === 'reach' || (v === 'own' && ruleOf(d) === '2xx')) return { st: fmt.status({ ...c, health: 'reachable', gate: { open: true, reason: 'reachable' } }, x), after: '' }
     return { st: fmt.status({ ...c, health: 'up', exitIp: '0.0.0.0', gate: { open: true, reason: 'ok' } }, x), after: '' }
   }
 
@@ -148,7 +166,7 @@
       const on = Object.keys(snap.containers).filter(id => snap.containers[id].provider === 'tor' && snap.containers[id].host === key)
       const live = on.filter(id => !world.goneOf(id)).map(world.nameOf)
       return { tone: 'warn', lead: 'What this costs', items: [
-        `It runs when a container is put on this Tor, when Firefox starts and when you press Re-check. ${v === 'onion' ? 'Nobody sees the exit address, because an onion address is reached inside Tor.' : `Each time, ${who} sees the exit address.`}`,
+        `It runs when a container is put on this Tor, when Firefox starts and when you press Re-check. ${v === 'onion' ? 'Nobody sees the exit address, because an onion address is reached inside Tor.' : v === 'own' ? 'Each time, that server sees the exit address, unless your URL is an onion address. A server at home or on your own domain ties your Tor use to you.' : `Each time, ${who} sees the exit address.`}`,
         v === 'torproject' ? 'Containers on this Tor are blocked until it says the address is a Tor exit.' : `Containers on this Tor are blocked until ${who} has answered through the port.`,
         on.length && v !== target.check ? fmt.checkedNow(live, on.length - live.length) : '',
         ...shared
@@ -158,7 +176,7 @@
     const them = v === 'own' ? 'that server' : who
     return { tone: 'warn', lead: 'What this costs', items: [
       v === 'own'
-        ? 'About every 10 minutes that server sees this exit\'s address, and that the request came from Firefox. A server at home or on your own domain ties the exit to you.'
+        ? 'About every 10 minutes that server sees this exit\'s address, and that the request came from Firefox. An .i2p or .onion site sees no IP address. A server at home or on your own domain ties the exit to you.'
         : `About every 10 minutes ${who} sees this exit's address, and that the request came from Firefox. It can link those visits over time.`,
       v === 'mullvad' ? 'Mullvad learns of a server that is not its own.' : '',
       `If ${them} stops answering, containers on this exit are blocked as "Blocked: check failed" until it answers or you choose another check.${v === 'wtfismyip' ? ' A failing exit is re-checked once a minute, as wtfismyip asks.' : ''}`,
@@ -205,6 +223,8 @@
     // every part stays and is only rewritten, so a box keeps its focus and what was typed
     const url = h('input', { type: 'text', placeholder: 'https://', value: d.url, maxLength: 300, spellcheck: 'false', autocomplete: 'off', dataK: k('chkurl'), oninput: () => {
       d.url = url.value
+      limitRules(rule, d)
+      draw()
     } })
     const field = h('input', { type: 'text', value: d.field, maxLength: 60, spellcheck: 'false', autocomplete: 'off', dataK: k('chkfield'), oninput: () => {
       d.field = field.value
@@ -215,7 +235,8 @@
       draw()
     } }, OWN_RULES.map(([id, text]) => h('option', { value: id, text, selected: id === d.rule })))
     const ruleRow = h('div', null, h('label', { class: 'fld' }, 'It passes when', rule), fieldLabel)
-    const own = h('div', { class: 'own' }, h('label', { class: 'fld' }, 'Check address, HTTPS only, no redirects', url), ruleRow)
+    const own = h('div', { class: 'own' }, h('label', { class: 'fld' }, 'Check address, no redirects', url), h('p', { class: 'sub', text: URL_HINT[kind] }), ruleRow)
+    limitRules(rule, d)
 
     /** @param {string} text */
     function fail (text) {
@@ -243,7 +264,7 @@
       const known = Boolean(target) && providers.offers(kind, v)
       const cancel = h('button', { type: 'button', class: 'quiet', dataK: k('chkcancel'), text: 'Cancel', onclick: () => o.done(false) })
       facts.hidden = box.hidden = reads.hidden = !known
-      own.hidden = !(known && kind === 'custom' && v === 'own')
+      own.hidden = !(known && v === 'own')
       buttons.textContent = ''
       if (!known) {
         put(buttons, cancel)
@@ -251,8 +272,8 @@
       }
       answered.textContent = answeredBy(kind, v)
       learns.textContent = learnsFrom(kind, v)
-      fieldLabel.hidden = d.rule !== 'json'
-      ruleRow.className = d.rule === 'json' ? 'grid2' : ''
+      fieldLabel.hidden = ruleOf(d) !== 'json'
+      ruleRow.className = ruleOf(d) === 'json' ? 'grid2' : ''
       cost()
       const { st, after } = willRead(kind, d, target)
       reads.textContent = ''
@@ -274,7 +295,7 @@
       fail('')
       /** @type {Record<string, unknown>} */
       const msg = { cmd: 'setCheck', target: key, check: d.value }
-      if (d.value === 'own') msg.own = { url: d.url, rule: d.rule, field: d.field }
+      if (d.value === 'own') msg.own = { url: d.url, rule: ruleOf(d), field: d.field }
       const out = await o.send(msg)
       d.busy = false
       if (out && out.ok) {
@@ -285,6 +306,7 @@
       fail((out && typeof out.error === 'string' && out.error) || 'Could not change this check.')
       if (out && out.field === 'url') url.focus()
       else if (out && out.field === 'field') field.focus()
+      else if (out && out.field === 'rule') rule.focus()
       if (o.refused) o.refused()
     }
 
@@ -358,6 +380,11 @@
         // decided while typing, since a line that appears on blur moves the button
         // out from under the click
         if (f === 'host') hostHint.hidden = !providers.looksLikeName(d.host)
+        if (f === 'url') {
+          limitRules(box.rule, d)
+          clear('rule')
+          patch()
+        }
       })
       return wrap(f, name, input, note)
     }
@@ -384,8 +411,9 @@
         patch()
       })
       fieldBox = text('field', 'Field name', { maxLength: 60 })
-      ownRow = h('div', { class: 'cxf-line', hidden: true }, text('url', 'Address, HTTPS only', { placeholder: 'https://', maxLength: 300 }), wrap('rule', 'It passes when', rule), fieldBox)
+      ownRow = h('div', { class: 'cxf-line', hidden: true }, text('url', 'Address', { placeholder: 'https://', maxLength: 300 }), wrap('rule', 'It passes when', rule), fieldBox)
     }
+    const urlHint = h('p', { class: 'cxf-hint', text: URL_HINT.custom, hidden: true })
     const cost = h('div', { id: id('cost'), role: 'status' })
     let costs = ''
     const go = h('button', { type: 'submit', dataK: k('go'), dataPress: exit ? 'acts' : null, text: exit ? 'Save' : 'Add exit' })
@@ -394,13 +422,13 @@
     function patch () {
       if (exit) return
       const v = d.value
-      ownRow.hidden = v !== 'own'
-      fieldBox.hidden = d.rule !== 'json'
+      ownRow.hidden = urlHint.hidden = v !== 'own'
+      fieldBox.hidden = ruleOf(d) !== 'json'
       const word = v === 'off' ? 'Add with no checks' : 'Add exit'
       if (go.textContent !== word) go.textContent = word
       let now = 'Whoever you choose sees this exit\'s address about every 10 minutes, so Bulkhead does not choose for you.'
       if (v === 'off') now = CHECKS_OFF.join(' ')
-      else if (v === 'own') now = 'That server sees this exit\'s address about every 10 minutes. A server at home or on your own domain ties the exit to you.'
+      else if (v === 'own') now = 'That server sees this exit\'s address about every 10 minutes. An .i2p or .onion site sees no IP address. A server at home or on your own domain ties the exit to you.'
       else if (v) {
         const learns = v === 'reach' ? 'that traffic passes, not where it comes out' : `${learnsFrom('custom', v)[0].toLowerCase()}${learnsFrom('custom', v).slice(1, -1)}`
         const also = fmt.sharedNote(v, providers.sharedChecks('custom', v, '', o.world().snapshot))
@@ -472,7 +500,7 @@
       if (exit) sent.id = exit.id
       else {
         sent.check = d.value
-        if (d.value === 'own') sent.own = { url: d.url, rule: d.rule, field: d.field }
+        if (d.value === 'own') sent.own = { url: d.url, rule: ruleOf(d), field: d.field }
       }
       // a second press while the first is on its way would add the exit twice
       busy = true
@@ -494,7 +522,7 @@
       text('port', 'Port', { inputMode: 'numeric', maxLength: 5, ariaRequired: 'true' }),
       text('label', 'Name', { maxLength: 60 }, 'optional'),
       exit ? null : wrap('check', 'Who checks this exit', pick)),
-    hostHint, ownRow, exit ? null : cost, loginLink, loginRow, loginNote, foot,
+    hostHint, ownRow, exit ? null : urlHint, exit ? null : cost, loginLink, loginRow, loginNote, foot,
     h('div', { class: 'row' }, go, h('button', { type: 'button', class: 'quiet', dataK: k('cancel'), text: 'Cancel', onclick: () => o.cancelled() })))
     showLogin()
     patch()

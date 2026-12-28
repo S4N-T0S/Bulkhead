@@ -223,7 +223,7 @@ Nothing is preselected for a custom exit. These are the choices:
 | `wtfismyip` | operator not named, US | the exit address only |
 | `ident.me` | one person, Germany | the exit address only |
 | `ipify` | an open source project | the exit address only |
-| `Your own URL` (custom exits) | a server you name, HTTPS only | what you set: any 2xx answer, an IP address, or a JSON field |
+| `Your own URL` | a server you name | what you set: any 2xx answer, an IP address, or a JSON field |
 | `Onion address` (Tor ports) | the Tor Project's onion site | that Tor is connected, and no address |
 | `This computer only` (Tor ports) | whatever listens on the port | that something answers like Tor |
 | `No checks` (custom exits) | nobody | only that pages fail to load, once they do |
@@ -243,14 +243,36 @@ Nothing is preselected for a custom exit. These are the choices:
 - **A service that stops answering** blocks the containers it checks as
   `Blocked: check failed`, since either the exit or the service may be at
   fault. A custom exit is blocked on the first missed answer, a Tor port after
-  two.
+  two. A custom exit checked by an `.i2p` or `.onion` address of yours is also
+  asked a second time, if its container was open and the exit did not refuse
+  the connection.
 - **What the service sees.** The exit's address each time it is asked, and that
-  the request came from Firefox. Nothing in a check names Bulkhead. Checks to
-  one outside service run one at a time, a few seconds apart. That makes it
-  harder for the service to link your exits, but does not prevent it. Settings
-  says what a choice tells that service before you apply it.
-- **Your own URL** must be HTTPS and not on your computer. Redirects are
-  refused, and the answer is read up to 8 KB and never shown as a page.
+  the request came from Firefox. An `.i2p` or `.onion` site sees no IP address.
+  Nothing in a check names Bulkhead. Checks to one outside service run one at a
+  time, a few seconds apart. That makes it harder for the service to link your
+  exits, but does not prevent it. Settings says what a choice tells that
+  service before you apply it.
+- **Your own URL** is an address you name, for a custom exit or a Tor port. It
+  can't be on your computer. Redirects are refused, and the answer is never
+  shown as a page.
+  - The address starts with `https://`. An `.onion` address can also start with
+    `http://`, and on a custom exit an `.i2p` address can too. A Tor port takes
+    no `.i2p` address.
+  - Over `https://` you choose what passes: `Any 2xx answer`, an IP address, or
+    a JSON field that holds one. Over `http://` only `Any 2xx answer` is
+    offered. With that rule the status decides and the rest of the answer is
+    not read. The other two read up to 8 KB.
+  - A pass over `http://` shows that something answered through the exit. The
+    exit could have written that answer itself, so it doesn't show that the
+    exit leads into I2P or Tor. An answer with no headers at all is not
+    counted, because Firefox reads anything that isn't HTTP as a 200 without
+    headers.
+  - An ordinary address on a custom exit has 10 seconds to answer. An `.i2p` or
+    `.onion` address has 40, and so has any address on a Tor port.
+  - Firefox's HTTPS-Only Mode changes an `http://` address ending in `.i2p` to
+    https, so the check is never sent. The container stays blocked and its
+    status names the cause. Turn the mode off, or add an exception for the
+    address in Firefox's settings. `.onion` addresses are left alone.
 - An outside service is asked about a failing exit at most once a minute.
 
 ## Limits

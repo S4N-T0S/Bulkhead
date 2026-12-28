@@ -7,8 +7,9 @@
 type Provider = 'mullvad' | 'tor' | 'custom'
 
 type CheckId = 'mullvad' | 'torproject' | 'reach' | 'wtfismyip' | 'identme' | 'ipify'
+  | 'own'
   /** custom exits only */
-  | 'own' | 'off'
+  | 'off'
   /** Tor ports only */
   | 'local' | 'onion'
 
@@ -63,13 +64,15 @@ interface CustomExit {
   own?: OwnCheck
 }
 
-/** A Tor on this computer. Only the port is stored, never an address */
+/** A Tor on this computer. Only the port is stored, never a host */
 interface TorPort {
   /** tor and browser for the two built-in ports, 12 hex characters for one the user added */
   id: string
   port: number
   label: string
   check: CheckId
+  /** Kept only while check is own */
+  own?: OwnCheck
   user?: true
 }
 
@@ -320,7 +323,7 @@ declare var providers: {
   resolveCheck(c: ContainerConfig | undefined, exits: unknown, ports: TorPort[] | undefined): { check: CheckId | undefined, own: OwnCheck | undefined }
   /** Read at the moment of use, so a test build can point a service somewhere else */
   CHECKERS: Record<string, { url: string, floor: number, timeout: number }>
-  TIMING: { torTimeoutMs: number, torRetryMs: number, lookTimeoutMs: number, errorLookMs: number, blockedLookMs: number, ownTimeoutMs: number, floorMs: number, gapMinMs: number, gapMaxMs: number }
+  TIMING: { torTimeoutMs: number, torRetryMs: number, lookTimeoutMs: number, errorLookMs: number, blockedLookMs: number, ownTimeoutMs: number, i2pTimeoutMs: number, floorMs: number, gapMinMs: number, gapMaxMs: number }
   storedTorPorts(ports: TorPort[]): Record<string, unknown>[]
   torConfig(port: TorPort): ContainerConfig
   looksLikeTor(status: unknown, statusText: unknown): boolean
@@ -343,8 +346,11 @@ declare var providers: {
   openingTab(asked: unknown, mine: unknown, containers: unknown, offered: string[]): string
   wantsList(tab: unknown, asked: unknown): boolean
   isIp(text: unknown): boolean
-  parseCheckUrl(text: unknown): { url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' }
-  readOwn(raw: unknown): OwnCheck | undefined
+  hiddenNet(url: unknown): '' | 'i2p' | 'onion'
+  asksOnion(port: { check?: unknown, own?: OwnCheck }): boolean
+  movedToHttps(asked: unknown, seen: unknown): boolean
+  parseCheckUrl(text: unknown, provider?: unknown): { url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' | 'i2p' | 'name' }
+  readOwn(raw: unknown, provider?: unknown): OwnCheck | undefined
   checkAddress(c: ContainerConfig | undefined): string | null
   readAnswer(check: unknown, own: OwnCheck | undefined, status: unknown, text: string, onTor: boolean): { health: Health | null, ip: string }
   keptHealth(prev: unknown): Health
@@ -352,7 +358,8 @@ declare var providers: {
   floorFor(check: unknown): number
   dueIn(check: unknown, base: number, random: number): number
   errorProbeDue(check: unknown, now: number, lastError: number | undefined, lastAsked: number | undefined, cooldown: number): boolean
-  timeoutFor(c: ContainerConfig): number
+  timeoutFor(c: ContainerConfig, address: unknown): number
+  asksAgain(c: ContainerConfig, address: unknown, open: unknown): boolean
   lanesOf(c: ContainerConfig): string[]
   createLanes(clock: { wait: (ms: number) => Promise<unknown>, random: () => number }): { run<T>(names: string[], job: () => T | Promise<T>): Promise<T> }
   pageFailures(prev: unknown, ev: unknown): { record: { hosts: [string, number][] }, convict: boolean }
@@ -373,6 +380,9 @@ declare var fmt: {
   STOP_TIP: string
   MUTE: { label: string, tip: string }
   MULLVAD_FIXED: string
+  /** The details of a check Firefox changed to https, the second while HTTPS-Only Mode is on */
+  MOVED: string
+  HTTPS_ONLY: string
   MULLVAD_CHECK: string[]
   STARTING: { pill: string, text: string, failed(error: string): string }
   plain(name: unknown): string
@@ -410,8 +420,8 @@ declare var fmt: {
   cookieWords(name: string, c: ContainerConfig, target: string): { group: string, lead: string, text: string, go: string, stay: string }
   nowWords(c: ContainerConfig | undefined): string
   onWords(c: ContainerConfig): string
-  checksCell(c: { provider?: unknown, check?: unknown }, port?: { found?: boolean | null }): { who: string, when: string, warn: boolean, fixed: boolean }
-  checkWords(kind: unknown, target: { check?: unknown, found?: boolean | null }): { text: string, warn: boolean }
+  checksCell(c: { provider?: unknown, check?: unknown, own?: unknown }, port?: { found?: boolean | null }): { who: string, when: string, warn: boolean, fixed: boolean }
+  checkWords(kind: unknown, target: { check?: unknown, own?: unknown, found?: boolean | null }): { text: string, warn: boolean }
   circuitWords(o: { perSite: boolean, scope: 'site' | 'all', name: string, asked?: '' | 'site' | 'all', since?: number, now: number }): { text: string, button: string, name: string, tip: string }
   circuitsAsked(name: string, perSite: boolean): string
   mullvadAllDown(containers: Record<string, { provider?: string, health?: string } | undefined>): boolean
@@ -519,7 +529,7 @@ declare var cardForms: {
   chooser(o: { kind: 'tor' | 'custom', key: string, label: string, target: () => any, draft: any, world: () => CardWorld, send: (msg: object) => Promise<any>, done: (changed: boolean) => void, refused?: () => void }): CardEditor
   exitForm(o: { key: string, exit: Omit<CustomExit, 'password'> | null, world: () => CardWorld, send: (msg: object) => Promise<any>, saved: (id: string) => void, refused: () => void, cancelled: () => void }): CardEditor
   torForm(o: { draft: { label: string, port: string, error: string, busy: boolean }, send: (msg: object) => Promise<any>, redraw: (key: string) => void, added: (id: string) => void, cancelled: () => void }): HTMLElement
-  checkLine(kind: string, target: { check?: unknown, found?: boolean | null }): { text: string, warn: boolean }
+  checkLine(kind: string, target: { check?: unknown, own?: unknown, found?: boolean | null }): { text: string, warn: boolean }
   checkDraft(target: any): { value: string, url: string, rule: string, field: string, error: string, busy: boolean }
   learnsFrom(kind: string, v: string): string
 }
@@ -589,7 +599,11 @@ interface ProviderPickerOptions {
 declare function createProviderPicker(o: ProviderPickerOptions): { el: HTMLElement, open(): void, update(): void, close(): void }
 
 /** A container as the pages get it: no password, and the gate's answer, which they never work out themselves */
-type ContainerView = Omit<ContainerConfig, 'password'> & { gate: GateState }
+type ContainerView = Omit<ContainerConfig, 'password'> & {
+  gate: GateState
+  /** Its check asks inside I2P or Tor, which takes its time */
+  slow?: boolean
+}
 
 /** A Tor port with what the last look at it found. true answers like Tor, false is nothing listening, null could not be told, absent is not asked since Firefox started */
 type TorPortView = TorPort & { found?: boolean | null, askedAt?: number }

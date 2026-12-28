@@ -160,6 +160,7 @@
     for (const service of ['mullvad', 'torproject', 'reach', 'wtfismyip', 'identme', 'ipify', 'own', 'onion']) {
       await browser.cookies.set({ url: `http://${service}.${TEST.checks}:${TEST.leak}/`, name: 'bulkhead_e2e', value: '1' })
     }
+    for (const host of Object.values(TEST.hidden)) await browser.cookies.set({ url: `http://${host}:${TEST.leak}/`, name: 'bulkhead_e2e', value: '1' })
 
     // S: storage as 1.0.10 left it. Each container keeps its exit and nothing
     // is written back.
@@ -311,6 +312,46 @@
     providers.OWN_SCHEMES.push(...widened)
     const rulesStored = (await browser.storage.local.get('customExits')).customExits.find((/** @type {any} */ e) => e.id === rulesExit)
     t(`R refused ${refusals.map(r => r.ok ? 'TAKEN' : 'no').join(',')} words=${/starts with https/.test(refusals[0].error) && /not on this computer/.test(refusals[1].error) && /not on this computer/.test(refusals[2].error) && /no username/.test(refusals[3].error) && /field name/.test(refusals[4].error)} stored=${rulesStored.check}/${rulesStored.own.field}`)
+
+    // H: the user's own address inside I2P or Tor over http, by the validator as it ships.
+    const unwidened = providers.OWN_SCHEMES.splice(1)
+    const hiddenAt = (/** @type {'i2p' | 'onion'} */ net, path = '/') => `http://${TEST.hidden[net]}:${TEST.leak}${path}`
+    const hiddenRefused = [
+      await setCheck(rulesTarget, 'own', { url: hiddenAt('i2p'), rule: 'ip' }),
+      await setCheck(rulesTarget, 'own', { url: ownAt('/ip'), rule: '2xx' }),
+      await setCheck('tor:tor', 'own', { url: hiddenAt('i2p'), rule: '2xx' })
+    ].map(r => r.ok ? 'TAKEN' : r.code || r.field)
+    /** @param {'i2p' | 'onion'} net @param {string} path @param {string} [kind] */
+    const hidden = async (net, path, kind) => {
+      await mode('hidden', kind)
+      const since = await stamp()
+      const url = hiddenAt(net, path)
+      const out = await setCheck(rulesTarget, 'own', { url, rule: '2xx' })
+      if (!out.ok) t(`FAIL setCheck ${url}: ${out.error}`)
+      await waitFor(() => cfg(rulesId).own && cfg(rulesId).own.url === url, 5000)
+      await settled(rulesId)
+      return since
+    }
+    const viaI2p = await hidden('i2p', '/')
+    const sawI2p = `${health(rulesId)}/${cfg(rulesId).exitIp || 'none'}/${(await asked('hidden', 'exit-1', viaI2p)).length}`
+    const viaOnion = await hidden('onion', '/')
+    const sawOnion = `${health(rulesId)}/${cfg(rulesId).exitIp || 'none'}/${(await asked('hidden', 'exit-1', viaOnion)).length}`
+    const viaClosed = await hidden('i2p', '/closed', 'stall')
+    const sawClosed = `${health(rulesId)}/${(await asked('hidden', 'exit-1', viaClosed)).length}`
+    const viaBanner = await hidden('i2p', '/banner', 'banner')
+    const sawBanner = `${health(rulesId)}/${(await asked('hidden', 'exit-1', viaBanner)).length}`
+    const viaRedirect = await hidden('i2p', '/moved', 'redirect')
+    const redirected = await asked('hidden', undefined, viaRedirect)
+    const sawRedirect = `${health(rulesId)}/${redirected.length}/${redirected.some((/** @type {any} */ r) => r.url === '/elsewhere')}`
+    await hidden('i2p', '/back')
+    const sawBack = health(rulesId)
+    await mode('hidden', 'stall')
+    const viaOpen = await stamp()
+    await probe(rulesId, { asked: true })
+    const sawOpen = `${health(rulesId)}/${(await asked('hidden', 'exit-1', viaOpen)).length}`
+    await mode('hidden')
+    providers.OWN_SCHEMES.push(...unwidened)
+    t(`H hidden refused=${hiddenRefused.join(',')} i2p=${sawI2p} onion=${sawOnion} closed=${sawClosed} banner=${sawBanner} redirect=${sawRedirect} back=${sawBack} open=${sawOpen} direct=${(await ctl('/leaks')).hits.filter((/** @type {any} */ h) => h.host.startsWith('hidden.')).length}`)
 
     // F: a service with a floor is not asked again inside it.
     await first('wtfismyip', '500')
@@ -616,6 +657,44 @@
     const before = canon(await browser.storage.local.get(kept))
     const since = await stamp()
     const sel = by(`chksel:${key}`)
+    sel.value = 'own'
+    fire(sel, 'change')
+    const rules = () => [...by(`chkrule:${key}`).options].map((/** @type {any} */ o) => o.disabled)
+    /** @param {string} url */
+    const typeUrl = (url) => {
+      by(`chkurl:${key}`).value = url
+      fire(by(`chkurl:${key}`), 'input')
+    }
+    by(`chkrule:${key}`).value = 'ip'
+    fire(by(`chkrule:${key}`), 'change')
+    typeUrl('http://example.i2p/')
+    const [any, ip, json] = rules()
+    const overHttp = `${ip && json}/${any}/${by(`chkfield:${key}`).closest('label').hidden === false}/${by(`chkrule:${key}`).value}`
+    typeUrl('https://check.example/')
+    const httpsRules = `${rules()[1]}/${rules()[2]}/${by(`chkrule:${key}`).value}`
+    const boxShown = () => by('chkurl:tor:tor') && !by('chkurl:tor:tor').closest('[hidden]')
+    by('chk:tor:tor').click()
+    await waitFor(() => by('chksel:tor:tor'), 3000)
+    const torBox = boxShown()
+    by('chksel:tor:tor').value = 'own'
+    fire(by('chksel:tor:tor'), 'change')
+    const torBoxOwn = boxShown()
+    by('chkcancel:tor:tor').click()
+    by('cx-new').click()
+    await waitFor(() => by('cx:new:check'), 3000)
+    by('cx:new:check').value = 'own'
+    fire(by('cx:new:check'), 'change')
+    by('cx:new:rule').value = 'json'
+    fire(by('cx:new:rule'), 'change')
+    const formRules = (/** @type {string} */ url) => {
+      by('cx:new:url').value = url
+      fire(by('cx:new:url'), 'input')
+      return [...by('cx:new:rule').options].slice(1).map((/** @type {any} */ o) => o.disabled).join('/')
+    }
+    const formHttp = formRules('http://example.i2p/')
+    const formHttps = `${formRules('https://check.example/')}/${by('cx:new:rule').value}`
+    by('cx:new:cancel').click()
+    t(`G address http=${overHttp} https=${httpsRules} torbox=${torBox}>${torBoxOwn} form=${formHttp}>${formHttps}`)
     // as arrow keys on a closed select would move it
     for (const v of ['ipify', 'wtfismyip', 'mullvad', 'own', 'identme']) {
       sel.value = v
@@ -664,6 +743,7 @@
     const inDlg = k => [...dlg().querySelectorAll('[data-k]')].find(e => e.dataset.k === k)
     const assignments = async () => canon((await browser.storage.local.get('containers')).containers)
     const second = /** @type {any} */ (torPortList.find(p => p.port === TEST.exits['tor-2']))
+    await setCheck(`tor:${second.id}`, 'own', { url: `http://${TEST.hidden.onion}:${TEST.leak}/pick`, rule: '2xx' })
     // off Mullvad for this case, or the dialog opens on Mullvad's tab and asks for the list
     const allExits = (await browser.storage.local.get('containers')).containers
     const onIt = Object.keys(allExits).filter(c => cfg(c) && cfg(c).provider === 'mullvad')
@@ -699,11 +779,12 @@
     await waitFor(() => looking.size === 0 && Number(lookedAt.get(TEST.shut)) >= lookStart, 15000)
     await sleep(400)
     const chosen = dlg().querySelector('.torrows b').textContent === `Port ${second.port}` && !dlg().querySelector('[role=radiogroup]')
+    const onionLine = dlg().querySelector('.torrows').textContent.includes('No ordinary website is contacted.')
     const untouched = (await assignments()) === held && !cfg(pickId)
     inDlg('tor-yes').click()
     await waitFor(() => cfg(pickId), 5000)
     await waitFor(() => !dlg().open, 3000)
-    t(`G tor tab opened=${opened} mullvad=${askedMullvad} listed=${listed} arrowed=${arrowed} chosen=${chosen} stored=${untouched ? 'no' : 'CHANGED'} pressed=${cfg(pickId) && cfg(pickId).host === `tor:${second.id}`} closed=${!dlg().open}`)
+    t(`G tor tab opened=${opened} mullvad=${askedMullvad} listed=${listed} arrowed=${arrowed} chosen=${chosen} onion=${onionLine} stored=${untouched ? 'no' : 'CHANGED'} pressed=${cfg(pickId) && cfg(pickId).host === `tor:${second.id}`} closed=${!dlg().open}`)
     const after = (await browser.storage.local.get('containers')).containers
     await browser.storage.local.set({ containers: { ...after, ...Object.fromEntries(onIt.map(c => [c, allExits[c]])) } })
     for (const c of onIt) await settled(c)
@@ -1031,6 +1112,34 @@
     await waitFor(() => cfg(torA).check === 'torproject', 5000)
     await settled(torA)
     t(`T chosen ${chosen} nottor=${notExit} silent=${silent} renewed=${renewed} onion=${onion} back=${health(torA)}`)
+
+    const narrowed = providers.OWN_SCHEMES.splice(1)
+    const ownOnion = `http://${TEST.hidden.onion}:${TEST.leak}/tor`
+    const torRefused = [await setCheck(hostA, 'own', { url: `http://${TEST.hidden.i2p}/`, rule: '2xx' }), await setCheck(hostA, 'own', { url: ownOnion, rule: 'json', field: 'ip' })].map(r => r.ok ? 'TAKEN' : r.code || r.field)
+    await mode('hidden', 'ok', 1500)
+    const torOwnSince = await stamp()
+    const torOwn = await setCheck(hostA, 'own', { url: ownOnion, rule: '2xx' })
+    await waitFor(() => cfg(torA).check === 'own', 5000)
+    const torOwnStart = health(torA)
+    await load(torA, `${page(1)}?bulkhead-own-early`, 700)
+    await settled(torA)
+    await load(torA, `${page(1)}?bulkhead-own-open`)
+    const torOwnAsked = await asked('hidden', undefined, torOwnSince)
+    const torOwnSaw = `start=${torOwn.ok}/${torOwnStart}/${blockReason('bulkhead-own-early')} health=${health(torA)} passed=${await arrived('bulkhead-own-open')} asked=${torOwnAsked.length} tor=${torOwnAsked.every((/** @type {any} */ r) => r.exit === 'tor-1')}`
+    const portRecord = async () => (await browser.storage.local.get('torPorts')).torPorts.find((/** @type {any} */ p) => `tor:${p.id}` === hostA)
+    const torOwnStored = (await portRecord()).own.url === ownOnion ? 'own' : 'OTHER'
+    await mode('hidden', 'redirect')
+    const torMovedSince = await stamp()
+    await setCheck(hostA, 'own', { url: `${ownOnion}-moved`, rule: '2xx' })
+    await waitFor(() => cfg(torA).own && cfg(torA).own.url === `${ownOnion}-moved`, 5000)
+    await settled(torA)
+    const torMoved = `${health(torA)}/${(await asked('hidden', undefined, torMovedSince)).some((/** @type {any} */ r) => r.url === '/elsewhere')}`
+    await mode('hidden')
+    providers.OWN_SCHEMES.push(...narrowed)
+    await setCheck(hostA, 'torproject')
+    await waitFor(() => cfg(torA).check === 'torproject', 5000)
+    await settled(torA)
+    t(`T own refused=${torRefused.join(',')} ${torOwnSaw} stored=${torOwnStored}/${(await portRecord()).own ? 'KEPT' : 'none'} moved=${torMoved} direct=${await direct('bulkhead-own-')}`)
 
     const stillSince = await stamp()
     const stillLooks = (await tor('tor-1')).looks

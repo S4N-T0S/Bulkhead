@@ -2,7 +2,7 @@
 // What storage says about an exit: whose it is and who checks it. No browser
 // APIs, so it can be unit tested. Whether an exit is open is decide.js's call.
 ;(function (root) {
-  // no address is kept or read from storage, so a stored entry cannot point
+  // no host is kept or read from storage, so a stored entry cannot point
   // Tor traffic at another machine
   const TOR_PRESETS = [{ id: 'tor', port: 9050 }, { id: 'browser', port: 9150 }]
   const TOR_ID_RE = /^[0-9a-f]{12}$/
@@ -194,6 +194,12 @@
     return r.bare === 'yes' ? 'open' : 'shut'
   }
 
+  /** @param {string} check @param {unknown} raw @returns {{ own?: OwnCheck }} */
+  function ownOf (check, raw) {
+    const own = check === 'own' ? readOwn(raw, 'tor') : undefined
+    return own ? { own } : {}
+  }
+
   // storage decides only how a built-in port is checked
   /**
    * @param {unknown} raw
@@ -204,19 +210,22 @@
     /** @type {TorPort[]} */
     const out = TOR_PRESETS.map((p) => {
       const e = stored.find(e => e.id === p.id)
-      return { id: p.id, port: p.port, label: '', check: /** @type {CheckId} */ (e ? storedCheck(e, 'local') : 'local') }
+      const check = /** @type {CheckId} */ (e ? storedCheck(e, 'local') : 'local')
+      return { id: p.id, port: p.port, label: '', check, ...ownOf(check, e && e.own) }
     })
     for (const e of stored) {
       const { id, port } = e
       if (typeof id !== 'string' || !TOR_ID_RE.test(id)) continue
       if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) continue
       if (out.some(p => p.id === id || p.port === port)) continue
+      // no default, or a damaged entry would read as This computer only
+      const check = /** @type {CheckId} */ (storedCheck(e, ''))
       out.push({
         id,
         port,
         label: typeof e.label === 'string' ? e.label.slice(0, LABEL_MAX) : '',
-        // no default, or a damaged entry would read as This computer only
-        check: /** @type {CheckId} */ (storedCheck(e, '')),
+        check,
+        ...ownOf(check, e.own),
         user: true
       })
     }
@@ -227,12 +236,12 @@
 
   /** @param {TorPort} port @returns {ContainerConfig} */
   function torConfig (port) {
-    return { provider: 'tor', host: `tor:${port.id}`, ip: TOR_HOST, port: port.port, socksHost: '', city: '', country: '', cc: '', check: port.check }
+    return { provider: 'tor', host: `tor:${port.id}`, ip: TOR_HOST, port: port.port, socksHost: '', city: '', country: '', cc: '', check: port.check, ...ownOf(port.check, port.own) }
   }
 
   /** @param {TorPort[]} ports @returns {Record<string, unknown>[]} */
   function storedTorPorts (ports) {
-    return ports.map(p => p.user ? { id: p.id, port: p.port, label: p.label, check: p.check } : { id: p.id, check: p.check })
+    return ports.map(p => ({ id: p.id, ...(p.user ? { port: p.port, label: p.label } : {}), check: p.check, ...ownOf(p.check, p.own) }))
   }
 
   // only tor answers a web request on its SOCKS port this way
@@ -558,6 +567,7 @@
     errorLookMs: 60000,
     blockedLookMs: 15000,
     ownTimeoutMs: 10000,
+    i2pTimeoutMs: 40000,
     floorMs: 60000,
     gapMinMs: 2000,
     gapMaxMs: 6000
@@ -567,9 +577,12 @@
   /** @type {Record<string, string[]>} */
   const CHECKS_FOR = {
     custom: ['torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', 'own', 'off'],
-    tor: ['local', 'torproject', 'onion', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify']
+    tor: ['local', 'torproject', 'onion', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', 'own']
   }
   const OWN_SCHEMES = ['https:']
+  // names whose own network encrypts the way there, so http is taken too
+  const I2P_RE = /^(?:[a-z0-9-]+\.)+i2p$/
+  const ONION_RE = /^(?:[a-z0-9-]+\.)*[a-z2-7]{56}\.onion$/
   const OWN_URL_MAX = 300
   const OWN_FIELD_MAX = 60
   const OWN_RULES = ['2xx', 'ip', 'json']
@@ -799,11 +812,23 @@
     return h === 'localhost' || h.endsWith('.localhost') || h === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
   }
 
+  /** @param {unknown} url @returns {'' | 'i2p' | 'onion'} */
+  function hiddenNet (url) {
+    const host = httpHost(url)
+    return I2P_RE.test(host) ? 'i2p' : ONION_RE.test(host) ? 'onion' : ''
+  }
+
+  /** @param {{ check?: unknown, own?: OwnCheck }} port @returns {boolean} */
+  function asksOnion (port) {
+    return port.check === 'onion' || (port.check === 'own' && Boolean(port.own) && hiddenNet(/** @type {OwnCheck} */ (port.own).url) === 'onion')
+  }
+
   /**
    * @param {unknown} text
-   * @returns {{ url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' }}
+   * @param {unknown} [provider]
+   * @returns {{ url: string, error?: undefined } | { url?: undefined, error: 'scheme' | 'local' | 'long' | 'i2p' | 'name' }}
    */
-  function parseCheckUrl (text) {
+  function parseCheckUrl (text, provider) {
     if (typeof text !== 'string') return { error: 'scheme' }
     let u
     try {
@@ -811,7 +836,12 @@
     } catch {
       return { error: 'scheme' }
     }
-    if (!OWN_SCHEMES.includes(u.protocol) || u.username || u.password || !u.hostname) return { error: 'scheme' }
+    if (provider === 'tor' && /(^|\.)i2p\.?$/.test(u.hostname)) return { error: 'i2p' }
+    if (u.username || u.password || !u.hostname) return { error: 'scheme' }
+    const takesHttp = provider === 'custom' || provider === 'tor'
+    if (!OWN_SCHEMES.includes(u.protocol) && !(takesHttp && hiddenNet(u.href))) {
+      return { error: takesHttp && u.protocol === 'http:' && /(^|\.)(i2p|onion)\.?$/.test(u.hostname) ? 'name' : 'scheme' }
+    }
     if (onThisComputer(u.hostname)) return { error: 'local' }
     // the token goes behind the #
     u.hash = ''
@@ -820,13 +850,26 @@
     return url.length > OWN_URL_MAX ? { error: 'long' } : { url }
   }
 
-  /** @param {unknown} raw @returns {OwnCheck | undefined} */
-  function readOwn (raw) {
+  // HTTPS-Only Mode does this to an extension's request, save for .onion
+  /** @param {unknown} asked @param {unknown} seen @returns {boolean} */
+  function movedToHttps (asked, seen) {
+    if (typeof asked !== 'string' || typeof seen !== 'string') return false
+    try {
+      return new URL(`https${asked.slice(4)}`).href === seen.split('#', 1)[0]
+    } catch {
+      return false
+    }
+  }
+
+  /** @param {unknown} raw @param {unknown} [provider] @returns {OwnCheck | undefined} */
+  function readOwn (raw, provider) {
     const r = record(raw)
     if (!r) return undefined
-    const { url } = parseCheckUrl(r.url)
+    const { url } = parseCheckUrl(r.url, provider)
     const rule = r.rule
     if (!url || typeof rule !== 'string' || !OWN_RULES.includes(rule)) return undefined
+    // over http the exit could have written the answer itself
+    if (rule !== '2xx' && url.startsWith('http:') && hiddenNet(url)) return undefined
     if (rule !== 'json') return { url, rule: /** @type {OwnCheck['rule']} */ (rule), field: '' }
     const field = r.field
     if (typeof field !== 'string' || field === '' || field.length > OWN_FIELD_MAX) return undefined
@@ -855,12 +898,12 @@
       // saved before there was a choice, when Mullvad checked every exit
       const check = /** @type {CheckId} */ (storedCheck(exit, 'mullvad'))
       if (check === UNASKED.custom && c.check !== check) return none
-      return { check, own: check === 'own' ? readOwn(exit.own) : undefined }
+      return { check, own: check === 'own' ? readOwn(exit.own, 'custom') : undefined }
     }
     if (c.provider === 'tor') {
       const port = (Array.isArray(ports) ? ports : []).find(p => `tor:${p.id}` === c.host && p.port === c.port)
       if (!port || (port.check === UNASKED.tor && c.check !== port.check)) return none
-      return { check: port.check, own: undefined }
+      return { check: port.check, own: ownOf(port.check, port.own).own }
     }
     return none
   }
@@ -966,10 +1009,19 @@
     return now - Math.max(lastError || 0, lastAsked || 0) >= Math.max(cooldown, floor)
   }
 
-  /** @param {ContainerConfig} c @returns {number} */
-  function timeoutFor (c) {
+  /** @param {ContainerConfig} c @param {unknown} address the one being asked @returns {number} */
+  function timeoutFor (c, address) {
     if (c.provider === 'tor') return TIMING.torTimeoutMs
-    return typeof c.check === 'string' && Object.hasOwn(CHECKERS, c.check) ? CHECKERS[c.check].timeout : TIMING.ownTimeoutMs
+    if (typeof c.check === 'string' && Object.hasOwn(CHECKERS, c.check)) return CHECKERS[c.check].timeout
+    const net = hiddenNet(address)
+    return net === 'i2p' ? TIMING.i2pTimeoutMs : net === 'onion' ? TIMING.torTimeoutMs : TIMING.ownTimeoutMs
+  }
+
+  // a blocked container is asked again soon anyway, and a second try would hold the lane
+  /** @param {ContainerConfig} c @param {unknown} address the one being asked @param {unknown} open @returns {boolean} */
+  function asksAgain (c, address, open) {
+    if (c.provider === 'tor') return true
+    return open === true && hiddenNet(address) !== ''
   }
 
   // one lane per outside party, so none ever has two of this browser's checks
@@ -1058,7 +1110,7 @@
     return { record: { hosts }, convict: hosts.length >= PAGE_FAIL_HOSTS }
   }
 
-  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, ASKED_KEPT, sha256, readSalt, nameHash, keptRecord, alsoAsked, usedBefore, judgeRecord, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, lanesOf, createLanes, pageFailures }
+  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, ASKED_KEPT, sha256, readSalt, nameHash, keptRecord, alsoAsked, usedBefore, judgeRecord, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, hiddenNet, asksOnion, movedToHttps, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, asksAgain, lanesOf, createLanes, pageFailures }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

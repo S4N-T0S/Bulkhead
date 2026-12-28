@@ -1498,6 +1498,8 @@ test('a refused exit says which box it is about, and what was wrong with an addr
   assert.deepEqual(where(await own({ url: 'https://127.0.0.1/' })), [false, 'url', 'local'])
   assert.deepEqual(where(await own({ url: `https://check.example/${'a'.repeat(300)}` })), [false, 'url', 'long'])
   assert.deepEqual(where(await own({ rule: 'json', field: ' ' })), [false, 'field', undefined])
+  for (const rule of ['ip', 'json']) assert.deepEqual(where(await own({ url: 'http://example.i2p/', rule })), [false, 'rule', undefined])
+  assert.deepEqual(where(await own({ url: 'http://example.i2p/', rule: 'weird' })), [false, undefined, undefined])
   assert.deepEqual(where(await own({ rule: 'weird' })), [false, undefined, undefined])
   const changed = await save({ id: EXIT.id, username: 'you' })
   assert.deepEqual([changed.ok, changed.field], [false, 'pass'])
@@ -1637,6 +1639,253 @@ test('a check that passes on any 2xx answer goes by the status and leaves the bo
     assert.equal(healthOf(w), expected, at)
     assert.equal(cancelled, true, at)
     assert.equal(pulled === 0, left, at)
+  }
+})
+
+const ONION = `http://${'a2b3c4d5'.repeat(7)}.onion/`
+const plain = (/** @type {string} */ url) => ({ url, rule: '2xx', field: '' })
+const SILENT = { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_NET_TIMEOUT' }
+
+test('a custom exit takes an http address inside I2P or Tor, and 1.1.1\'s addresses read as they did', LIMIT, async () => {
+  const w = await started({ customExits: [EXIT], containers: { [ID]: ON_EXIT } })
+  w.answer = () => ({ status: 200, body: '' })
+  for (const url of ['http://example.i2p/', ONION]) {
+    assert.deepEqual(await w.message({ cmd: 'setCheck', target: `custom:${EXIT.id}`, check: 'own', own: { url, rule: '2xx' } }), { ok: true })
+    await w.advance(20_000)
+    assert.deepEqual(w.store.customExits, [ownExit(plain(url))])
+    assert.deepEqual(w.store.containers[ID].own, plain(url))
+    assert.equal(healthOf(w), 'reachable')
+  }
+  const added = await w.message({ cmd: 'customSave', exit: { host: '203.0.113.6', port: 1080, check: 'own', own: plain('http://example.i2p/') } })
+  assert.equal(added.ok, true)
+  for (const own of [{ url: 'https://check.example/ip', rule: 'ip', field: '' }, { url: 'https://example.i2p/', rule: 'json', field: 'ip' }, { url: `https${ONION.slice(4)}`, rule: '2xx', field: '' }]) {
+    const old = await started({ customExits: [ownExit(own)], containers: { [ID]: { ...ON_EXIT, check: 'own', own } } })
+    assert.deepEqual(JSON.parse(JSON.stringify(old.eval(`state.containers['${ID}'].own`))), own)
+    assert.ok(!old.logs.some((/** @type {string} */ l) => l.includes('differs from its exit')))
+  }
+})
+
+test('a Tor port takes an address of the user\'s own and gives it up with the check', LIMIT, async () => {
+  const w = await started({ containers: { [ID]: TOR, [OTHER]: { ...TOR, host: 'tor:browser', port: 9150 } } })
+  w.answer = () => SILENT
+  const set = (/** @type {string} */ check, /** @type {object} */ own) => w.message({ cmd: 'setCheck', target: 'tor:tor', check, own })
+  const refused = async (/** @type {object} */ own) => {
+    const out = await set('own', { rule: '2xx', ...own })
+    return [out.ok, out.field, out.code, out.error]
+  }
+  assert.deepEqual(await refused({ url: 'http://example.i2p/' }), [false, 'url', 'i2p', 'Tor cannot open .i2p addresses.'])
+  assert.deepEqual(await refused({ url: 'https://example.i2p/' }), [false, 'url', 'i2p', 'Tor cannot open .i2p addresses.'])
+  assert.deepEqual(await refused({ url: 'http://check.example/' }), [false, 'url', 'scheme', 'Use an address that starts with https:// and has no username in it.'])
+  assert.deepEqual(await refused({ url: ONION.replace('a2', '') }), [false, 'url', 'name', 'This is not a full .i2p or .onion address. An onion address has 56 characters before .onion.'])
+  assert.deepEqual(await refused({ url: ONION, rule: 'ip' }), [false, 'rule', undefined, 'With http://, choose "Any 2xx answer".'])
+  assert.equal(w.store.torPorts, undefined)
+  assert.equal(healthOf(w), 'unchecked')
+
+  assert.deepEqual(await set('own', { url: ONION, rule: '2xx' }), { ok: true })
+  await w.advance(100)
+  // the port is blocked until the address has answered
+  assert.deepEqual(JSON.parse(JSON.stringify(w.eval(`exitState(state.containers['${ID}'])`))), { open: false, reason: 'tor-checking' })
+  await w.advance(10_000)
+  assert.equal(healthOf(w), 'checkfail')
+  assert.equal(w.fetches.filter((/** @type {any} */ f) => f.url.startsWith(ONION)).length, 2)
+  assert.deepEqual(w.store.torPorts, [{ id: 'tor', check: 'own', own: plain(ONION) }, { id: 'browser', check: 'local' }])
+  assert.deepEqual([w.store.containers[ID].check, w.store.containers[ID].own, w.store.containers[OTHER].check, w.store.containers[OTHER].own], ['own', plain(ONION), 'local', undefined])
+  await w.advance(30 * 60_000)
+  assert.equal(w.fetches.filter((/** @type {any} */ f) => f.url.startsWith(ONION)).length, 2)
+
+  w.answer = (/** @type {any} */ { url }) => url.startsWith('http://127.0.0.1') ? { status: 501, statusText: 'Tor is not an HTTP Proxy' } : { status: 200, body: '' }
+  const pressed = w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(1000)
+  await pressed
+  assert.equal(healthOf(w), 'reachable')
+  assert.ok(w.fetches.filter((/** @type {any} */ f) => f.url.startsWith(ONION)).every((/** @type {any} */ f) => f.via === '127.0.0.1:9050'))
+
+  // another address on the same port is another check
+  const other = ONION.replace('a2b3', 'b2b3')
+  w.answer = () => new Promise(() => {})
+  assert.deepEqual(await set('own', { url: other, rule: '2xx' }), { ok: true })
+  await w.advance(100)
+  assert.equal(healthOf(w), 'unknown')
+
+  assert.deepEqual(await set('local', { url: ONION, rule: '2xx' }), { ok: true })
+  await w.advance(100)
+  assert.deepEqual(w.store.torPorts, [{ id: 'tor', check: 'local' }, { id: 'browser', check: 'local' }])
+  assert.equal('own' in w.store.containers[ID], false)
+  assert.equal(healthOf(w), 'unchecked')
+})
+
+test('a page is told whether its container\'s check takes its time', LIMIT, async () => {
+  for (const [url, slow] of /** @type {[string, boolean][]} */ ([['http://example.i2p/', true], [ONION, true], ['https://check.example/', false], ['https://expyuzz4wqqyqhjn.onion/', false]])) {
+    const w = await started({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(url) } }, customExits: [ownExit(plain(url))] })
+    assert.equal((await w.message({ cmd: 'getState' })).containers[ID].slow, slow, url)
+  }
+})
+
+test('an address inside I2P or Tor that gives no answer is asked once more while its container is open, and never after a refusal', LIMIT, async () => {
+  for (const url of ['http://example.i2p/', ONION, 'https://check.example/']) {
+    const hidden = !url.startsWith('https:')
+    const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(url) } }, customExits: [ownExit(plain(url))] })
+    /** @type {any[]} */
+    let answers = [SILENT]
+    w.answer = () => answers.length > 1 ? answers.shift() : answers[0]
+    /** @param {any[]} next */
+    const ask = async (next) => {
+      answers = next
+      const from = w.fetches.length
+      const done = w.message({ cmd: 'probe', cookieStoreId: ID })
+      await w.advance(9000)
+      await done
+      return [healthOf(w), w.fetches.length - from]
+    }
+    const ok = { status: 200, body: '' }
+    await w.advance(9000)
+    assert.deepEqual([healthOf(w), w.fetches.length], ['checkfail', 1], `${url} at start`)
+    assert.deepEqual(await ask([SILENT]), ['checkfail', 1], `${url} while blocked`)
+    assert.deepEqual(await ask([ok]), ['reachable', 1], url)
+    assert.deepEqual(await ask([SILENT, ok]), hidden ? ['reachable', 2] : ['checkfail', 1], url)
+    await ask([ok])
+    assert.deepEqual(await ask([SILENT]), ['checkfail', hidden ? 2 : 1], url)
+    await ask([ok])
+    assert.deepEqual(await ask([{ ...SILENT, code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' }]), ['down', 1], `${url} refused`)
+    await ask([ok])
+    // a 503 is still an answer
+    assert.deepEqual(await ask([{ status: 503, body: '' }]), ['reachable', 1], url)
+  }
+})
+
+test('an answer over http that is not HTTP is no answer, and a bare one with a header is', LIMIT, async () => {
+  const text = new TextEncoder().encode('SSH-2.0-OpenSSH_9.6')
+  for (const url of ['http://example.i2p/', ONION]) {
+    const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(url) } }, customExits: [ownExit(plain(url))] })
+    // bytes bring no header here, as an HTTP/0.9 answer has none in Firefox
+    /** @type {any} */
+    let answer = { status: 200, body: text }
+    w.answer = () => answer
+    const ask = async () => {
+      const from = w.fetches.length
+      const done = w.message({ cmd: 'probe', cookieStoreId: ID })
+      await w.advance(9000)
+      await done
+      return [healthOf(w), w.fetches.length - from]
+    }
+    await w.advance(1000)
+    assert.equal(healthOf(w), 'checkfail', url)
+    answer = { status: 200, body: '' }
+    assert.deepEqual(await ask(), ['reachable', 1], url)
+    answer = { status: 200, body: text }
+    assert.deepEqual(await ask(), ['checkfail', 2], url)
+    answer = { status: 200, body: '' }
+    await ask()
+    answer = { status: 503, body: text }
+    assert.deepEqual(await ask(), ['reachable', 1], url)
+  }
+  const onTor = world({ containers: { [ID]: { ...TOR, check: 'onion' } }, torPorts: [{ id: 'tor', check: 'onion' }] })
+  onTor.answer = () => ({ status: 200, body: text })
+  await onTor.advance(1000)
+  assert.equal(healthOf(onTor), 'reachable')
+  const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain('https://check.example/') } }, customExits: [ownExit(plain('https://check.example/'))] })
+  w.answer = () => ({ status: 200, body: text })
+  await w.advance(1000)
+  assert.equal(healthOf(w), 'reachable')
+})
+
+test('an address of the user\'s own never follows a redirect, on a custom exit or a Tor port', LIMIT, async () => {
+  for (const url of ['http://example.i2p/', ONION, `https${ONION.slice(4)}`, 'https://check.example/']) {
+    for (const rule of url.startsWith('https:') ? ['2xx', 'ip', 'json'] : ['2xx']) {
+      for (const tor of url.includes('i2p') ? [false] : [false, true]) {
+        const own = { url, rule, field: rule === 'json' ? 'ip' : '' }
+        const w = world(tor
+          ? { containers: { [ID]: { ...TOR, check: 'own', own } }, torPorts: [{ id: 'tor', check: 'own', own }] }
+          : { containers: { [ID]: { ...ON_EXIT, check: 'own', own } }, customExits: [ownExit(own)] })
+        w.answer = (/** @type {{ url: string }} */ req) => req.url.startsWith(url) ? { status: 302, location: 'https://elsewhere.example/#mine' } : { status: 200, body: rule === 'json' ? '{"ip":"203.0.113.9"}' : '203.0.113.9' }
+        await w.advance(9000)
+        const at = `${url} ${rule} ${tor}`
+        assert.equal(healthOf(w), 'checkfail', at)
+        assert.ok(w.fetches.length > 0 && w.fetches.every((/** @type {any} */ f) => f.url.startsWith(url) && f.redirect === 'error'), at)
+      }
+    }
+  }
+})
+
+test('the second try is left out once something answered, and never goes to an address replaced meanwhile', LIMIT, async () => {
+  const own = { url: 'https://example.i2p/ip', rule: 'ip', field: '' }
+  const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own } }, customExits: [ownExit(own)] })
+  let cut = false
+  w.answer = () => ({ status: 200, body: cut ? new ReadableStream({ start: c => c.error(new TypeError('cut off')) }) : '203.0.113.9' })
+  await w.advance(1000)
+  assert.deepEqual([healthOf(w), w.fetches.length], ['up', 1])
+  cut = true
+  const done = w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(9000)
+  await done
+  assert.deepEqual([healthOf(w), w.fetches.length], ['checkfail', 2])
+
+  const old = 'http://example.i2p/'
+  const v = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(old) } }, customExits: [ownExit(plain(old))] })
+  let silent = false
+  v.answer = () => silent ? SILENT : { status: 200, body: '' }
+  await v.advance(1000)
+  silent = true
+  v.message({ cmd: 'probe', cookieStoreId: ID })
+  await v.advance(500)
+  await v.message({ cmd: 'setCheck', target: `custom:${EXIT.id}`, check: 'own', own: { url: 'http://other.i2p/', rule: '2xx' } })
+  await v.advance(9000)
+  assert.equal(v.fetches.filter((/** @type {any} */ f) => f.url.startsWith(old)).length, 2)
+  assert.equal(v.fetches.filter((/** @type {any} */ f) => f.url.startsWith('http://other.i2p/')).length, 1)
+})
+
+test('a check is given the time of the address it asks', LIMIT, async () => {
+  for (const [url, ms] of /** @type {[string, number][]} */ ([['http://example.i2p/', 40000], [ONION, 40000], ['https://check.example/', 10000]])) {
+    const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(url) } }, customExits: [ownExit(plain(url))] })
+    /** @type {number[]} */
+    const given = []
+    w.ctx.AbortSignal = { timeout: (/** @type {number} */ n) => void given.push(n) }
+    await w.advance(1000)
+    assert.deepEqual([healthOf(w), given], ['reachable', [ms]], url)
+  }
+})
+
+test('a check Firefox changed to https says so, asks no second time and is left out of the block list', LIMIT, async () => {
+  for (const [httpsOnly, detail] of [['always', fmt.HTTPS_ONLY], ['never', fmt.MOVED], ['private_browsing', fmt.MOVED]]) {
+    const url = 'http://example.i2p/'
+    const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own: plain(url) } }, customExits: [ownExit(plain(url))] })
+    w.httpsOnly = httpsOnly
+    await w.advance(1000)
+    assert.equal(healthOf(w), 'reachable')
+    const real = w.ctx.fetch
+    let moved = 0
+    // the first hop passes both listeners, then Firefox sends it on to https
+    w.ctx.fetch = async (/** @type {string} */ asked) => {
+      moved++
+      const d = { requestId: `m${moved}`, url: asked, method: 'GET', type: 'xmlhttprequest', tabId: -1, originUrl: w.SELF, documentUrl: w.SELF, cookieStoreId: 'firefox-default', timeStamp: w.now }
+      // a page's request with the same token stays on the list
+      assert.deepEqual(w.gate({ ...w.request({ url: asked, type: 'image' }), proxyInfo: null }), { cancel: true })
+      assert.deepEqual(w.gate({ ...d, proxyInfo: w.via(await w.route(d)) }), {})
+      const hop = { ...d, url: asked.replace('http:', 'https:') }
+      const route = await w.route(hop)
+      assert.ok(nowhere(route))
+      assert.deepEqual(w.gate({ ...w.request({ url: hop.url, type: 'image' }), proxyInfo: { type: 'socks', host: '198.51.100.9', port: 1080, proxyDNS: true } }), { cancel: true })
+      for (const proxyInfo of [w.via(route), null, { type: 'socks', host: '198.51.100.9', port: 1080, proxyDNS: true }]) assert.deepEqual(w.gate({ ...hop, proxyInfo }), { cancel: true })
+      w.ctx.setTimeout(() => w.fire('error', { ...hop, error: 'NS_ERROR_ABORT' }), 20)
+      throw new TypeError('NetworkError when attempting to fetch resource.')
+    }
+    const done = w.message({ cmd: 'probe', cookieStoreId: ID })
+    await w.advance(9000)
+    await done
+    assert.equal(moved, 1)
+    assert.deepEqual([healthOf(w), w.eval(`state.containers['${ID}'].healthDetail`)], ['checkfail', detail])
+    assert.deepEqual([w.eval('blockLog.length'), w.eval('blockLog[0].type')], [2, 'image'])
+    // the same address again is no move, so it is listed
+    const same = { ...w.request({ url: `${url}#bkh_probe=${'e'.repeat(32)}`, type: 'xmlhttprequest', tabId: -1, cookieStoreId: 'firefox-default' }), originUrl: w.SELF, documentUrl: w.SELF, proxyInfo: null }
+    w.eval(`state.issued.set('${'e'.repeat(32)}', { kind: 'check', url: '${url}', id: '${ID}', used: true })`)
+    assert.deepEqual(w.gate(same), { cancel: true })
+    assert.equal(w.eval('blockLog.length'), 3)
+    w.eval(`state.issued.delete('${'e'.repeat(32)}')`)
+    w.ctx.fetch = real
+    const again = w.message({ cmd: 'probe', cookieStoreId: ID })
+    await w.advance(9000)
+    await again
+    assert.equal(healthOf(w), 'reachable')
   }
 })
 

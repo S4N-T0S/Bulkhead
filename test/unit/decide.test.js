@@ -443,6 +443,34 @@ test('our own stray request to a check\'s origin is stopped', () => {
   }
 })
 
+test('our own request that carries a check\'s token to another origin is stopped, spent or not', () => {
+  const asked = 'http://example.i2p/'
+  const mark = `#bkh_probe=${TOKEN}`
+  for (const used of [false, true]) {
+    for (const strict of [true, false]) {
+      for (const containers of [{}, { 'firefox-container-1': CUSTOM_UP }]) {
+        const s = st({ strict, containers, issued: issued(asked, { used, id: 'firefox-container-1' }) })
+        for (const url of ['https://example.i2p/', 'http://example.i2p:81/', 'https://other.example/', 'http://192.168.1.1/', 'http://127.0.0.1/']) {
+          for (const proxyInfo of [null, FOREIGN, NOWHERE, routeOf(CUSTOM_UP)]) {
+            for (const type of ['xmlhttprequest', 'main_frame', 'speculative']) {
+              const req = rq({ url: `${url}${mark}`, cookieStoreId: 'firefox-default', type, proxyInfo, ...OURS })
+              assert.deepEqual(decide({ ...s, allowLocal: true }, req), { verdict: 'block', reason: R.REROUTED }, `${url} used=${used}`)
+            }
+          }
+          // a spent token on anyone else's request changes nothing
+          if (!used) continue
+          for (const who of [NOT_OURS['a web page'], NOT_OURS['the settings page'], NOT_OURS['another extension']]) {
+            const theirs = rq({ url: `${url}${mark}`, cookieStoreId: 'firefox-default', proxyInfo: null, ...who })
+            assert.deepEqual(decide(s, theirs), decide({ ...s, issued: new Map() }, theirs), url)
+          }
+        }
+        const plain = rq({ url: `https://other.example/#bkh_probe=${'d'.repeat(32)}`, cookieStoreId: 'firefox-default', proxyInfo: null, ...OURS })
+        assert.deepEqual(decide(s, plain), { verdict: 'allow', reason: R.UNMANAGED })
+      }
+    }
+  }
+})
+
 test('blocks everything before storage is hydrated', () => {
   const s = st({ ready: false })
   assert.equal(verdict(s, rq()), 'block')
@@ -773,6 +801,9 @@ const OPEN = new Map([
   ['tor/wtfismyip/up', 'ok'],
   ['tor/identme/up', 'ok'],
   ['tor/ipify/up', 'ok'],
+  ['tor/own:2xx/reachable', 'reachable'],
+  ['tor/own:ip/up', 'ok'],
+  ['tor/own:json/up', 'ok'],
   ['custom/off/unchecked', 'unchecked'],
   ['custom/reach/reachable', 'reachable'],
   ['custom/torproject/up', 'ok'],
@@ -803,8 +834,8 @@ function* pairings () {
   }
 }
 
-test('a managed container passes on exactly nineteen pairings of provider, check and health', () => {
-  assert.equal(OPEN.size, 19)
+test('a managed container passes on exactly twenty-two pairings of provider, check and health', () => {
+  assert.equal(OPEN.size, 22)
   const passed = new Set()
   for (const { provider, check, rule, name } of pairings()) {
     for (const health of HEALTHS) {
@@ -896,7 +927,7 @@ test('an opening value opens only its own pairing', () => {
     if (!blocked(provider, check, 'reachable', rule) && !reachable.includes(name)) reachable.push(name)
   }
   assert.deepEqual(unchecked, ['tor/local', 'custom/off'])
-  assert.deepEqual(reachable, ['tor/reach', 'tor/onion', 'custom/reach', 'custom/own:2xx'])
+  assert.deepEqual(reachable, ['tor/reach', 'tor/own:2xx', 'tor/onion', 'custom/reach', 'custom/own:2xx'])
   for (const check of ['mullvad', 'torproject', 'wtfismyip', 'identme', 'ipify']) {
     assert.ok(blocked('tor', check, 'reachable'), check)
     assert.ok(blocked('custom', check, 'reachable'), check)
@@ -913,7 +944,7 @@ test('an unknown provider or check blocks, whatever its health', () => {
     ['mullvad', undefined], ['mullvad', 'weird'], ['mullvad', '__proto__'],
     ['tor', undefined], ['tor', 'weird'], ['tor', '__proto__'], ['tor', 'constructor'], ['tor', ''],
     ['custom', undefined], ['custom', 'weird'], ['custom', '__proto__'], ['custom', 'toString'], ['custom', ''],
-    ['tor', 'off'], ['tor', 'own'], ['custom', 'local'], ['custom', 'onion'],
+    ['tor', 'off'], ['custom', 'local'], ['custom', 'onion'],
     ['mullvad', 'torproject'], ['mullvad', 'reach'], ['mullvad', 'off'], ['mullvad', 'local'], ['mullvad', 'ipify'],
     ['custom', ['off']], ['tor', ['local']], [['tor'], 'local'], [['custom'], 'off'], ['custom', ['mullvad']]
   ]
@@ -936,6 +967,8 @@ test('an unknown provider or check blocks, whatever its health', () => {
   assert.deepEqual(exitState(cfg('custom', 'own', 'up', 'x')), { open: false, reason: 'check-failed' })
   assert.deepEqual(exitState(cfg('custom', 'own', 'up')), { open: false, reason: 'check-failed' })
   assert.deepEqual(exitState(cfg('tor', 'off', 'unchecked')), { open: false, reason: 'tor-check-failed' })
+  assert.deepEqual(exitState(cfg('tor', 'own', 'up', 'x')), { open: false, reason: 'tor-check-failed' })
+  assert.deepEqual(exitState(cfg('tor', 'own', 'reachable')), { open: false, reason: 'tor-check-failed' })
   assert.deepEqual(exitState(cfg('tor', undefined, 'up')), { open: false, reason: 'tor-check-failed' })
   assert.deepEqual(exitState(cfg('mullvad', 'torproject', 'up')), { open: false, reason: 'no-proxy' })
   assert.deepEqual(exitState(cfg('ivpn', 'mullvad', 'up')), { open: false, reason: 'no-proxy' })
@@ -996,7 +1029,7 @@ test('a closed exit gives the reason for its provider and health', () => {
   const configs = {
     mullvad: [['mullvad', 'up']],
     custom: [['mullvad', 'up'], ['reach', 'reachable'], ['off', 'unchecked'], ['own', 'reachable', '2xx'], ['own', 'up', 'json']],
-    tor: [['torproject', 'up'], ['onion', 'reachable'], ['local', 'unchecked']]
+    tor: [['torproject', 'up'], ['onion', 'reachable'], ['local', 'unchecked'], ['own', 'reachable', '2xx'], ['own', 'up', 'ip']]
   }
   for (const provider of ['mullvad', 'custom', 'tor']) {
     for (const [check, opens, rule] of configs[provider]) {

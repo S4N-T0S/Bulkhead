@@ -43,6 +43,7 @@ function world (storage = {}, windows = [], rig) {
     listeners,
     webrtc: { value: 'default', levelOfControl: 'controllable_by_this_extension' },
     webrtcHeld: false,
+    httpsOnly: 'never',
     prediction: { value: true, levelOfControl: 'controllable_by_this_extension' },
     predictionHeld: false,
     /** @type {Record<number, { text?: string, title?: string, color?: string }>} */
@@ -127,7 +128,7 @@ function world (storage = {}, windows = [], rig) {
       },
       onChanged: ev('storage')
     },
-    privacy: { network: { webRTCIPHandlingPolicy: webrtc, networkPredictionEnabled: prediction } },
+    privacy: { network: { webRTCIPHandlingPolicy: webrtc, networkPredictionEnabled: prediction, httpsOnlyMode: { get: async () => ({ value: w.httpsOnly, levelOfControl: 'not_controllable' }) } } },
     proxy: { onRequest: ev('proxy') },
     webRequest: { onBeforeRequest: ev('gate'), onBeforeSendHeaders: ev('headers'), onCompleted: ev('completed'), onErrorOccurred: ev('error'), onResponseStarted: ev('response') },
     tabs: {
@@ -217,12 +218,12 @@ function world (storage = {}, windows = [], rig) {
   }
   // one counter for every request, as in Firefox
   let rid = 100
-  ctx.fetch = async (/** @type {string} */ url) => {
+  ctx.fetch = async (/** @type {string} */ url, /** @type {{ redirect?: string }} */ init = {}) => {
     const d = { requestId: String(++rid), url: String(url), method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: 0, parentFrameId: -1, originUrl: SELF, documentUrl: SELF, cookieStoreId: 'firefox-default', incognito: false, timeStamp: now, frameAncestors: [] }
     const a = await routed(d)
     const info = Array.isArray(a) ? a[0] : a
     const via = info && info.type !== 'direct' ? { type: info.type, host: info.host, port: info.port, proxyDNS: info.proxyDNS, failoverTimeout: info.failoverTimeout, username: info.username ?? null, connectionIsolationKey: info.connectionIsolationKey ?? null } : null
-    const rec = { url: d.url, via: via ? `${via.host}:${via.port}` : 'none', gate: 'allowed', password: info && info.password }
+    const rec = { url: d.url, via: via ? `${via.host}:${via.port}` : 'none', gate: 'allowed', password: info && info.password, redirect: init.redirect }
     w.fetches.push(rec)
     const verdict = listeners.gate[0]({ ...d, proxyInfo: via })
     /** @param {string} code @param {string} message @param {string} [name] */
@@ -238,6 +239,10 @@ function world (storage = {}, windows = [], rig) {
     if (via && via.host === 'bulkhead.invalid') fail('NS_ERROR_UNKNOWN_PROXY_HOST', 'NetworkError when attempting to fetch resource.')
     const out = await w.answer({ url: d.url, via: rec.via })
     if (out.error) fail(out.code, out.error, out.name)
+    if (out.location) {
+      if (init.redirect === 'error') fail('NS_ERROR_ABORT', 'NetworkError when attempting to fetch resource.')
+      if (init.redirect !== 'manual') return ctx.fetch(out.location, init)
+    }
     timers.push({ at: now + 1, fn: () => fire('completed', { ...d, proxyInfo: via, statusCode: out.status, fromCache: false }) })
     const res = new Response(out.status === 501 ? null : out.body, { status: out.status, statusText: out.statusText || '' })
     res.json = async () => parse(await res.text())

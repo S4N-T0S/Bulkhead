@@ -1116,8 +1116,12 @@ browser.tabs.onRemoved.addListener((tabId) => {
   if (rerouted.delete(tabId)) updateAllBadges()
 })
 
-/** @param {{ url: string, type: string, cookieStoreId?: string, incognito?: boolean }} d @param {string} reason */
+/** @param {{ url: string, type: string, tabId: number, originUrl?: string, documentUrl?: string, cookieStoreId?: string, incognito?: boolean }} d @param {string} reason */
 function recordBlock (d, reason) {
+  // a check moved to https already shows on its container, and one a minute
+  // would push real blocks out
+  const live = ours(state, d) && issuedFor(state.issued, d.url)
+  if (live && providers.movedToHttps(live.entry.url, d.url)) return
   const now = Date.now()
   /** @type {BlockEntry} */
   const entry = { t: now, url: String(d.url).slice(0, BLOCK_LOG_URL_MAX), type: d.type, container: d.cookieStoreId || '', reason }
@@ -1149,9 +1153,10 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
     checkRequests.delete(d.requestId)
     const token = noted !== undefined ? noted : live && ours(state, d) ? live.token : undefined
     if (token !== undefined && state.issued.has(token)) {
-      checkErrors.set(token, d.error)
+      const code = providers.movedToHttps(/** @type {Issued} */ (state.issued.get(token)).url, d.url) ? fmt.MOVED : d.error
+      checkErrors.set(token, code)
       const tell = checkErrorWaits.get(token)
-      if (tell) tell(d.error)
+      if (tell) tell(code)
     }
     return
   }
@@ -1443,7 +1448,7 @@ async function askChecker (c, id, address, wantCode, site, tab) {
       referrer: 'no-referrer',
       referrerPolicy: 'no-referrer',
       redirect: any ? 'manual' : 'error',
-      signal: AbortSignal.timeout(providers.timeoutFor(c))
+      signal: AbortSignal.timeout(providers.timeoutFor(c, address))
     })
     answered = true
     // Which proxy carried this, before anything is read out of the answer.
@@ -1457,6 +1462,8 @@ async function askChecker (c, id, address, wantCode, site, tab) {
     // a page can be longer than the cap, so where the status decides it is not read
     if (any || !res.ok || (c.check === 'own' && c.own && c.own.rule === '2xx')) {
       if (res.body) res.body.cancel().catch(() => null)
+      // Firefox reads whatever is not HTTP as a 200 with no headers
+      if (!any && res.ok && address.startsWith('http:') && ![...res.headers.keys()].length) return { kind: 'silent', error: 'The answer was not HTTP.', code: '', answered: false }
       // an unfollowed redirect reads as status 0 but is still a response
       return { kind: 'answer', status: res.type === 'opaqueredirect' ? 302 : res.status, text: '' }
     }
@@ -1539,13 +1546,14 @@ async function check (id, c, key, address, site, tab, second) {
   let a = await askChecker(c, id, address, !mullvad, site, tab)
   // tor can hold a request while it builds a circuit, and one circuit in a
   // few dozen is bad, so a check that got no answer at all is asked once more
-  if (c.provider === 'tor' && a.kind === 'silent' && !a.answered && a.code !== 'NS_ERROR_PROXY_CONNECTION_REFUSED') {
+  if (a.kind === 'silent' && !a.answered && !exitDead(c, a.code) && a.code !== fmt.MOVED && providers.asksAgain(c, address, exitState(state.containers[id]).open)) {
     await new Promise(resolve => setTimeout(resolve, providers.TIMING.torRetryMs))
     const now = state.containers[id]
     if (relaylib.configKey(now) !== key) return
-    if (!exitState(now).open) torLogins.renew(id)
+    if (c.provider === 'tor' && !exitState(now).open) torLogins.renew(id)
     a = await askChecker(c, id, address, true, site, tab)
   }
+  if (a.kind === 'silent' && a.code === fmt.MOVED) a = { ...a, error: await movedDetail() }
   // The assignment may have been replaced during the round trip. A verdict
   // computed against the old config says nothing about the new one.
   if (relaylib.configKey(state.containers[id]) !== key) return
@@ -1628,6 +1636,20 @@ function judgeMullvad (id, c, key, startedAt, a, second) {
   }
 }
 
+// a stored HSTS entry moves a check to https as well
+/** @returns {Promise<string>} */
+async function movedDetail () {
+  const mode = await browser.privacy.network.httpsOnlyMode.get({}).catch(() => null)
+  return mode && mode.value === 'always' ? fmt.HTTPS_ONLY : fmt.MOVED
+}
+
+// only the exit refusing in so many words says it is dead and not the
+// service, and for a Tor port only a closed one does
+/** @param {ContainerConfig} c @param {string} code @returns {boolean} */
+function exitDead (c, code) {
+  return c.provider === 'tor' ? code === 'NS_ERROR_PROXY_CONNECTION_REFUSED' : HARD_PROXY_ERRORS.has(code)
+}
+
 // There is no "right" exit to compare against, so nothing here reads as a
 // misroute. Nothing but an address is kept from an answer.
 /**
@@ -1645,9 +1667,7 @@ function judgeAnswer (id, c, a) {
     return
   }
   if (a.kind === 'silent') {
-    // only the exit refusing in so many words says it is dead and not the
-    // service, and for a Tor port only a closed one does
-    const dead = tor ? a.code === 'NS_ERROR_PROXY_CONNECTION_REFUSED' : HARD_PROXY_ERRORS.has(a.code)
+    const dead = exitDead(c, a.code)
     markHealth(id, dead ? 'down' : 'checkfail', dead ? a.code : a.error)
     return
   }
@@ -2983,9 +3003,9 @@ async function refusal (ids, what) {
 async function addTorPort (rawPort, rawLabel, rawCheck) {
   const port = typeof rawPort === 'number' ? rawPort : NaN
   if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Enter a port between 1 and 65535.' }
-  // no default, the form says who checks the port
+  // no default, the form says who checks the port, and it has no address box
   const check = rawCheck
-  if (!providers.offers('tor', check)) return { ok: false, error: 'bad check' }
+  if (!providers.offers('tor', check) || check === 'own') return { ok: false, error: 'bad check' }
   const label = (typeof rawLabel === 'string' && rawLabel.trim().slice(0, 60)) || `port ${port}`
   const out = await serialize(async () => {
     const s = await browser.storage.local.get('torPorts')
@@ -3069,19 +3089,22 @@ function customConfigCheck (e) {
 
 const REFUSED_ADDRESS = {
   scheme: 'Use an address that starts with https:// and has no username in it.',
+  i2p: 'Tor cannot open .i2p addresses.',
+  name: 'This is not a full .i2p or .onion address. An onion address has 56 characters before .onion.',
   local: 'Use an address that is not on this computer. A check there would not go through the exit.',
   long: 'Use an address of at most 300 characters.'
 }
 
-/** @param {unknown} raw @returns {{ own: OwnCheck, error?: undefined } | { own?: undefined, error: string, field?: string, code?: string }} */
-function readOwnCheck (raw) {
+/** @param {unknown} raw @param {string} provider @returns {{ own: OwnCheck, error?: undefined } | { own?: undefined, error: string, field?: string, code?: string }} */
+function readOwnCheck (raw, provider) {
   const r = raw && typeof raw === 'object' ? /** @type {Record<string, unknown>} */ (raw) : {}
-  const parsed = providers.parseCheckUrl(r.url)
+  const parsed = providers.parseCheckUrl(r.url, provider)
   if (parsed.error) return { error: REFUSED_ADDRESS[parsed.error], field: 'url', code: parsed.error }
+  if ((r.rule === 'ip' || r.rule === 'json') && parsed.url.startsWith('http:') && providers.hiddenNet(parsed.url)) return { error: 'With http://, choose "Any 2xx answer".', field: 'rule' }
   const field = typeof r.field === 'string' ? r.field.trim() : ''
   if (r.rule === 'json' && !field) return { error: 'Enter the field name.', field: 'field' }
   // read as a stored one is, so nothing is saved that would not be used
-  const own = providers.readOwn({ url: parsed.url, rule: r.rule, field })
+  const own = providers.readOwn({ url: parsed.url, rule: r.rule, field }, provider)
   return own ? { own } : { error: 'bad check' }
 }
 
@@ -3166,7 +3189,7 @@ async function saveCustomExit (raw) {
       if (!providers.offers('custom', raw.check)) return { ok: false, error: 'Choose who checks this exit. "No checks" is one of the choices.', field: 'check' }
       exit.check = /** @type {CheckId} */ (raw.check)
       if (exit.check === 'own') {
-        const out = readOwnCheck(raw.own)
+        const out = readOwnCheck(raw.own, 'custom')
         if (!out.own) return refusedOwn(out)
         exit.own = out.own
       }
@@ -3194,7 +3217,7 @@ async function setCheck (target, check, rawOwn) {
   /** @type {OwnCheck | undefined} */
   let own
   if (chosen === 'own') {
-    const out = readOwnCheck(rawOwn)
+    const out = readOwnCheck(rawOwn, provider)
     if (!out.own) return refusedOwn(out)
     own = out.own
   }
@@ -3221,9 +3244,12 @@ async function setCheck (target, check, rawOwn) {
     const ports = providers.torPorts(s.torPorts)
     // of a list that cannot be read only the two built-in ports are left to name
     if (!ports.some(p => `tor:${p.id}` === target)) return unreadList(s.torPorts, 'Tor ports') || { ok: false, error: PORT_GONE }
-    const torPorts = providers.storedTorPorts(ports.map(p => `tor:${p.id}` === target ? { ...p, check: chosen } : p))
+    const torPorts = providers.storedTorPorts(ports.map(p => `tor:${p.id}` === target ? { ...p, check: chosen, own } : p))
     for (const cid of on) {
-      if (containers[cid].provider === 'tor') containers[cid] = { ...containers[cid], check: chosen }
+      if (containers[cid].provider !== 'tor') continue
+      containers[cid] = { ...containers[cid], check: chosen }
+      if (own) containers[cid].own = own
+      else delete containers[cid].own
     }
     await browser.storage.local.set({ torPorts, containers })
     return { ok: true }
@@ -3663,7 +3689,7 @@ function portView (c) {
 
 /** @param {ContainerConfig} c */
 function containerView (c) {
-  return { ...c, password: undefined, gate: gateState(state, c) }
+  return { ...c, password: undefined, gate: gateState(state, c), slow: providers.hiddenNet(providers.checkAddress(c)) !== '' }
 }
 
 /** @param {TorPort} p @returns {TorPortView} */

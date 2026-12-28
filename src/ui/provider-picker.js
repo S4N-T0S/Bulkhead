@@ -414,9 +414,9 @@
             : null])
       }
 
-      const ck = fmt.checksCell({ provider: 'tor', check: chosen.check }, chosen)
+      const ck = fmt.checksCell({ provider: 'tor', check: chosen.check, own: chosen.own }, chosen)
       const local = chosen.check === 'local'
-      const sees = chosen.check === 'onion' ? 'No ordinary website is contacted.' : 'It sees the exit address.'
+      const sees = providers.asksOnion(chosen) ? 'No ordinary website is contacted.' : 'It sees the exit address.'
       let under = `${acting ? `${held('until it answers.')} ` : ''}${sees}`
       if (ck.who === 'Not set') under = `${fmt.checkWords('tor', chosen).text}.`
       else if (local) under = chosen.found === null ? 'Bulkhead cannot ask this port.' : 'Nothing leaves it.'

@@ -3,7 +3,7 @@ const test = require('node:test')
 const assert = require('node:assert')
 const { createHash } = require('node:crypto')
 const providers = require('../../src/providers.js')
-const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isGone, goneMark, CHECKERS, CHECKS_FOR, sha256, nameHash } = providers
+const { readContainer, assignments, records, strings, clip, resolveCheck, torPorts, storedTorPorts, torConfig, readAnswer, keptHealth, parseCheckUrl, isIp, pageFailures, polls, floorFor, dueIn, errorProbeDue, timeoutFor, asksAgain, hiddenNet, checkAddress, lanesOf, createLanes, offers, looksLikeTor, createTorLogins, siteOf, alone, pageSite, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isGone, goneMark, CHECKERS, CHECKS_FOR, sha256, nameHash } = providers
 const { usableProxy, opensWith, startingHealth, exitState } = require('../../src/decide.js')
 
 const RELAY = { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: 'Gothenburg', country: 'Sweden', cc: 'se' }
@@ -381,6 +381,122 @@ test('parseCheckUrl takes an https address that is not on this computer', () => 
   assert.equal(parseCheckUrl(`https://check.example/${'a'.repeat(300 - 'https://check.example/'.length)}`).error, undefined)
 })
 
+const ONION = `http://${'a2b3c4d5'.repeat(7)}.onion/`
+
+test('a check address may use http only for a name inside I2P or Tor, and by whose exit it is', () => {
+  const ok = [
+    ['http://example.i2p/', 'http://example.i2p/'],
+    ['  HTTP://Www.Example.I2P:8080/a/../ip?x=1#f ', 'http://www.example.i2p:8080/ip?x=1'],
+    [`http://${'a2'.repeat(26)}.b32.i2p/`, `http://${'a2'.repeat(26)}.b32.i2p/`],
+    ['http:example.i2p', 'http://example.i2p/'],
+    ['http:\\\\example.i2p', 'http://example.i2p/'],
+    ['http://example%2ei2p/', 'http://example.i2p/'],
+    ['http://example.\uFF492\uFF50/', 'http://example.i2p/'],
+    ['http://example.i2p\\@evil.example/', 'http://example.i2p/@evil.example/']
+  ]
+  for (const [text, url] of ok) {
+    assert.deepEqual(parseCheckUrl(text, 'custom'), { url }, text)
+    assert.deepEqual(parseCheckUrl(text, 'tor'), { error: 'i2p' }, text)
+  }
+  for (const provider of ['custom', 'tor']) {
+    assert.deepEqual(parseCheckUrl(ONION, provider), { url: ONION })
+    assert.deepEqual(parseCheckUrl(ONION.replace('http://', 'http://www.').toUpperCase(), provider), { url: ONION.replace('http://', 'http://www.') })
+    assert.deepEqual(parseCheckUrl(`${ONION.slice(0, -1)}:81/x#y`, provider), { url: `${ONION.slice(0, -1)}:81/x` })
+  }
+  const long = 'a2b3c4d5'.repeat(7)
+  for (const text of ['http://check.example/', 'http://192.0.2.7/', 'http://[2001:db8::1]/', 'http://localhost/', 'http://127.0.0.1/', 'http://example.i2p.example/', 'http://example.i2p%2eevil.example/',
+    'http://evil.example/.i2p', 'http://evil.example/#.i2p', 'http://evil.example?x=.i2p', 'http://example.i2p@evil.example/', 'http://me@example.i2p/', 'http://:pw@example.i2p/', 'http://example.\u04562p/', 'http://example.i2\u03C1/', 'http://example.i2p1/', 'http://examplei2p/',
+    'ws://example.i2p/', 'ftp://example.i2p/', 'example.i2p', `http://${long}.onion.example/`, `http://evil.example/${long}.onion`]) {
+    assert.deepEqual(parseCheckUrl(text, 'custom'), { error: 'scheme' }, text)
+    assert.equal(parseCheckUrl(text, 'tor').url, undefined, text)
+  }
+  const near = ['http://onion/', 'http://x.onion/', 'http://expyuzz4wqqyqhjn.onion/', `http://${long}.onion./`, `http://a${long}.onion/`, `http://${long.slice(1)}.onion/`, `http://${long.slice(1)}1.onion/`, `http://${long.slice(1)}-.onion/`]
+  for (const text of near) for (const provider of ['custom', 'tor']) assert.deepEqual(parseCheckUrl(text, provider), { error: 'name' }, `${provider} ${text}`)
+  for (const text of ['http://i2p/', 'http://.i2p/', 'http://example..i2p/', 'http://example.i2p./', 'http://example.i2p\u3002/']) assert.deepEqual([parseCheckUrl(text, 'custom'), parseCheckUrl(text, 'tor')], [{ error: 'name' }, { error: 'i2p' }], text)
+  assert.deepEqual(parseCheckUrl('http://x.onion/'), { error: 'scheme' })
+  for (const provider of [undefined, null, '', 'mullvad', 'ivpn', '__proto__', 'constructor', ['custom']]) {
+    for (const text of ['http://example.i2p/', ONION]) assert.deepEqual(parseCheckUrl(text, provider), { error: 'scheme' }, `${String(provider)} ${text}`)
+  }
+  assert.deepEqual(parseCheckUrl(`http://example.i2p/${'a'.repeat(300)}`, 'custom'), { error: 'long' })
+  // Tor can't reach one by any scheme
+  for (const text of ['https://example.i2p/', 'https://example.i2p./', 'https://i2p/', 'https://EXAMPLE.I2P:8443/x']) {
+    assert.deepEqual(parseCheckUrl(text, 'tor'), { error: 'i2p' }, text)
+    assert.equal(parseCheckUrl(text, 'custom').url, new URL(text).href, text)
+  }
+  for (const provider of ['custom', 'tor']) {
+    for (const text of ['https://check.example/ip', 'https://check.example./', 'https://i2p.example/', 'https://xi2p/', `https://${long}.onion/`, 'https://expyuzz4wqqyqhjn.onion/']) assert.deepEqual(parseCheckUrl(text, provider), { url: text }, `${provider} ${text}`)
+    for (const text of ['https://localhost/', 'https://127.0.0.1/', 'https://app.localhost/']) assert.deepEqual(parseCheckUrl(text, provider), { error: 'local' }, text)
+  }
+})
+
+test('an address read back from storage is judged as the form judged it', () => {
+  const { readOwn } = providers
+  const own = (url, rule, field = '') => ({ url, rule, field })
+  for (const provider of ['custom', 'tor']) {
+    for (const o of [own('https://check.example/ip', 'ip'), own('https://check.example/', '2xx'), own('https://check.example/j', 'json', 'ip'), own(ONION.replace('http:', 'https:'), 'ip'), own(ONION, '2xx')]) {
+      assert.deepEqual(readOwn({ ...o, extra: 1 }, provider), o, `${provider} ${JSON.stringify(o)}`)
+    }
+    for (const o of [own(ONION, 'ip'), own(ONION, 'json', 'ip'), own('http://check.example/', '2xx'), own('http://example.i2p/', 'ip'), own('http://example.i2p/', 'json', 'ip'), own('http://example.i2p./', '2xx'), own('http://127.0.0.1/', '2xx')]) {
+      assert.equal(readOwn(o, provider), undefined, `${provider} ${JSON.stringify(o)}`)
+    }
+  }
+  const i2p = own('http://example.i2p/', '2xx')
+  assert.deepEqual(readOwn(i2p, 'custom'), i2p)
+  assert.equal(readOwn(i2p, 'tor'), undefined)
+  assert.equal(readOwn(i2p, undefined), undefined)
+  assert.equal(readOwn(own('https://example.i2p/', '2xx'), 'tor'), undefined)
+  assert.deepEqual(resolveCheck(readContainer(CUSTOM), [{ ...EXIT, check: 'own', own: i2p }], PRESETS), { check: 'own', own: i2p })
+  assert.deepEqual(resolveCheck(readContainer(CUSTOM), [{ ...EXIT, check: 'own', own: { ...i2p, rule: 'ip' } }], PRESETS), { check: 'own', own: undefined })
+})
+
+test('a Tor port keeps an address of the user\'s own only with the check that asks it', () => {
+  const own = { url: ONION, rule: '2xx', field: '' }
+  const at = (over = {}) => ({ id: '0123456789ab', port: 9051, label: 'second', check: 'own', own, ...over })
+  const mine = { ...TOR, host: 'tor:0123456789ab', port: 9051 }
+  assert.deepEqual(torPorts([{ id: 'tor', check: 'own', own: { ...own, extra: 1 } }, at()]), [{ ...PRESETS[0], check: 'own', own }, PRESETS[1], { ...at(), user: true }])
+  const stored = [{ id: 'tor', check: 'own', own }, { id: 'browser', check: 'local' }, at()]
+  assert.deepEqual(storedTorPorts(torPorts(stored)), stored)
+  assert.deepEqual(torConfig(torPorts(stored)[0]), { provider: 'tor', host: 'tor:tor', ip: '127.0.0.1', port: 9050, socksHost: '', city: '', country: '', cc: '', check: 'own', own })
+  assert.deepEqual(resolveCheck(mine, [], torPorts([at()])), { check: 'own', own })
+  assert.equal(opensWith({ ...mine, ...resolveCheck(mine, [], torPorts([at()])) }), 'reachable')
+  // left over from an earlier choice
+  for (const check of ['local', 'onion', 'ipify']) {
+    const [, , p] = torPorts([at({ check })])
+    assert.equal('own' in p, false, check)
+    assert.equal('own' in torConfig(p), false, check)
+    assert.equal('own' in storedTorPorts([{ ...p, own }])[0], false, check)
+    assert.equal(resolveCheck(mine, [], [{ ...p, own }]).own, undefined, check)
+  }
+  for (const bad of [undefined, null, ONION, {}, { ...own, rule: 'ip' }, { ...own, url: 'http://example.i2p/' }, { ...own, url: 'https://example.i2p/' }, { ...own, url: 'http://check.example/' }]) {
+    const ports = torPorts([at({ own: bad })])
+    assert.equal(ports[2].check, 'own')
+    assert.equal('own' in ports[2], false, JSON.stringify(bad))
+    // the container's own copy is not read in its place
+    const c = { ...mine, check: 'own', own }
+    assert.deepEqual(resolveCheck(c, [], ports), { check: 'own', own: undefined }, JSON.stringify(bad))
+    assert.deepEqual(resolveCheck(c, [], [{ ...ports[2], own: /** @type {any} */ (bad) }]), { check: 'own', own: undefined }, JSON.stringify(bad))
+    assert.equal(opensWith({ ...c, ...resolveCheck(c, [], ports) }), null)
+  }
+})
+
+test('a Tor port asks an onion address when its check is one, whoever chose it', () => {
+  const { asksOnion } = providers
+  const own = url => ({ check: 'own', own: { url, rule: '2xx', field: '' } })
+  for (const p of [{ check: 'onion' }, own(ONION), own(ONION.replace('http:', 'https:'))]) assert.equal(asksOnion(p), true, JSON.stringify(p))
+  for (const p of [{ check: 'local' }, { check: 'torproject' }, { check: 'own' }, own('https://check.example/'), { ...own(ONION), check: 'ipify' }]) assert.equal(asksOnion(p), false, JSON.stringify(p))
+})
+
+test('a check Firefox changed to https is told from every other address', () => {
+  const { movedToHttps } = providers
+  for (const [asked, seen] of [['http://example.i2p/a?b=1', 'https://example.i2p/a?b=1#bkh_probe=c0ffee00c0ffee00'], ['http://example.i2p:81/', 'https://example.i2p:81/'], ['http://example.i2p:443/', 'https://example.i2p/']]) {
+    assert.equal(movedToHttps(asked, seen), true, seen)
+  }
+  for (const [asked, seen] of [['http://example.i2p/', 'http://example.i2p/#x'], ['http://example.i2p/', 'https://other.i2p/'], ['http://example.i2p/', 'https://example.i2p/x'], ['http://example.i2p/', 'https://example.i2p:81/'],
+    ['https://example.i2p/', 'https://example.i2p/'], ['http://example.i2p/', undefined], [undefined, 'https://example.i2p/'], ['http:', 'https:'], ['http://example.i2p/', '']]) {
+    assert.equal(movedToHttps(asked, seen), false, `${asked} ${seen}`)
+  }
+})
+
 test('a stored own URL that would be refused today blocks', () => {
   const exit = own => [{ ...EXIT, check: 'own', own }]
   const good = { url: 'https://check.example/ip', rule: 'ip', field: '' }
@@ -465,6 +581,7 @@ test('three different hosts failing within five minutes convict, and nothing les
 test('nothing on a timer for Tor or for an exit nobody checks', () => {
   const cfg = (provider, check) => ({ provider, check, ip: '127.0.0.1', port: 1080 })
   for (const check of ['local', 'onion', 'torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', undefined, 'weird']) assert.equal(polls(cfg('tor', check)), false, `tor/${check}`)
+  assert.equal(polls({ ...cfg('tor', 'own'), own: { url: ONION, rule: '2xx', field: '' } }), false)
   assert.equal(polls(cfg('custom', 'off')), false)
   assert.equal(polls(cfg('custom', 'local')), false)
   for (const check of ['mullvad', 'torproject', 'reach', 'wtfismyip', 'identme', 'ipify']) assert.equal(polls(cfg('custom', check)), true, check)
@@ -519,6 +636,30 @@ test('a check through a Tor port gets longer to answer', () => {
   for (const check of ['onion', 'mullvad', 'torproject', 'reach', 'wtfismyip', 'identme', 'ipify']) assert.equal(timeoutFor(cfg('tor', check)), 40000, check)
 })
 
+test('an address inside I2P or Tor gets the time its network needs, and a second try only while the container is open', () => {
+  const cfg = (provider, check = 'own') => ({ provider, check, ip: '127.0.0.1', port: 1080 })
+  const site = 'https://check.example/ip'
+  const i2p = ['http://example.i2p/', 'http://example.i2p:8080/x', 'https://example.i2p/']
+  const onion = [ONION, ONION.replace('http:', 'https:')]
+  assert.equal(providers.TIMING.i2pTimeoutMs, 40000)
+  for (const url of [...i2p, ...onion]) assert.equal(timeoutFor(cfg('custom'), url), 40000, url)
+  for (const url of [site, undefined, '', 'https://i2p.example/', 'https://check.example/x.i2p', 'https://expyuzz4wqqyqhjn.onion/']) assert.equal(timeoutFor(cfg('custom'), url), 10000, String(url))
+  for (const url of [site, ...i2p, ...onion]) assert.equal(timeoutFor(cfg('tor'), url), 40000, url)
+  for (const check of ['mullvad', 'reach', 'ipify']) assert.equal(timeoutFor(cfg('custom', check), CHECKERS[check].url), 10000, check)
+
+  for (const url of [...i2p, ...onion]) {
+    assert.equal(asksAgain(cfg('custom'), url, true), true, url)
+    for (const open of [false, undefined, 'yes']) assert.equal(asksAgain(cfg('custom'), url, open), false, `${url} ${open}`)
+  }
+  for (const open of [true, false]) {
+    assert.equal(asksAgain(cfg('custom'), site, open), false)
+    for (const check of ['mullvad', 'torproject', 'reach', 'wtfismyip', 'identme', 'ipify']) assert.equal(asksAgain(cfg('custom', check), CHECKERS[check].url, open), false, check)
+    assert.equal(asksAgain(cfg('mullvad', 'mullvad'), CHECKERS.mullvad.url, open), false)
+    for (const [check, url] of [['own', ONION], ['own', site], ['onion', CHECKERS.onion.url], ['ipify', CHECKERS.ipify.url]]) assert.equal(asksAgain(cfg('tor', check), url, open), true, `tor ${check}`)
+  }
+  for (const [url, net] of [...i2p.map(u => [u, 'i2p']), ...onion.map(u => [u, 'onion']), [site, ''], ['ws://example.i2p/', ''], ['example.i2p', ''], [undefined, ''], [7, '']]) assert.equal(hiddenNet(url), net, String(url))
+})
+
 test('a check takes its service\'s lane, and a Tor port\'s takes the Tor lane first', () => {
   const cfg = (provider, check, own) => ({ provider, check, own, ip: '127.0.0.1', port: 1080 })
   assert.deepEqual(lanesOf(cfg('mullvad', 'mullvad')), [])
@@ -532,6 +673,8 @@ test('a check takes its service\'s lane, and a Tor port\'s takes the Tor lane fi
   assert.deepEqual(lanesOf(cfg('custom', 'own', { url: 'https://check.example/a', rule: 'ip', field: '' })), ['to:own:check.example'])
   assert.deepEqual(lanesOf(cfg('custom', 'own', { url: 'https://check.example:8443/b?c', rule: '2xx', field: '' })), ['to:own:check.example'])
   assert.deepEqual(lanesOf(cfg('custom', 'own', { url: 'https://other.example/a', rule: 'ip', field: '' })), ['to:own:other.example'])
+  assert.deepEqual(lanesOf(cfg('custom', 'own', { url: 'http://example.i2p:81/a', rule: '2xx', field: '' })), ['to:own:example.i2p'])
+  assert.deepEqual(lanesOf(cfg('tor', 'own', { url: 'https://check.example/a', rule: 'ip', field: '' })), ['tor', 'to:own:check.example'])
 })
 
 function lanesBench (random = 0.5) {
@@ -640,9 +783,9 @@ test('a check that throws does not hold its lane', async () => {
 
 test('each provider is offered its own checks and takes no other', () => {
   for (const check of ['torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', 'own', 'off']) assert.equal(offers('custom', check), true, check)
-  for (const check of ['local', 'onion', 'torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify']) assert.equal(offers('tor', check), true, check)
+  for (const check of ['local', 'onion', 'torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', 'own']) assert.equal(offers('tor', check), true, check)
   for (const check of ['local', 'onion', undefined, '', 'weird', '__proto__', 'constructor', ['off'], 7]) assert.equal(offers('custom', check), false, String(check))
-  for (const check of ['own', 'off', undefined, '', 'weird', '__proto__', ['local']]) assert.equal(offers('tor', check), false, String(check))
+  for (const check of ['off', undefined, '', 'weird', '__proto__', ['local']]) assert.equal(offers('tor', check), false, String(check))
   for (const check of ['mullvad', 'off', 'torproject']) assert.equal(offers('mullvad', check), false, check)
   for (const provider of [undefined, 'ivpn', '__proto__', 'constructor', ['custom']]) assert.equal(offers(provider, 'mullvad'), false, String(provider))
 })
@@ -1269,9 +1412,9 @@ test('the Tor ports are stored as the list reads them back', () => {
   for (const e of storedTorPorts(torPorts([{ id: 'tor', port: 1, host: 'x', check: 'local' }])).slice(0, 2)) assert.deepEqual(Object.keys(e), ['id', 'check'])
 })
 
-test('the checker list has one order per provider, and a Tor port is offered neither the user\'s own URL nor no checks', () => {
+test('the checker list has one order per provider, and a Tor port is not offered no checks', () => {
   assert.deepEqual(checkList('custom'), { first: ['torproject', 'mullvad', 'reach'], other: ['wtfismyip', 'identme', 'ipify'], last: ['own', 'off'] })
-  assert.deepEqual(checkList('tor'), { first: ['local', 'torproject', 'onion', 'mullvad', 'reach'], other: ['wtfismyip', 'identme', 'ipify'], last: [] })
+  assert.deepEqual(checkList('tor'), { first: ['local', 'torproject', 'onion', 'mullvad', 'reach'], other: ['wtfismyip', 'identme', 'ipify'], last: ['own'] })
   for (const provider of ['custom', 'tor']) {
     const { first, other, last } = checkList(provider)
     const listed = [...first, ...other, ...last]
@@ -1280,10 +1423,8 @@ test('the checker list has one order per provider, and a Tor port is offered nei
     for (const check of listed) assert.equal(offers(provider, check), true, `${provider} ${check}`)
   }
   const forTor = Object.values(checkList('tor')).flat()
-  for (const check of ['own', 'off']) {
-    assert.equal(forTor.includes(check), false, check)
-    assert.equal(offers('tor', check), false, check)
-  }
+  assert.equal(forTor.includes('off'), false)
+  assert.equal(offers('tor', 'off'), false)
   const forCustom = Object.values(checkList('custom')).flat()
   for (const check of ['local', 'onion']) {
     assert.equal(forCustom.includes(check), false, check)

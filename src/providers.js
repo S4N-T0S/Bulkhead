@@ -1103,6 +1103,8 @@
     if (!counts) return { record: { hosts }, convict: false }
     const at = /** @type {number} */ (e.at)
     const host = /** @type {string} */ (e.host).toLowerCase().replace(/\.$/, '')
+    // I2P and Tor answer for a dead site as a dead exit would
+    if (/(^|\.)(i2p|onion)$/.test(host)) return { record: { hosts }, convict: false }
     // one page load can fail twice, http and then https, so by host
     hosts = hosts.filter(h => h[0] !== host && at - h[1] <= PAGE_FAIL_WINDOW_MS)
     hosts.push([host, at])

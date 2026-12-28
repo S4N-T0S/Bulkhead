@@ -425,6 +425,11 @@
     const offTried = health(offId)
     await load(offId, `${page(3)}?bulkhead-off-tried`)
     t(`N try again stopped=${blockReason('bulkhead-off-stopped')} health=${offTried} asked=${(await asked(undefined, 'exit-4')).length - tryNobody} passed=${await arrived('bulkhead-off-tried')}`)
+    for (const n of [1, 2, 3, 4]) await load(offId, `http://gone-${n}.bulkhead.i2p:${TEST.leak}/?bulkhead-off-i2p`, 1500)
+    const offI2p = `${health(offId)}/${pageFails.get(offId).hosts.length}/${outcomeOf('bulkhead-off-i2p')}`
+    for (const n of [1, 2, 3]) await load(offId, `http://gone-${n}.${TEST.pages}:${TEST.leak}/?bulkhead-off-gone`, 1500)
+    t(`N dead sites i2p=${offI2p} ordinary=${health(offId)}`)
+    await checkNow(offId)
     await ctl('/kill?exit=exit-4')
     // a closed port takes a few seconds to refuse
     const refusedTab = await browser.tabs.create({ url: `${page(3)}?bulkhead-off-refused`, cookieStoreId: offId, active: false })

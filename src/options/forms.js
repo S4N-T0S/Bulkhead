@@ -46,7 +46,7 @@
   }
   const CHOOSE = 'Choose who checks this exit. "No checks" is one of the choices.'
   const LOGIN_NOTE = 'The login is stored unencrypted in this Firefox profile and sent to the server in the clear. SOCKS5 offers nothing better.'
-  const CHECKS_OFF = ['With checks off, Bulkhead only notices when pages fail to load.', 'It cannot tell if the exit starts sending your traffic somewhere else.', 'After a browser restart, traffic flows before anything has been checked.']
+  const CHECKS_OFF = ['With checks off, Bulkhead only notices when pages fail to load. Failed .i2p and .onion pages do not count.', 'It cannot tell if the exit starts sending your traffic somewhere else.', 'After a browser restart, traffic flows before anything has been checked.']
 
   // the background refuses the other rules for an http address
   /** @param {{ url: string }} d @returns {boolean} */

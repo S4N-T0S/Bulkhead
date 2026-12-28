@@ -118,6 +118,17 @@ test('what a check costs a Tor port names who sees the exit address, also when i
   assert.deepEqual(said('torproject'), ['Each time, the Tor Project sees the exit address.'])
 })
 
+test('"No checks" says which failed pages Bulkhead does not go by, in the chooser and in the add-exit form', () => {
+  const said = 'With checks off, Bulkhead only notices when pages fail to load. Failed .i2p and .onion pages do not count.'
+  const target = { check: 'reach', port: 1080 }
+  const chooser = ctx.cardForms.chooser({ kind: 'custom', key: 'c', label: 'x', target: () => target, draft: ctx.cardForms.checkDraft(target), world, send: async () => ({ ok: true }), done () {} })
+  const form = ctx.cardForms.exitForm({ key: 'new', exit: null, world, send: async () => ({ ok: true }), saved () {}, refused () {}, cancelled () {} })
+  for (const [el, sel] of [[chooser.el, 'chksel:c'], [form.el, 'cx:new:check']]) {
+    change(by(el, sel), 'change', 'off')
+    assert.ok(all(el).some(x => x.tag === 'strong' && x.text === said), sel)
+  }
+})
+
 test('an http address leaves only "Any 2xx answer" to choose, and the rule chosen before comes back with https', async () => {
   const target = { check: 'own', port: 9050, own: { url: 'https://check.example/', rule: 'json', field: 'addr' } }
   /** @type {any} */

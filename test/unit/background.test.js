@@ -1889,6 +1889,27 @@ test('a check Firefox changed to https says so, asks no second time and is left 
   }
 })
 
+test('three dead sites block an exit on No checks, three dead .i2p sites do not, and its own refusal always does', LIMIT, async () => {
+  const site = async (/** @type {any} */ w, /** @type {string} */ url, /** @type {string} */ error) => {
+    const d = w.request({ url })
+    w.fire('error', { ...d, proxyInfo: w.via(await w.route(d)), error })
+    return healthOf(w)
+  }
+  const fresh = () => started({ containers: { [ID]: ON_EXIT }, customExits: [EXIT] })
+  /** @param {string[]} hosts */
+  const three = async (hosts) => {
+    const w = await fresh()
+    let last
+    for (const host of hosts) last = await site(w, `http://${host}/`, 'NS_ERROR_UNKNOWN_HOST')
+    return last
+  }
+  assert.equal(await three(['a.example', 'b.example', 'c.example']), 'pagesfail')
+  assert.equal(await three(['a.i2p', 'b.i2p', 'c.i2p', 'd.i2p']), 'unchecked')
+  assert.equal(await three(['a', 'b', 'c'].map(x => ONION.slice(7, -1).replace('a2b3', `${x}2b3`))), 'unchecked')
+  assert.equal(await three(['a.i2p', 'a.example', 'b.i2p', 'b.example']), 'unchecked')
+  assert.equal(await site(await fresh(), 'http://a.i2p/', 'NS_ERROR_PROXY_CONNECTION_REFUSED'), 'pagesfail')
+})
+
 test('the route another proxy wanted is kept at the length of an address', LIMIT, async () => {
   const w = world({ containers: { [ID]: RELAY } })
   w.answer = named

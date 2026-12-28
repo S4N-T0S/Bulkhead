@@ -46,6 +46,7 @@ const TORS = ['tor-1', 'tor-2']
 // the exits carry page-* and sub-* to the canary, drop dead-* silently and refuse gone-*
 const PAGE_HOSTS = [1, 2, 3, 4, 5, 6, 7, 8].flatMap(n => [`page-${n}.${PAGES}`, `dead-${n}.${PAGES}`, `gone-${n}.${PAGES}`])
 const SUB_HOSTS = [...Array(30).keys()].map(n => `sub-${n + 1}.${PAGES}`)
+const DEAD_I2P = [1, 2, 3, 4].map(n => `gone-${n}.bulkhead.i2p`)
 const CLOSED_HOSTS = [1, 2, 3, 4].map(n => `shut-${n}.${PAGES}`)
 // Firefox's own log of every socket and the proxy it was given
 const SOCKET_LOG = join(root, '.cache', 'e2e-log')
@@ -615,7 +616,7 @@ async function torBench () {
   })
   canaryPort = await listen(canary)
 
-  const names = [...SERVICES.map(s => `${s}.${CHECKS}`), ...Object.values(HIDDEN), ...PAGE_HOSTS, ...SUB_HOSTS, ...CLOSED_HOSTS]
+  const names = [...SERVICES.map(s => `${s}.${CHECKS}`), ...Object.values(HIDDEN), ...PAGE_HOSTS, ...DEAD_I2P, ...SUB_HOSTS, ...CLOSED_HOSTS]
   await rm(SOCKET_LOG, { recursive: true, force: true })
   await mkdir(SOCKET_LOG, { recursive: true })
   const ports = Object.fromEntries(Object.entries(exits).map(([name, e]) => [name, e.port]))
@@ -675,6 +676,7 @@ async function torBench () {
     '[test] N restart health=unchecked/unknown/unknown passed=1 asked=0',
     '[test] N pages frames=unchecked/0 two=unchecked/2 reset=unchecked/1 walk=unchecked>pagesfail',
     '[test] N try again stopped=pages-failing health=unchecked asked=0 passed=1',
+    '[test] N dead sites i2p=unchecked/0/NS_ERROR_UNKNOWN_HOST ordinary=pagesfail',
     '[test] N refused health=pagesfail/NS_ERROR_PROXY_CONNECTION_REFUSED outcome=NS_ERROR_PROXY_CONNECTION_REFUSED direct=0 revived=unchecked/1 asked=0',
     '[test] E edit ok=true off=off/off/unchecked own=own/true/own/up label=off renamed mullvad=0 agree=true',
     '[test] E delete in use ok=false still=true/unchecked',

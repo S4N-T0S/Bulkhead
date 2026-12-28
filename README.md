@@ -239,7 +239,8 @@ Nothing is preselected for a custom exit. These are the choices:
 - **No checks** lets traffic through at once, also after a restart. Bulkhead
   only notices when pages fail. If the exit refuses the connection, or three
   different sites fail within five minutes with no page loading in between, the
-  container reads `Blocked: pages failing` until you press `Try again`.
+  container reads `Blocked: pages failing` until you press `Try again`. Failed
+  `.i2p` and `.onion` pages are not counted.
 - **A service that stops answering** blocks the containers it checks as
   `Blocked: check failed`, since either the exit or the service may be at
   fault. A custom exit is blocked on the first missed answer, a Tor port after
@@ -339,7 +340,11 @@ Nothing is preselected for a custom exit. These are the choices:
   port and answers the way Tor does.
 - **Pages failing.** On a `No checks` exit, Bulkhead can't tell three broken
   sites from a dead exit. A page can also cause such failures itself, but that
-  only blocks its own container and never opens anything.
+  only blocks its own container and never opens anything. Failed `.i2p` and
+  `.onion` pages aren't counted, since a site that is down there fails the way
+  a dead exit does. So an exit you use only for such sites can stop reaching
+  them and never read `Blocked: pages failing`, unless it refuses the
+  connection. A check by an `.i2p` or `.onion` address of your own notices it.
 - **What a check service can learn.** It sees the exit's address every time
   it is asked and can link those visits over time. One service asked about
   several of your exits, or about an exit and your Tor port, can tell they

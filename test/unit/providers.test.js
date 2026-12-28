@@ -578,6 +578,21 @@ test('three different hosts failing within five minutes convict, and nothing les
   assert.ok(r.record.hosts.length <= 3)
 })
 
+test('dead .i2p and .onion sites say nothing about the exit, whatever else fails beside them', () => {
+  const fail = (host, at, error = 'NS_ERROR_UNKNOWN_HOST') => ({ kind: 'error', type: 'main_frame', tabId: 3, onRoute: true, error, host, at })
+  const run = events => events.reduce((r, ev) => pageFailures(r.record, ev), { record: undefined, convict: false })
+  const onion = `${'a2b3c4d5'.repeat(7)}.onion`
+  const hidden = ['a.i2p', 'B.I2P', 'c.i2p.', 'x.b32.i2p', onion, `www.${onion}`, `${onion}.`, 'old.onion', 'i2p']
+  for (const error of ['NS_ERROR_NET_TIMEOUT', 'NS_ERROR_NET_RESET', 'NS_ERROR_CONNECTION_REFUSED', 'NS_ERROR_UNKNOWN_HOST']) {
+    assert.deepEqual(run(hidden.map((host, i) => fail(host, i, error))), { record: { hosts: [] }, convict: false }, error)
+  }
+  const mixed = [fail('a.example', 0), fail('a.i2p', 1), fail('b.example', 2), fail(onion, 3)]
+  assert.deepEqual(run(mixed), { record: { hosts: [['a.example', 0], ['b.example', 2]] }, convict: false })
+  assert.equal(run([...mixed, fail('c.example', 4)]).convict, true)
+  assert.equal(run(['a.i2p.example', 'xi2p', 'b.onion.example'].map((host, i) => fail(host, i))).convict, true)
+  assert.equal(pageFailures(undefined, { kind: 'refused', host: 'a.i2p' }).convict, true)
+})
+
 test('nothing on a timer for Tor or for an exit nobody checks', () => {
   const cfg = (provider, check) => ({ provider, check, ip: '127.0.0.1', port: 1080 })
   for (const check of ['local', 'onion', 'torproject', 'mullvad', 'reach', 'wtfismyip', 'identme', 'ipify', undefined, 'weird']) assert.equal(polls(cfg('tor', check)), false, `tor/${check}`)

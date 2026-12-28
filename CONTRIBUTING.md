@@ -2,7 +2,7 @@
 
 ## Development
 
-Node 24 or later, and npm. On Windows, also 7-Zip on PATH
+Node 26 or later, and npm. On Windows, also 7-Zip on PATH
 (`scoop install 7zip`): `npm run setup` unpacks the Firefox installer
 instead of running it, after checking Mozilla's published SHA-256.
 

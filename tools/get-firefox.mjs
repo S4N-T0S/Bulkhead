@@ -9,7 +9,7 @@
 // against the floor it claims in strict_min_version rather than only against
 // whatever is newest:
 //
-//   FIREFOX_CHANNEL=release FIREFOX_VERSION=142.0 node tools/get-firefox.mjs
+//   FIREFOX_CHANNEL=release FIREFOX_VERSION=153.0 node tools/get-firefox.mjs
 //   FIREFOX_CHANNEL=esr node tools/get-firefox.mjs
 
 import { createHash } from 'node:crypto'

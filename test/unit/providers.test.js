@@ -1236,7 +1236,7 @@ test('a container is given sixty logins for one request in any minute, and then 
 })
 
 test('only a third-party request with no tab and no site rides alone, and only with a circuit per site', () => {
-  // as a shared worker started from a data: address sends them (measured on 142, ESR 153 and 160)
+  // as a shared worker started from a data: address sends them (measured on ESR 153 and 160)
   const worker = (over = {}) => ({ url: 'https://api.example/x', type: 'xmlhttprequest', tabId: -1, frameId: -1, parentFrameId: -1, thirdParty: true, incognito: false, cookieStoreId: 'firefox-container-1', ...over })
   assert.equal(alone(worker(), true), true)
   for (const documentUrl of [undefined, null, '', 'data:text/javascript,x', 'about:blank', 'blob:null/5c1d', 'not a url']) assert.equal(alone(worker({ documentUrl }), true), true, String(documentUrl))
@@ -1311,7 +1311,7 @@ test('a request with no tab belongs to the site of the worker that made it', () 
   const map = new Map([[4, 'top.example'], [-1, 'never.example']])
   const site = d => siteOf(tab({ tabId: -1, frameAncestors: undefined, ...d }), map, true)
   // a shared worker and a service worker name their own script, or what they
-  // were started from (measured on 142, ESR 153 and 160)
+  // were started from (measured on ESR 153 and 160)
   for (const frameId of [0, -1, undefined]) {
     assert.equal(site({ type: 'xmlhttprequest', frameId, documentUrl: 'https://shop.example/worker.js?v=2' }), 'shop.example')
     assert.equal(site({ type: 'xmlhttprequest', frameId, documentUrl: 'blob:https://shop.example/5c1d-22' }), 'shop.example')

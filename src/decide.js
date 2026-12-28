@@ -568,7 +568,7 @@
   // A site's worker can send the same content type, and a refusal would tell
   // it that some container is on Tor. So only a request no page or worker can
   // make is refused: no tab, type other, no origin, no document and nobody's
-  // third party, as 142, ESR 153 and 160 show their own.
+  // third party, as ESR 153 and 160 show their own.
   const STATUS_TYPE = 'application/ocsp-request'
   /** @param {unknown} url @returns {boolean} */
   const unnamed = url => url === undefined || url === null || url === ''

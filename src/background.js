@@ -914,7 +914,7 @@ const UNROUTABLE = { type: 'socks', host: UNROUTABLE_HOST, port: 1, proxyDNS: tr
 // The list ends in null, which Firefox reads as "no failover". Without it,
 // whatever proxy was in place before this listener ran -- a system or PAC
 // proxy, or another extension's -- becomes the exit's failover, and a
-// refused exit is quietly retried through it. Measured on 142 and 160: with
+// refused exit is quietly retried through it. Measured on 160: with
 // the null, a refused exit fails with NS_ERROR_PROXY_CONNECTION_REFUSED,
 // the error onErrorOccurred trips health on. A real proxy as the tail
 // turns that into NS_ERROR_ABORT.

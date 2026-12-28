@@ -55,8 +55,8 @@ local stand-ins. Among the cases:
 To test the declared minimum, point it at another build:
 
 ```
-FIREFOX_CHANNEL=release FIREFOX_VERSION=142.0 npm run setup
-FIREFOX_BINARY=.cache/firefox/142.0-win64/core/firefox.exe npm run test:e2e
+FIREFOX_CHANNEL=release FIREFOX_VERSION=153.0 npm run setup
+FIREFOX_BINARY=.cache/firefox/153.0-win64/core/firefox.exe npm run test:e2e
 ```
 
 `node test/e2e/transition.mjs --failover-direct=true` is a manual check of

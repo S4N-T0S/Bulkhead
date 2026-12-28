@@ -58,7 +58,7 @@ default for Tor. See [Checks](#checks).
 
 ## Requirements
 
-- Firefox 142 or later, desktop.
+- Firefox 153 or later, desktop.
 - For Mullvad servers: a Mullvad account, with the Mullvad app connected. The
   servers' proxies can only be reached through the VPN. Tor and custom exits
   need neither.

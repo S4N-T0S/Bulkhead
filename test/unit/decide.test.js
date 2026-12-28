@@ -1406,7 +1406,7 @@ test('a route carries the exit\'s own login name, or none where the exit has non
     }
   }
   // Firefox reports the name as the bytes it sends, UTF-8, one character
-  // for each (measured on 142, ESR 153 and 160)
+  // for each (measured on ESR 153 and 160)
   const wide = { ...CUSTOM_UP, username: 'us\u00e9r-\u0101-\ud83d\ude00', password: 'pw' }
   const sent = 'us\u00c3\u00a9r-\u00c4\u0081-\u00f0\u009f\u0098\u0080'
   assert.equal(routedThrough({ ...routeOf(wide), username: sent }, wide, id), true)
@@ -1606,7 +1606,7 @@ test('what a removed container had goes on holding WebRTC and Link Preview while
 })
 
 test('a certificate status request is refused only while a container is on Tor and its own label has no exit', () => {
-  // as the proxy listener is shown one (measured on 142.0, 153.6.0esr and 160.0b2)
+  // as the proxy listener is shown one (measured on 153.6.0esr and 160.0b2)
   const TYPE = { name: 'Content-Type', value: 'application/ocsp-request' }
   const ask = (over = {}) => ({ url: 'http://ocsp.ca.example/', method: 'POST', type: 'other', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, thirdParty: false, requestHeaders: [{ name: 'Host', value: 'ocsp.ca.example' }, { name: 'Accept', value: '*/*' }, TYPE, { name: 'Content-Length', value: '75' }], ...over })
   const TOR = 'firefox-container-5'
@@ -1686,10 +1686,10 @@ test('a POST that a page or one of its workers dresses up as a certificate statu
   const onTor = (over = {}) => st({ containers: { [TOR]: TOR_LOCAL, 'firefox-container-1': UP }, ...over })
   const own = (over = {}) => ({ url: 'https://site.example/post', method: 'POST', type: 'other', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, thirdParty: false, requestHeaders: [{ name: 'Host', value: 'site.example' }, TYPE, { name: 'Content-Length', value: '1' }], ...over })
   assert.equal(refusesStatus(onTor(), own()), true)
-  // on 142.0 and 153.6.0esr Firefox's own comes with frame 0, so the frame tells nothing apart
+  // on 153.6.0esr Firefox's own comes with frame 0, so the frame tells nothing apart
   assert.equal(refusesStatus(onTor(), own({ frameId: 0 })), true)
 
-  // as a proxy listener is shown each, measured on the three builds
+  // as a proxy listener is shown each
   const PAGE = 'https://site.example/'
   const sent = {
     'a service worker': { type: 'xmlhttprequest', originUrl: `${PAGE}sw.js`, documentUrl: `${PAGE}sw.js` },

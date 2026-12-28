@@ -3903,7 +3903,7 @@ test('a thumbnail stays stopped after a restart while a deleted container\'s num
 })
 
 test('a certificate status request goes nowhere while a container is on Tor, unless No container has an exit', LIMIT, async () => {
-  // as Firefox 142.0, 153.6.0esr and 160.0b2 show one to a proxy listener
+  // as Firefox 153.6.0esr and 160.0b2 show one to a proxy listener
   const status = (/** @type {any} */ w, over = {}) => w.request({ url: 'http://ocsp.ca.example/', method: 'POST', type: 'other', tabId: -1, frameId: -1, parentFrameId: -1, cookieStoreId: 'firefox-default', incognito: false, originUrl: undefined, documentUrl: undefined, requestHeaders: [{ name: 'Host', value: 'ocsp.ca.example' }, { name: 'Content-Type', value: 'application/ocsp-request' }, { name: 'Content-Length', value: '75' }], ...over })
   const where = async (/** @type {any} */ w, /** @type {object} */ d) => {
     const a = await w.routed(d)

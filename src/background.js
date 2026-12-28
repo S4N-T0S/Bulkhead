@@ -1422,7 +1422,8 @@ async function askChecker (c, id, address, wantCode, site, tab) {
     // Only a Mullvad exit has the hostname compare behind this.
     const via = probeRoute.get(token)
     if (!probeTraversed(via, c)) return { kind: 'offroute', via: via || null }
-    if (any || !res.ok) {
+    // a page can be longer than the cap, so where the status decides it is not read
+    if (any || !res.ok || (c.check === 'own' && c.own && c.own.rule === '2xx')) {
       if (res.body) res.body.cancel().catch(() => null)
       // an unfollowed redirect reads as status 0 but is still a response
       return { kind: 'answer', status: res.type === 'opaqueredirect' ? 302 : res.status, text: '' }

@@ -661,6 +661,7 @@ async function torBench () {
     `[test] R pass ${pass} ${pass} ${pass} ${pass} ${pass} reachable/ agree=true`,
     '[test] R later error=reachable/true silent=checkfail',
     `[test] R own ip=${pass} json=${pass} any=reachable/none wrongfield=checkfail agree=true`,
+    '[test] R own big any=reachable ip=checkfail json=checkfail',
     '[test] R refused no,no,no,no,no,no,no,no words=true stored=own/ip',
     '[test] F due third=true mullvad=true',
     '[test] F flood third=0 mullvad=1 errors=true',

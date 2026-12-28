@@ -1607,6 +1607,39 @@ test('a stopped container on Tor is checked on a login that nothing on its port 
   assert.equal(sent()[3], opened)
 })
 
+/** @param {any} own @param {object} [more] */
+const ownExit = (own, more) => ({ ...EXIT, check: 'own', own, ...more })
+const healthOf = (/** @type {any} */ w) => w.eval(`state.containers['${ID}'].health`)
+
+test('a check that passes on any 2xx answer goes by the status and leaves the body unread', LIMIT, async () => {
+  const site = 'https://check.example/'
+  for (const [own, status, expected, left] of /** @type {[object, number, string, boolean][]} */ ([
+    [{ url: site, rule: '2xx', field: '' }, 200, 'reachable', true],
+    [{ url: site, rule: '2xx', field: '' }, 503, 'checkfail', true],
+    [{ url: site, rule: 'ip', field: '' }, 200, 'checkfail', false],
+    [{ url: site, rule: 'json', field: 'ip' }, 200, 'checkfail', false]
+  ])) {
+    const w = world({ containers: { [ID]: { ...ON_EXIT, check: 'own', own } }, customExits: [ownExit(own)] })
+    let pulled = 0
+    let cancelled = false
+    w.answer = () => ({ status, body: new ReadableStream({
+      pull (c) {
+        // a page of 20 KB
+        if (++pulled > 5) c.close()
+        else c.enqueue(new Uint8Array(4096).fill(32))
+      },
+      cancel () {
+        cancelled = true
+      }
+    }, { highWaterMark: 0 }) })
+    await w.advance(1000)
+    const at = JSON.stringify([own, status])
+    assert.equal(healthOf(w), expected, at)
+    assert.equal(cancelled, true, at)
+    assert.equal(pulled === 0, left, at)
+  }
+})
+
 test('the route another proxy wanted is kept at the length of an address', LIMIT, async () => {
   const w = world({ containers: { [ID]: RELAY } })
   w.answer = named

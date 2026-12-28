@@ -294,6 +294,8 @@
     const ownAny = await first('own', 'ok', { url: ownAt('/anything'), rule: '2xx' })
     const ownMiss = await first('own', 'ok', { url: ownAt('/json'), rule: 'json', field: 'ip' })
     t(`R own ip=${ownIp}/${ownIpSeen} json=${ownJson}/${ownJsonSeen} any=${ownAny}/${cfg(rulesId).exitIp || 'none'} wrongfield=${ownMiss} agree=${await agree()}`)
+    const bigAny = await first('own', 'big', { url: ownAt('/big'), rule: '2xx' })
+    t(`R own big any=${bigAny} ip=${await first('own', 'big', { url: ownAt('/big'), rule: 'ip' })} json=${await first('own', 'big', { url: ownAt('/big'), rule: 'json', field: 'ip' })}`)
     // the validator as it ships takes https only, and refuses this
     const widened = providers.OWN_SCHEMES.splice(1)
     const refusals = [

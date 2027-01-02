@@ -9,9 +9,18 @@ stops answering, or its traffic comes out at the wrong server, that
 container is blocked until the server checks out again.
 
 A container's **exit** is where its traffic leaves for the internet: a Mullvad
-server, Tor or your own SOCKS5 server. Your **ordinary connection** is what
-anything without an exit uses: the Mullvad app's server while the app is
-connected, your internet provider when it isn't.
+server, Tor or your own SOCKS5 server. Your **ordinary connection** is how your
+computer reaches the internet with no proxy: through the Mullvad app if it's
+connected, through your internet provider if no VPN is.
+
+A container without an exit is on **Follow Firefox**, the default: it uses a
+proxy if Firefox or another extension sets one, and your ordinary connection if
+not. You can put a container on **Force direct** instead. It skips that proxy
+and uses your ordinary connection.
+
+To keep things short, the rest of this README usually just says that something
+without an exit uses your ordinary connection. If Firefox or another extension
+sets a proxy, it uses that instead, unless it's on Force direct.
 
 - All of Mullvad's servers, searchable, with favourites and recents
 - Each Mullvad server verified with Mullvad's own exit check, not just pinged
@@ -85,6 +94,10 @@ last wins:
   since it would no longer leave through your server.
 - **Bulkhead last:** its route wins and MAC's proxy plays no part.
 - **MAC's proxy permission alone**, with no proxy set, changes nothing.
+- **A container on Force direct** uses no proxy at all. If you give it one in
+  MAC anyway and MAC loaded last, Bulkhead blocks the container's traffic as
+  `another proxy`. If Bulkhead loaded last, the container uses your ordinary
+  connection and MAC's proxy plays no part.
 - **FoxyProxy and Sidebery** use the same proxy API and behave the same way.
 - **A proxy for all of Firefox**, or for requests outside containers, also
   catches Bulkhead's own checks if the extension that set it loaded after
@@ -112,16 +125,39 @@ last wins:
   - `Sent to Tor`: something on your computer answers like Tor. Nothing past
     that was checked.
   - `On Tor`: the check you chose for Tor has passed.
-  - `Blocked`: always followed by the reason.
-  - `Not protected`: no exit is set, so traffic uses your ordinary connection.
-- **Toolbar badge.** There is no badge while the tab's exit is carrying
-  traffic, or when nothing has an exit. `?` is waiting for a check, `!` is
-  blocked, and `·` means this tab has no exit but another container does.
+  - `Blocked`: always followed by the reason. `Blocked: switching` means the
+    container was just given
+    [its first exit](#when-a-container-gets-its-first-exit), and Bulkhead
+    closes its old connections before that exit opens.
+  - `Not protected`: no exit is set. Traffic uses a proxy if Firefox or another
+    extension sets one, and your ordinary connection if not.
+  - `Not protected: direct`: Force direct is on. Traffic skips any proxy set in
+    Firefox or by another extension and uses your ordinary connection.
+- **Toolbar badge.** There's no badge while the tab's exit is carrying traffic.
+  `?` means the tab is waiting, for a check or for its first exit to open, and
+  `!` means it's blocked. `·` means this tab has no exit but another container
+  does. If nothing has an exit, you won't see it. A grey `→` means the tab's
+  container is on Force direct. `·` and `→` turn red while another container is
+  blocked and not just waiting.
 - **Kill switch.** A container is blocked while its exit is down, hasn't passed
   its check, or comes out somewhere else. Strict mode (on by default) also
   blocks requests when Firefox doesn't say which container they belong to. Once
   any container has an exit, Strict mode also stops the connections Firefox
   opens before you load a page, in every tab.
+- **Force direct.** A container on Force direct connects with no proxy at all,
+  whatever proxy is set in Firefox's own settings. Some people keep
+  [a proxy that leads nowhere](#a-dead-proxy-in-firefoxs-own-settings) there,
+  so that anything without an exit fails. Force direct is for the few
+  containers that should connect anyway. You turn it on for each container, in
+  the popup or in settings: where you'd choose an exit, open the `No exit` tab.
+  `No container` and private windows can't be put on Force direct. Its limits
+  are under [On Force direct](#on-force-direct).
+- **A first exit takes about four seconds.** When a container that had no exit
+  gets one, Bulkhead first closes its old connections. Otherwise some traffic
+  could still go out over one of them after the exit is set. Bulkhead warns you
+  before it starts, and the container loads nothing until it's done.
+  [When a container gets its first exit](#when-a-container-gets-its-first-exit)
+  has the details, and the one case where Bulkhead skips all this.
 - **Blocked page** with the container, its exit, the reason and the address you
   asked for, instead of a blank network error.
 - **Mullvad tunnel exit.** Choose this (`10.64.0.1`) to use whichever server
@@ -131,8 +167,8 @@ last wins:
   container gets its own circuit, and each site in it too. See [Tor](#tor).
 - **Custom exits**: your own SOCKS5 servers (an SSH tunnel, a VPS). You
   choose who checks each one, or that nobody does. See [Checks](#checks).
-- **No container and private windows** can each get an exit, or stay on your
-  ordinary connection. `No container` is the row for everything outside a
+- **No container and private windows** can each get an exit, or stay on
+  `Follow Firefox`. `No container` is the row for everything outside a
   container, except private windows. Giving it an exit is recommended, because
   it also covers what Firefox loads outside any tab, such as a website in the
   sidebar or Firefox Sync, and Bulkhead's own downloads of the server list and
@@ -153,16 +189,17 @@ last wins:
   container uses Mullvad, the list is refreshed daily.
 - **With no container on Mullvad**, Bulkhead asks Mullvad for nothing by
   itself: no server list, no status messages, no name lookups. The list and the
-  messages load when you open the Mullvad tab while choosing an exit, or press
-  `Refresh` in settings. If you chose Mullvad to check another exit, that check
-  still goes to Mullvad, through that exit.
+  messages load when you open the Mullvad tab while choosing an exit, choose a
+  Mullvad server, or press `Refresh` in settings. If you chose Mullvad to check
+  another exit, that check still goes to Mullvad, through that exit.
 - **Notices from Mullvad.** Settings shows Mullvad's status messages about its
   servers, labelled `From Mullvad`. They load with the server list and, while a
   container is on Mullvad, once a session when you open settings. Mullvad has
   no published API for them, so they may stop appearing if its site changes.
-- **Reset assignments.** Bulkhead saves which container uses which exit. If it
-  can't read that list when Firefox starts, it blocks everything, since any
-  container may have had an exit. `Reset assignments` clears the list and keeps
+- **Reset assignments.** Bulkhead saves which container uses which exit, and
+  which ones are on Force direct. If it can't read that list when Firefox
+  starts, it blocks everything, since any container may have had an exit.
+  `Reset assignments` clears the list, Force direct included, and keeps your
   custom exits, Tor ports and other settings. If the list is damaged while
   Firefox is running, containers keep their exits, and `Save the list again`
   saves it from memory.
@@ -234,14 +271,16 @@ Nothing is preselected for a custom exit. These are the choices:
 | `No checks` (custom exits) | nobody | only that pages fail to load, once they do |
 
 - **This computer only**, the default for Tor, doesn't hold traffic back. A
-  container is sent to Tor as soon as you choose Tor for it, and again right
-  after a restart. If nothing is listening on the port, the connection fails,
-  nothing goes direct, and the container reads `Blocked: Tor is not running`.
+  container is sent to Tor as soon as you choose Tor for it, or
+  [about four seconds later](#when-a-container-gets-its-first-exit) if it had
+  no exit, and again right after a restart. If nothing is listening on the
+  port, the connection fails, nothing goes direct, and the container reads
+  `Blocked: Tor is not running`.
 - **Any other check on a Tor port** blocks every container on that port until
   the check passes. `Tor Project` must also confirm that the address is a Tor
   exit, and a new exit can take a while to be listed. These checks never run on
   a timer or after page errors.
-- **No checks** lets traffic through at once, also after a restart. Bulkhead
+- **No checks** lets traffic through unchecked, also after a restart. Bulkhead
   only notices when pages fail. If the exit refuses the connection, or three
   different sites fail within five minutes with no page loading in between, the
   container reads `Blocked: pages failing` until you press `Try again`. Failed
@@ -326,7 +365,9 @@ Nothing is preselected for a custom exit. These are the choices:
   through the container's exit, even while the container is blocked. Another
   proxy extension that starts after Bulkhead can send them out without that
   exit, and Bulkhead can't see or block that. The same goes for an article that
-  Reader view fetches, and for the PDF viewer's requests.
+  Reader view fetches, for the PDF viewer's requests, for a download that
+  another extension starts, and for anything another extension's own page
+  loads.
 - **The first requests after an exit dies** end in a network error instead of
   the blocked page, because Bulkhead doesn't know yet that the exit is down.
   A container's requests don't fall back to a direct connection, and no other
@@ -350,7 +391,10 @@ Nothing is preselected for a custom exit. These are the choices:
   on Mullvad, and otherwise `firefox.settings.services.mozilla.com`, which
   Firefox looks up by itself. If your hosts file blocks the name it uses,
   Bulkhead tries `example.org`. If that is blocked too, it can't tell and keeps
-  its last answer.
+  its last answer. The same happens while Firefox's own settings have a SOCKS
+  proxy with `Proxy DNS when using SOCKS v5` ticked, whether that proxy works
+  or not: Firefox refuses Bulkhead's lookup. Don't count on the warning in
+  that setup.
 - **Exits nobody checks.** With `No checks`, or Tor on `This computer only`,
   Bulkhead can't tell if the exit starts sending traffic somewhere else. On
   `This computer only`, it also doesn't notice another program that takes the
@@ -391,19 +435,139 @@ Nothing is preselected for a custom exit. These are the choices:
   writes an empty one, and Firefox restarts, Bulkhead finds no exits and every
   container uses your ordinary connection.
 
+### When a container gets its first exit
+
+When you give an exit to a container that had none, Bulkhead first closes
+connections the container opened earlier. An old connection could otherwise
+still carry something after the exit is set. The exit opens once that's done.
+
+You get a warning first (`Do not show again` doesn't silence this one). Once
+you go ahead, a tab opens in the container, in the background at the end of
+the tab strip, and closes again by itself. For about four seconds the
+container loads nothing and reads `Blocked: switching`. A page you open in
+that time loads by itself afterwards, but a form you send is lost. The tab
+Bulkhead opened stays in Firefox's list of recently closed tabs.
+
+It's the same for `No container` and private windows, and for a container
+that reads `Blocked: no exit chosen` or is on Force direct. It doesn't happen
+when you move a container from one exit to another. Bulkhead has no setting
+that turns it off.
+
+If Firefox is set to never remember history, none of this happens. You get
+no warning and no tab, and the exit opens straight away. What you give up
+is that old connections aren't closed first, so one of them can still carry
+something after the exit is set.
+
+If Bulkhead can't finish, the container reads `Blocked: switching failed`,
+and its row in settings tells you what to do: press `Try again`, remove the
+exit or restart Firefox. `Try again` opens a tab once more.
+
+A few things can get in the way:
+
+- Bulkhead needs a window for its tab: a private one for private windows, a
+  normal one for a container or `No container`. With none open, the row stays
+  on `Blocked: switching` until you open one, and the rest happens by itself.
+- If you or another extension closes the tab too early, that try fails.
+  Multi-Account Containers does this in a container you've limited to its
+  sites. Press `Try again` there. In testing it got through every time, but
+  each try leaves an empty tab for you to close.
+- If another extension sets a proxy for the container, turn that proxy off
+  first.
+- With first-party isolation on in Firefox, the container stays blocked until
+  you restart Firefox or remove the exit. Switching isolation off afterwards
+  doesn't change that.
+
+**What is still loading does not move to the exit.** A page that is still
+loading, a download, or a video or chat connection that was already running
+when you set the exit finishes without it. To avoid that, set the exit before
+you open pages in the container.
+
+When you move a container from one exit to another, the same holds: what was
+already loading finishes on the old exit.
+
+### On Force direct
+
+Force direct is not an exit. Bulkhead doesn't check where the container's
+traffic comes out, and it won't block the container if your VPN is off. It
+also doesn't switch on the protections that come with an exit, such as
+`Block WebRTC leaks`. So while nothing has an exit, a call in a tab outside
+containers can still go past a proxy set in Firefox. As soon as any container
+has an exit, `Block WebRTC leaks` covers every tab, the ones of a container
+on Force direct too, for as long as that switch is on.
+
+With DNS-over-HTTPS off, as the setup card asks, your computer looks up the
+names of the container's sites over your ordinary connection.
+
+Two things to know about other extensions:
+
+- A proxy extension that starts after Bulkhead can take the requests of a
+  container on Force direct. Bulkhead blocks the ones it sees, as
+  `another proxy`. It doesn't see an article that Reader view fetches, the
+  PDF viewer's requests, Mozilla's own sites, a download that another
+  extension starts, or anything another extension's own page loads.
+- Some extensions always open certain sites in a container you picked. A page
+  in another container can send its tab to any address on such a site. The
+  extension then opens that address in the container you picked, and if that
+  one is on Force direct, it connects directly. Keep that in mind when you
+  choose which sites open in a container on Force direct.
+
+Bulkhead only knows a container by its number and its name. That matters when
+you rename or delete one, or when its number goes to a new container:
+
+- Rename the container and it reads `Blocked: no exit chosen` until you
+  choose again, because Bulkhead can't tell a renamed container from a new
+  one. A new colour or icon can do the same while Firefox is starting.
+- Delete the container and its number stays blocked. A new container that
+  gets the number is blocked until you choose for it. To avoid that, turn
+  Force direct off before you delete the container. That doesn't work if the
+  container was renamed while on Force direct, or if its number had been
+  used before.
+- A new container with the same number and the same name, made while
+  Bulkhead was off, is on Force direct without you choosing it.
+- A number can also change hands without Bulkhead seeing it, before Bulkhead
+  or Firefox last started. If you then put the new container on Force
+  direct, tabs left over from the old one connect directly too.
+
+### When Bulkhead updates
+
+Bulkhead no longer updates while you're browsing. Firefox downloads the new
+version and installs it the next time you start the browser.
+
+The reason is simple. To install an update, Firefox has to switch Bulkhead off
+and on again. That only takes a moment, but for that moment nothing is routing
+your containers, so any page you have open can connect without its exit.
+Usually it's over in a fraction of a second. On a really busy computer it can
+take a few seconds.
+
+A few things follow from this:
+
+- When an update is waiting, you'll see a small download icon in the bottom
+  left of the popup. Hover over it to see which version it is.
+- If you hardly ever restart Firefox, you'll stay on the old version for
+  longer.
+- `Update Now` in `about:addons` is Firefox's button. It installs the update
+  straight away, gap included. The same thing happens if you switch Bulkhead
+  off and on yourself.
+- One odd case: if you remove Bulkhead while an update is waiting, Firefox
+  installs that update anyway at its next start, and Bulkhead comes back
+  switched on with your settings gone. Remove it again and it stays gone. If
+  you had only switched it off, it's back on after the restart.
+
 ### Deleted containers
 
 - **Tabs left open when you delete a container** are blocked, also after a
-  restart, if it had an exit and Bulkhead was running. Close them. Until
-  Bulkhead or Firefox restarts, WebRTC leaks stay blocked as they were, and
-  prefetching stays off if the container was on Tor. Removing the exit before
-  you delete the container avoids the hold on WebRTC and prefetching, but tabs
-  left open then use your ordinary connection. So do tabs of a deleted
-  container that had no exit.
-- **After you delete a container that had an exit**, passkeys shared between
-  sites stay refused, also when nothing has an exit any more. That lasts for
-  as long as Bulkhead keeps the deleted container blocked: until a new
-  container gets its number and you choose for that one, so usually for good.
+  restart, if it had an exit or was on Force direct and Bulkhead was running.
+  Close them. If it had an exit, WebRTC leaks stay blocked as they were until
+  Bulkhead or Firefox restarts, and prefetching stays off if it was on Tor.
+  Removing the exit before you delete the container avoids the hold on WebRTC
+  and prefetching, but tabs left open then use your ordinary connection. So do
+  tabs of a deleted container that was on `Follow Firefox`. That includes one
+  you took off Force direct first.
+- **After you delete a container that had an exit or was on Force direct**,
+  passkeys shared between sites stay refused, also when nothing has an exit any
+  more. That lasts for as long as Bulkhead keeps the deleted container blocked:
+  until a new container gets its number and you choose for that one, so usually
+  for good.
 - **A row called `Deleted container`** is a deleted container whose exit is
   still in force, usually because you deleted it while Bulkhead was off. Tabs
   still open in it use that exit. Remove the exit there to block them. WebRTC
@@ -412,42 +576,51 @@ Nothing is preselected for a custom exit. These are the choices:
 
 ### Reused container numbers
 
-Firefox gives each container a number, and Bulkhead stores exits under that
-number. Firefox can start counting again after Container Tabs was switched off,
-or after the file that lists the containers went missing, could not be read or
-was replaced by an older copy. A new container can then get the number of an
-old one. If any of that happened, look over the table in Settings.
+Firefox gives each container a number, and Bulkhead stores your choice for a
+container, an exit or Force direct, under that number. Firefox can start
+counting again after Container Tabs was switched off, or after the file that
+lists the containers went missing, could not be read or was replaced by an
+older copy. A new container can then get the number of an old one. If any of
+that happened, look over the table in Settings.
 
-- **A new container reads `Blocked: no exit chosen`.** Its number still has an
-  old container's exit stored. Choose an exit for it. To use it without one,
-  restart Firefox and then press `Allow without an exit`. Until that restart
-  you can change the exit you chose but not remove it, because a page of the
-  old container may still be running and would use your ordinary connection
-  too. The restart counts only if Bulkhead was installed and switched on before
-  it. If Firefox is set to never remember history, no restart counts, so give
-  the container an exit, or delete it and make another.
+- **A new container reads `Blocked: no exit chosen`.** An earlier container
+  with the same number had an exit or was on Force direct. Choose an exit for
+  the new container. To use it without one, restart Firefox and then, in
+  Settings, press `Allow without an exit` or choose Force direct. Until that
+  restart you can change the exit you chose but not remove it, because a page
+  of the old container may still be running and would use your ordinary
+  connection too. The restart counts only if Bulkhead was installed and
+  switched on before it. If Firefox is set to never remember history, no
+  restart counts, so give the container an exit, or delete it and make another.
 - **The old container comes back.** If Firefox only lost its list for a while,
   the old container is back on its own exit. If you had already chosen for the
   new one, the old one is blocked until you choose for it too.
 - **Firefox's four default containers** get their numbers back each time
-  Firefox starts counting again, so they keep their exits.
+  Firefox starts counting again, so they keep their exits. If one was on
+  Force direct, it stays there only while it still has the name it had when
+  you chose Force direct.
 - **Deleting a container that reads `Blocked: no exit chosen`** keeps its tabs
-  blocked until Bulkhead or Firefox restarts. The old exit stays stored, and
-  after that restart tabs still open in the container use it.
+  blocked until Bulkhead or Firefox restarts. If the earlier container had an
+  exit, that exit stays stored, and after the restart tabs still open in the
+  container use it. If it was on Force direct, there is no exit to go back
+  to, and the tabs stay blocked.
 - **A new container on the number of a deleted, blocked one** is blocked too,
-  until you choose an exit for it in Settings or allow it without one. If
-  Bulkhead saw it being made, you can allow it only after Firefox restarts.
-  Bulkhead keeps up to 1,000 deleted containers blocked. It forgets them only
-  if its settings are found damaged as it starts and you reset them. While one
-  is blocked, Bulkhead also refuses the connections Firefox opens before a page
-  loads, as it does while a container has an exit.
+  until you choose an exit for it in Settings, allow it without one or put it
+  on Force direct. If Bulkhead saw it being made, you have to restart Firefox
+  before you can do either of the last two. Bulkhead keeps up to 1,000
+  deleted containers blocked. It forgets them only if its settings are found
+  damaged as it starts and you reset them. While one is blocked, Bulkhead
+  also refuses the connections Firefox opens before a page loads, as it does
+  while a container has an exit.
 - **A container made while Bulkhead was off**, or before it had started, can
-  get an old number without Bulkhead seeing it. It then uses the old
-  container's exit and not your ordinary connection, and the two share it, so
-  the old one is no longer separate. Changing it for the new one changes it for
-  the old one, and removing it can leave the old one on your ordinary
-  connection. Deleting the new one can cost the old one its exit, and Bulkhead
-  then blocks it.
+  get an old number without Bulkhead seeing it. If the old container had an
+  exit, the new one uses that exit and not your ordinary connection, and the
+  two share it, so the old one is no longer separate. Changing it for the new
+  one changes it for the old one, and removing it can leave the old one on
+  your ordinary connection. Deleting the new one can cost the old one its
+  exit, and Bulkhead then blocks it. If the old container was on Force
+  direct, the new one is on Force direct too when it has the same name, and
+  blocked when it doesn't.
 - **Two containers with the same name** can't be told apart if they get the
   same number. Bulkhead recognises a container by a scrambled mark of its name,
   and never stores the name. Your choice for one can then apply to the other:
@@ -468,7 +641,8 @@ old one. If any of that happened, look over the table in Settings.
   are blocked at once. A page that is already open stays on screen and its
   scripts keep running. If it was the WebRTC setting, a site you have allowed
   your microphone or camera can still start a call, and that call does not go
-  through Tor. Bulkhead does not reload or close tabs.
+  through Tor. Bulkhead does not reload or close your tabs. The only tab it
+  closes is the one it opens itself before a container's first exit.
 - **Those settings changed by hand.** Firefox doesn't tell extensions when you
   edit a setting in `about:config`. Bulkhead reads the WebRTC setting again at
   the next page load in a Tor container and puts it back. Prefetching is
@@ -519,8 +693,10 @@ old one. If any of that happened, look over the table in Settings.
   direct a preconnect made before Bulkhead has started. One that takes more
   than 2 seconds to answer can get through at any time.
 - **A request held while Bulkhead restarts.** If the extension holds a
-  request back while Bulkhead restarts (an update, or being switched off and
-  on), that request can leave without its container's exit.
+  request back while Bulkhead restarts, that request can leave without its
+  container's exit. Bulkhead restarts when you switch it off and on, and when
+  an update installs while Firefox is running (see
+  [When Bulkhead updates](#when-bulkhead-updates)).
 - **Tor circuits.** An extension that starts after Bulkhead and answers with
   the same Tor port and login name can put two Tor containers, or two sites,
   on the same circuit. Firefox reports a request's proxy without its
@@ -547,6 +723,10 @@ connection:
   a working exit, a request for those lists or that telemetry that failed at
   the server's end was sent again without the proxy. Only
   `network.proxy.allow_bypass = false` stopped that.
+- **While `No container` waits for its first exit**, or if that step failed,
+  Bulkhead keeps it blocked, and Firefox takes that for a dead proxy although
+  the exit itself works. Firefox's update check for add-ons then went direct.
+  With `network.proxy.failover_direct = false` it didn't.
 - **With both `false`**, nothing went direct past a refusing or a silent proxy.
   The lists and the update checks then wait for as long as the proxy is down.
 - **Never direct, whatever the two settings:** tabs outside containers, Sync,
@@ -568,28 +748,90 @@ decide whether `No container`'s exit also holds for Firefox itself.
 
 ### A dead proxy in Firefox's own settings
 
-Some people go further: a SOCKS5 proxy that leads nowhere in Firefox's
-connection settings, so that everything outside their containers fails, and
-exits for the containers in Bulkhead. This was measured on Firefox 153 ESR, 160
-and 162, with the exits on `No checks`:
+Some people go further. They put a SOCKS5 proxy that leads nowhere in
+Firefox's connection settings, so that anything without an exit fails, and
+give their containers exits in Bulkhead. Here is what that did on Firefox
+153 ESR, 160 and 162, with the exits on `No checks`. Force direct and
+choosing a Mullvad server were tried on 153 ESR and 162 only.
 
 - **Containers keep their exits.** Everything a container's page loaded used
   that container's exit, also in a tab restored after a restart. Once the exit
   was stopped, none of it arrived anywhere.
-- **With the two settings above `false`**, no TCP connection went direct. At
-  their defaults the requests in the table still did, the lists from about the
-  first second after a start.
-- **What still leaves directly:** one name lookup that Bulkhead makes for its
-  DNS-over-HTTPS check (see [Limits](#limits)), and WebRTC from tabs outside
-  containers while `Block WebRTC leaks` is off or no container has an exit.
+- **Force direct lets a container through.** In a container on Force direct,
+  pages, images, workers and websockets all went past the dead proxy.
+  Containers on `Follow Firefox` still loaded nothing.
+- **DNS-over-HTTPS can get in the way.** With `network.trr.mode = 3` Firefox
+  looks names up over DoH only, and it sends those lookups to the dead proxy,
+  so a container on Force direct loads nothing. Keep the setup card's
+  `network.trr.mode = 5` and this doesn't happen.
+- **Use a manual proxy, not a PAC address**
+  (`Automatic proxy configuration URL`). On Firefox 162, when Firefox
+  couldn't load the PAC file, containers on `Follow Firefox` connected
+  directly. When the PAC address never answered, no container loaded
+  anything, whatever it was set to.
+- **To choose Mullvad servers in this setup, put the proxy at port 9.** Make
+  it SOCKS v5 at `127.0.0.1`, port `9`, and keep
+  `Proxy DNS when using SOCKS v5` ticked. With that box ticked Firefox
+  refuses Bulkhead's lookup of a server's address, so Bulkhead has to get the
+  address some other way. With the proxy at port 9, and only then, it asks
+  `api.mullvad.net` instead, with no proxy.
+- **With the proxy at port 9, two of Bulkhead's requests go past it.** The
+  first fetches Mullvad's server list. It goes out when the Mullvad tab opens
+  while you choose an exit, or when you set a Mullvad server, unless Bulkhead
+  already has a list from the last day. That tab is the one you land on when
+  nothing has an exit yet, or when something is on Mullvad, so this request
+  can go out even if you only came for Tor or your own server. The second
+  fetches Mullvad's list of SOCKS servers, which has the address of the
+  server you chose. It goes out each time you set a Mullvad server. No other
+  request of Bulkhead's own goes past the proxy to the internet: the daily
+  refresh, `Refresh` in settings and the refresh after a server fails still
+  run into it.
+- **If you don't want those two requests**, move the proxy to another port
+  before you next choose an exit. You can't choose Mullvad servers then. The
+  other way is an exit for `No container`: once it has one, both requests go
+  through that exit. But the Mullvad tab may open while you give it one,
+  which can already send the first request, and choosing a Mullvad server
+  there sends the second. If Firefox is set to never remember history, it's
+  private windows that need the exit, not `No container`.
+- **Who sees those two requests.** They go over your ordinary connection, and
+  your computer looks up `api.mullvad.net` for them. Mullvad sees that the
+  lists were fetched and the address they were fetched from. The requests
+  don't tell it which server you chose, because Bulkhead fetches the whole
+  list. Nothing in them names Bulkhead. With no VPN connected, your internet
+  provider sees a connection to `api.mullvad.net`, and the server still gets
+  set. Its container then stays blocked until the Mullvad app is connected
+  and the check passes.
+- **Only `127.0.0.1`, port `9` counts.** Bulkhead can't tell a proxy that
+  leads nowhere on purpose from a Tor or SSH proxy that just isn't running,
+  so it goes past that one address and no other. It makes no difference who
+  set it: you, a company policy or another extension. With
+  `network.trr.mode = 3`, Firefox sends the lookup of `api.mullvad.net` to
+  the dead proxy, so choosing a Mullvad server fails and neither request goes
+  past the proxy.
+- **With `network.proxy.failover_direct` and `network.proxy.allow_bypass`
+  both `false`**, no TCP connection went direct, apart from the containers on
+  Force direct and Bulkhead's two requests to Mullvad. At their defaults the
+  requests in the table still did, the lists from about the first second
+  after a start.
+- **What still left directly:**
+  - Containers on Force direct, and the lookups of their sites' names.
+  - Bulkhead's two requests to `api.mullvad.net`, if the proxy is at
+    `127.0.0.1`, port `9`.
+  - WebRTC from tabs outside containers, while `Block WebRTC leaks` is off or
+    no container has an exit.
 - **Keep `Proxy DNS when using SOCKS v5` ticked.** Unticked, Firefox looked up
   through your computer's resolver every name that a tab outside containers or
   one of its own services asked for.
-- **What it breaks:** everything outside a container with an exit. That is
-  ordinary tabs, Sync, Safe Browsing updates, certificate status requests, and
-  Bulkhead's own download of Mullvad's server list and status messages. With
-  the two settings `false`, Firefox and your add-ons, Bulkhead included, also
-  stop updating, and the lists Firefox downloads for itself go stale.
+- **What it breaks:** everything that has no exit and isn't on Force direct.
+  That is ordinary tabs, Sync, Safe Browsing updates, certificate status
+  requests, Mullvad's status messages in settings, and Bulkhead's daily
+  refresh of Mullvad's server list. `Refresh` in settings fails too. With the
+  proxy at `127.0.0.1`, port `9`, the server list can still load while you
+  choose an exit. Bulkhead also can't notice DNS-over-HTTPS being switched
+  on, because Firefox refuses the lookup Bulkhead uses for that. With
+  `network.proxy.failover_direct` and `network.proxy.allow_bypass` both
+  `false`, Firefox and your add-ons, Bulkhead included, also stop updating,
+  and the lists Firefox downloads for itself go stale.
 - **It doesn't catch everything.** Firefox's background update task and the
   Windows service that can download its updates run outside the browser, so
   Bulkhead neither sees nor routes what they send.
@@ -598,7 +840,8 @@ and 162, with the exits on `No checks`:
 
 ```
 proxy.onRequest        container -> [SOCKS5 ProxyInfo, null] from an
-                       in-memory map. Runs first. Can assign, cannot block.
+                       in-memory map, or plain null on Force direct.
+                       Runs first. Can assign, cannot block.
                        A second listener answers preconnects and websockets
                        again, re-added every 5 s and on page loads to run last.
 
@@ -619,15 +862,47 @@ with no I/O, clock or browser APIs, so they can be tested exhaustively.
 
 - **Health is never saved.** After a restart every exit starts unchecked, which
   blocks. Only a custom exit on `No checks` and Tor on `This computer only`
-  start open.
+  start open. A container on Force direct has no exit to check. It opens as
+  soon as Firefox lists it under the name it had when you chose Force direct.
 - **Nothing is routed until settings load.** The router holds every
   request until they are read, tens of milliseconds at browser start, so
   session restore can't slip out direct. If they can't be read, every
   request is sent to a proxy that doesn't exist until they can. A saved list
   of exits that isn't one counts as a failed read, never as "no exit set".
+- **Updates wait because Bulkhead listens for them.** Firefox holds an
+  add-on's update until its next start if the add-on listens for
+  `runtime.onUpdateAvailable` and never calls `runtime.reload()`. Bulkhead
+  registers that listener before any other and never calls `reload`. All the
+  listener does is note the waiting version for the popup, in session memory
+  that Firefox empties when it quits. What this costs you is under
+  [When Bulkhead updates](#when-bulkhead-updates).
 - **A request whose exit can't be used is sent to a proxy that doesn't
   exist.** That is what happens if the router can't produce a container's own
   exit, or throws. Firefox would otherwise send it direct.
+- **Requests from a container that waits for its first exit go there too**,
+  until Bulkhead has closed its old connections.
+- **Force direct is answered with `null`**, which tells Firefox to use no
+  proxy at all. Only a request that Firefox labels with that container gets
+  this answer. A preconnect never does, because its label can be wrong.
+  Bulkhead blocks the container as soon as it sees that it was renamed or
+  deleted, or that its number went to a new container.
+- **For some requests the router's answer is all there is.** Firefox never
+  shows them to the blocking listener, so nothing can be blocked there. They
+  include an article that Reader view fetches and its images, the PDF
+  viewer's requests for parts of a file, Mozilla's own sites, a download
+  another extension starts with `downloads.download()`, and what another
+  extension's own page loads.
+- **Two of Bulkhead's own requests to the internet can get `null` too.** They
+  fetch Mullvad's server list and its list of SOCKS servers, and they get
+  `null` only while the SOCKS proxy in Firefox's own settings is `127.0.0.1`,
+  port `9` with `Proxy DNS when using SOCKS v5` ticked. The first goes out
+  when the Mullvad tab opens while you choose an exit, or when you set a
+  Mullvad server, unless Bulkhead already has a list from the last day. The
+  second goes out each time you set a Mullvad server. Each needs a single-use
+  token for its exact address and has to come from Bulkhead's background
+  page. Before each one, Bulkhead sends a request that it stops itself, to
+  see that this proxy and no other is on its own requests. While
+  `No container` has an exit, neither gets `null`.
 - **Nothing sits behind the exit.** The proxy list ends in `null`, so a
   refused exit never falls back to a system, PAC or other extension's proxy.
   A container's request fails there. Some of Firefox's own requests are sent
@@ -637,13 +912,14 @@ with no I/O, clock or browser APIs, so they can be tested exhaustively.
   relay answered (`se-got-wg-socks5-001`). Any other relay, or none, blocks
   the container.
 - **Every request extensions can see is route-checked** against the proxy
-  Firefox reports for it. Anything but the container's own exit is
-  blocked as `rerouted`, including no proxy at all. Loopback and cache-only
+  Firefox reports for it. Anything but the container's own exit is blocked as
+  `rerouted`, including no proxy at all. On Force direct it's the other way
+  round: a request with any proxy on it is blocked. Loopback and cache-only
   loads never get one, so they are exempt. A request Firefox reports before
   it has a route, as tracking protection does with what it cancels, is
   blocked but not flagged or listed. A takeover in the same millisecond as
-  Bulkhead's routing looks the same for that one request. Checks carry
-  no tab, so they can't see a takeover that only touches tabs.
+  Bulkhead's routing looks the same for that one request. Checks carry no
+  tab, so they can't see a takeover that only touches tabs.
 - **A check counts only if it used the exit under test**, judged by the route
   Firefox reports for it. A check another proxy took blocks the container as
   `another proxy`, not as a dead exit.
@@ -656,8 +932,11 @@ with no I/O, clock or browser APIs, so they can be tested exhaustively.
   nothing that is sent. Logins are never saved.
 - **Mullvad proxy hosts are IP literals** (`10.124.x.x`), resolved once
   when you choose one, so your resolver never learns which container uses
-  which server. A custom exit given by name is looked up by your system on
-  every connection.
+  which server. Behind a dead proxy at `127.0.0.1`, port `9` that lookup is
+  refused, so Bulkhead reads the address from Mullvad's list of SOCKS servers
+  instead. It fetches the whole list each time, so Mullvad isn't told which
+  server you picked. A custom exit given by name is looked up by your system
+  on every connection.
 
 ## Contributing
 

@@ -34,10 +34,14 @@ combination of startup state, strict mode, provider, check, health,
 attribution, request type and route, asserting nothing defaults to allow.
 
 `npm run test:e2e` drives a real Firefox with a self-test appended to the
-background page, in two runs. Cases that need live relays detect the
+background page, in three runs. Cases that need live relays detect the
 Mullvad tunnel and skip without it, which is how CI runs them. The second
 run needs no tunnel: Tor, the check services and the custom exits are
-local stand-ins. Among the cases:
+local stand-ins. The third needs no tunnel either. It puts a SOCKS5 proxy
+that leads nowhere into Firefox's own settings and points
+`api.mullvad.net` at your own machine, so nothing is sent to Mullvad. To
+run one of them alone, use `node test/e2e/run.mjs --suite=main`,
+`--suite=tor` or `--suite=direct`. Among the cases:
 
 - a dead or wrong exit blocks the container, and an exit changed mid-check
   is checked afresh
@@ -51,6 +55,14 @@ local stand-ins. Among the cases:
 - a container on Tor is blocked while something else holds the WebRTC or
   prefetch setting
 - check services receive no marker, `Origin`, `Referer` or cookie
+- behind a dead proxy in Firefox's own settings, a container on Force direct
+  loads, one with an exit loads through its exit, and one with neither
+  loads nothing
+- a container moved from Force direct to an exit is blocked while Bulkhead
+  opens a tab in it and closes it again, then loads through the exit
+- when a Mullvad server is chosen behind that proxy, Bulkhead's requests for
+  Mullvad's server list and its list of SOCKS servers go past it, and the
+  daily refresh does not
 
 To test the declared minimum, point it at another build:
 

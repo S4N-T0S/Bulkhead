@@ -24,10 +24,26 @@ Concretely:
 - Making `proxy.onRequest` return `direct`, or an unusable `ProxyInfo`, for a
   context that has an exit.
 - Traffic from one container leaving via another container's exit.
-- A request from a container that was deleted while it had an exit, or from
-  a new container Firefox gave its number, leaving on the ordinary
-  connection before the user chose an exit for it, allowed it without one,
-  or reset settings that were found damaged at a start.
+- A request that skips the proxy because of Force direct when Firefox did
+  not say it belongs to a container on Force direct, or when the user never
+  chose Force direct for that container. A new container that Firefox makes
+  on the same number, under the same name, while Bulkhead is not running is
+  a stated limit (see the README's Limits).
+- The gate allowing a request from a container on Force direct onto any
+  proxy, whether it comes from Firefox's own settings or another extension.
+- A page loading in a container that was just given its first exit, or that
+  exit opening, before Bulkhead has finished switching.
+- Bulkhead's own requests for Mullvad's server list and its list of SOCKS
+  servers going past a proxy they should have used: the exit of No
+  container, or any proxy in Firefox's own settings except a SOCKS5 proxy at
+  `127.0.0.1`, port `9`. Past that one they may go only when the exit
+  picker's Mullvad tab opens or a Mullvad server is chosen, never on a
+  timer. Any other request that gets out through this exception counts too.
+- A request from a container that was deleted while it had an exit or was on
+  Force direct, or from a new container Firefox gave its number, leaving on
+  the ordinary connection before the user chose an exit for it, allowed it
+  without one, put it on Force direct, or reset settings that were found
+  damaged at a start.
 - Two containers on Tor, or two sites with A circuit per site on, reaching
   Tor with the same login because of something Bulkhead did. Requests with
   no tab are the stated exception (see the README's Limits).
@@ -58,8 +74,9 @@ Concretely:
   exits are stored, or change settings.
 - A second copy of Bulkhead's background scripts, outside its background
   page, that routes, checks or holds state.
-- A stored setting changed, or an exit opened, while the saved list of exits
-  is damaged and before the user has reset or saved it.
+- A stored setting changed, an exit opened, or Force direct turned on, while
+  the saved list of exits is damaged and before the user has reset or saved
+  it.
 - A DNS lookup for a relay hostname escaping the tunnel.
 
 Also in scope: the build tooling in `tools/`, since it runs on a machine that
@@ -79,14 +96,26 @@ signs releases.
   default, the download check, passkeys shared between sites not working
   while any container has an exit, what a pass over http shows, containers
   waiting behind one silent check address,
-  tabs left open in a deleted container that had no exit, a container
-  Firefox makes on a used number while Bulkhead is off or has not started
-  yet (it gets the old container's exit, and removing that can send the old
-  container out on the ordinary connection), containers with the same name
-  on a used number, WebRTC in a page of a deleted container once Bulkhead or
+  tabs left open in a deleted container that had no exit and was not on
+  Force direct, a container Firefox makes on a used number while
+  Bulkhead is off or has not started yet (it gets the old container's
+  exit, and removing that can send the old container out on the
+  ordinary connection; it gets the old one's Force direct only if it
+  has the same name), containers with the same name on a used number,
+  WebRTC in a page of a deleted container once Bulkhead or
   Firefox has restarted, exits nobody checks, what a check service can
   learn, the gaps of a circuit per site, pages already open when a Tor lock
-  is lost, and the extension being disabled.
+  is lost, and the extension being disabled. Also out of scope are the
+  README's limits for Force direct and for a container's first exit, such
+  as a page using another extension to open an address in a container on
+  Force direct, what a page had already asked for when its exit is chosen
+  or changed, and a container that stays blocked because Bulkhead could not
+  finish switching. So are the two requests to Mullvad that Bulkhead sends
+  past a dead proxy at `127.0.0.1`, port `9`. The same goes for Bulkhead's
+  updates: what open pages send when one installs while Firefox is running
+  (Update Now, or updating from a version before 1.1.3), and Bulkhead
+  coming back switched on after it was removed or switched off while one
+  was waiting.
   Those are known and stated; a report that restates them isn't a finding,
   though a report that makes one of them *worse than documented* is.
 - Anything requiring an already-compromised browser profile or physical
@@ -113,7 +142,9 @@ example `10.124.255.254`) and its traffic should be blocked within about
 ten seconds. `npm run test:e2e` drives that path against a real Firefox.
 Its second run covers Tor and custom exits with stand-ins on your own
 machine, so it needs no Tor and no account:
-`node test/e2e/run.mjs --suite=tor`.
+`node test/e2e/run.mjs --suite=tor`. The third covers Force direct behind
+a dead proxy in Firefox's own settings, and needs no tunnel, Tor or account
+either: `node test/e2e/run.mjs --suite=direct`.
 
 For a report about Firefox's own requests (update checks, the lists it
 downloads for itself, telemetry), set `network.proxy.failover_direct` and

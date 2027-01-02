@@ -1612,6 +1612,17 @@ test('a press that loosens something is held until the page has been in front, a
   assert.equal(pressHeld('nonsense', { ...user, detail: 2 }), true)
 })
 
+test('a control that came under a resting pointer takes no click, and a key press still works it', () => {
+  const user = { trusted: true, detail: 1, repeat: false, settled: true, came: true }
+  for (const kind of ['acts', 'takes', 'on', 'off']) {
+    assert.equal(pressHeld(kind, { ...user, checked: kind === 'on' }), true, kind)
+    assert.equal(pressHeld(kind, { ...user, came: false, checked: kind === 'on' }), false, kind)
+    assert.equal(pressHeld(kind, { ...user, detail: 0, checked: kind === 'on' }), false, kind)
+  }
+  // the way that protects more is never held
+  assert.equal(pressHeld('off', { ...user, checked: true }), false)
+})
+
 test('a click right after a question opened is the tail of a double click, and a key press never is', () => {
   assert.equal(bounced(1, 1000, 1000), true)
   assert.equal(bounced(1, 1000, 1399), true)

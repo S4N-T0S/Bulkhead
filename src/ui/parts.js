@@ -73,34 +73,62 @@
   let keyHeld = false
   document.addEventListener('keydown', (e) => {
     keyHeld = e.repeat && (e.key === 'Enter' || e.key === ' ')
+    rest.hit = false
   }, true)
   document.addEventListener('keyup', () => {
     keyHeld = false
   }, true)
 
+  // what is drawn under a resting pointer was never pointed at
+  const rest = { x: NaN, y: NaN, key: /** @type {unknown} */ (null), hit: false }
+  /** @param {EventTarget | null} target */
+  const guarded = (target) => {
+    if (!(target instanceof Element)) return null
+    const el = /** @type {HTMLElement | null | undefined} */ (target.closest('[data-press]') || target.closest('label')?.control)
+    return el && el.dataset.press !== undefined ? el : null
+  }
+  /** @param {HTMLElement | null} el */
+  const keyOf = el => el && (el.dataset.k || el.dataset.host || el)
+  /** @param {MouseEvent} e */
+  const still = e => e.screenX === rest.x && e.screenY === rest.y
+  /** @param {MouseEvent} e @param {boolean} hit */
+  const land = (e, hit) => Object.assign(rest, { x: e.screenX, y: e.screenY, key: keyOf(guarded(e.target)), hit })
+  // a page that opens draws itself under a pointer that is there already
+  for (const type of /** @type {const} */ (['mousemove', 'mouseover'])) {
+    document.addEventListener(type, (e) => {
+      if (still(e)) return
+      if (front.settled(performance.now())) land(e, false)
+      else rest.x = NaN
+    }, true)
+  }
+  document.addEventListener('wheel', () => {
+    rest.x = NaN
+  }, true)
+  // after a press the page can scroll by itself
+  document.addEventListener('scroll', () => {
+    if (!rest.hit) rest.x = NaN
+  }, true)
+
   // Ahead of every handler, for whatever carries data-press. A press that is
   // held is dropped whole, so a switch stays as it was.
   document.addEventListener('click', (e) => {
-    const target = e.target instanceof Element ? e.target : null
-    if (!target) return
-    let el = /** @type {HTMLElement | null} */ (target.closest('[data-press]'))
-    let ahead = false
-    if (!el) {
-      const label = target.closest('label')
-      const control = label ? label.control : null
-      if (!control || control === target || control.dataset.press === undefined) return
-      el = control
-      ahead = true
-    }
+    const el = guarded(e.target)
+    // a press by assistive technology comes with no pointer
+    const pointed = e.detail > 0 && /** @type {PointerEvent} */ (e).pointerType !== ''
     const box = el instanceof HTMLInputElement && el.type === 'checkbox' ? el : null
-    const held = fmt.pressHeld(el.dataset.press || '', {
+    const held = el && fmt.pressHeld(el.dataset.press || '', {
       trusted: e.isTrusted,
       detail: e.detail,
       repeat: keyHeld && e.detail === 0,
       settled: front.settled(performance.now()),
-      checked: box ? box.checked !== ahead : undefined
+      // a click on its label comes ahead of the change
+      checked: box ? box.checked === (e.target === box) : undefined,
+      came: pointed && still(e) && rest.key !== keyOf(el)
     })
-    if (!held) return
+    if (!held) {
+      if (pointed) land(e, true)
+      return
+    }
     e.preventDefault()
     e.stopImmediatePropagation()
   }, true)

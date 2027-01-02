@@ -839,6 +839,253 @@ test('the blocked page is told of its own container\'s number, and of no other t
   }
 })
 
+// the guard of parts.js under a pointer, where click() is true unless the guard stops it
+/** @param {number} [since] how long the page has been in front */
+const pointer = (since = 60_000) => {
+  class El {
+    /** @param {Record<string, string>} dataset @param {El} [control] for a label, what it names */
+    constructor (dataset, control) {
+      Object.assign(this, { dataset, control })
+    }
+
+    /** @param {string} what */
+    closest (what) {
+      const { dataset, control } = /** @type {any} */ (this)
+      return (what === '[data-press]' && dataset.press !== undefined) || (what === 'label' && control) ? this : null
+    }
+
+    /** @param {unknown} el */
+    contains (el) { return el === this }
+  }
+  class Box extends El {}
+  const clock = { t: 0 }
+  const { ctx } = open({ message: async () => ({}) }, POPUP, ['ui/parts.js'], { Element: El, HTMLInputElement: Box, performance: { now: () => clock.t } })
+  clock.t = since
+  const on = ctx.document.first
+  const none = new El({})
+  return {
+    el: (/** @type {string} */ k, /** @type {string} */ press) => new El(press ? { k, press } : { k }),
+    of: (/** @type {Record<string, string>} */ dataset) => new El(dataset),
+    label: (/** @type {any} */ control) => new El({}, control),
+    box: (/** @type {string} */ press, /** @type {boolean} */ checked) => Object.assign(new Box({ k: 'box', press }), { type: 'checkbox', checked }),
+    wait: (/** @type {number} */ ms) => {
+      clock.t += ms
+    },
+    front: () => ctx.window.on.focus(),
+    // a pointer that moves is over something, and Firefox says over what before it says that it moved
+    move: (/** @type {number} */ x, /** @type {number} */ y, /** @type {any} */ target = none) => {
+      for (const type of ['mouseover', 'mousemove']) on[type]?.({ type, screenX: x, screenY: y, target })
+    },
+    // within one control, which it does not say again
+    drift: (/** @type {number} */ x, /** @type {number} */ y, /** @type {any} */ target) => on.mousemove?.({ type: 'mousemove', screenX: x, screenY: y, target }),
+    // what came under a pointer that did not move
+    over: (/** @type {number} */ x, /** @type {number} */ y, /** @type {any} */ target) => on.mouseover?.({ type: 'mouseover', screenX: x, screenY: y, target }),
+    wheel: (/** @type {number} */ x, /** @type {number} */ y) => on.wheel?.({ type: 'wheel', screenX: x, screenY: y }),
+    scroll: () => on.scroll?.({ type: 'scroll' }),
+    key: (/** @type {string} */ key) => {
+      on.keydown({ type: 'keydown', key, repeat: false })
+      on.keyup({ type: 'keyup', key })
+    },
+    /** @param {any} target @param {number} x @param {number} y @param {{ detail?: number, by?: string, trusted?: boolean }} [o] */
+    click: (target, x, y, { detail = 1, by = 'mouse', trusted = true } = {}) => {
+      let taken = true
+      on.click({ type: 'click', isTrusted: trusted, pointerType: by, target, detail, screenX: x, screenY: y, preventDefault () {}, stopImmediatePropagation: () => {
+        taken = false
+      } })
+      return taken
+    }
+  }
+}
+
+test('a second click where a list or a button was does not remove the exit or answer the question that came there', () => {
+  for (const [first, then] of [[['row:custom:a', 'acts'], ['stop', 'takes']], [['ch-zrh-wg-006', 'acts'], ['leave-go', 'takes']], [['change', ''], ['row:custom:a', 'acts']], [['row:custom:a', 'acts'], ['row:custom:b', 'acts']]]) {
+    const p = pointer()
+    assert.equal(p.click(p.el(first[0], first[1]), 50, 80), true)
+    const now = p.el(then[0], then[1])
+    p.over(50, 80, now)
+    for (let i = 0; i < 3; i++) {
+      assert.equal(p.click(now, 50, 80), false, `${then[0]} ${i}`)
+      p.wait(20_000)
+    }
+    p.move(53, 80, now)
+    assert.equal(p.click(now, 53, 80), true, then[0])
+  }
+})
+
+test('a pointer that moved, a tap elsewhere, a scroll, a key and the same control again are all taken', () => {
+  const start = () => {
+    const p = pointer()
+    assert.equal(p.click(p.el('row:custom:a', 'acts'), 50, 80), true)
+    return { ...p, stop: p.el('stop', 'takes') }
+  }
+  let p = start()
+  p.move(51, 80, p.stop)
+  p.move(50, 80, p.stop)
+  assert.equal(p.click(p.stop, 50, 80), true, 'moved away and back')
+  p = start()
+  assert.equal(p.click(p.stop, 50, 81), true, 'a tap, which sends no move')
+  p = start()
+  assert.equal(p.click(p.stop, 50, 80), false, 'a tap on the same point')
+  assert.equal(p.click(p.el('note', ''), 200, 300), true)
+  assert.equal(p.click(p.stop, 50, 80), true, 'a tap elsewhere and back')
+  p = start()
+  p.wheel(50, 80)
+  assert.equal(p.click(p.stop, 50, 80), true, 'scrolled')
+  p = start()
+  assert.equal(p.click(p.stop, 0, 0, { detail: 0, by: '' }), true, 'a key')
+  assert.equal(p.click(p.stop, 50, 80), false, 'a key press does not move the pointer')
+  p = start()
+  assert.equal(p.click(p.el('row:custom:a', 'acts'), 50, 80), true, 'drawn again as the same control')
+})
+
+test('only a pointer can rest: a press by assistive technology, a key and a script work what came to any place', () => {
+  for (const [by, detail, trusted, taken] of /** @type {[string, number, boolean, boolean][]} */ ([
+    ['mouse', 1, true, false], ['touch', 1, true, false], ['pen', 1, true, false],
+    ['', 1, true, true], ['', 0, true, true], ['', 0, false, true]
+  ])) {
+    const p = pointer()
+    for (const k of ['del:a', 'del:b', 'del:c']) assert.equal(p.click(p.el(k, 'takes'), 50, 80, { by, detail, trusted }), taken || k === 'del:a', `${by} ${detail} ${k}`)
+  }
+  // such a press does not show where the pointer is
+  const p = pointer()
+  p.click(p.el('row:custom:a', 'acts'), 50, 80)
+  p.click(p.el('note', ''), 300, 300, { by: '' })
+  assert.equal(p.click(p.el('stop', 'takes'), 50, 80), false)
+})
+
+test('a guarded control that slid under a pointer that never clicked takes no press until the pointer moves', () => {
+  const p = pointer()
+  const [a, b] = [p.el('st:a', 'takes'), p.el('st:b', 'takes')]
+  for (const under of [b, p.el('cell', ''), undefined]) {
+    p.move(50, 80, under)
+    // also where Firefox does not say that something came there
+    for (const says of [true, false]) {
+      if (says) p.over(50, 80, a)
+      assert.equal(p.click(a, 50, 80), false)
+    }
+    p.move(50, 84, a)
+    assert.equal(p.click(a, 50, 84), true)
+  }
+  // over a button all the way, and another came there at the end
+  p.move(50, 80, a)
+  p.drift(58, 80, a)
+  p.over(58, 80, b)
+  assert.equal(p.click(b, 58, 80), false)
+  // the row was only drawn again
+  p.move(50, 80, a)
+  p.over(50, 80, p.el('st:a', 'takes'))
+  assert.equal(p.click(p.el('st:a', 'takes'), 50, 80), true)
+  // however long the pointer has rested there
+  p.move(70, 80, b)
+  p.wait(60_000)
+  assert.equal(p.click(a, 70, 80), false)
+  assert.equal(p.click(b, 70, 80), true)
+})
+
+test('what a scroll brought under the pointer is taken, and what slid there after it is not', () => {
+  const start = (clicked = false) => {
+    const p = pointer()
+    const [a, b] = [p.el('st:a', 'takes'), p.el('st:b', 'takes')]
+    p.move(50, 80, b)
+    if (clicked) p.click(b, 50, 80)
+    return { ...p, a, b }
+  }
+  for (const over of ['before', 'after', 'never']) {
+    for (const how of ['wheel', 'scrollbar', 'key after a click']) {
+      const p = start(how === 'key after a click')
+      if (how === 'wheel') p.wheel(50, 80)
+      if (how === 'key after a click') p.key('PageDown')
+      // a smooth one passes over others on its way
+      p.scroll()
+      p.over(50, 80, p.el('st:c', 'takes'))
+      if (over === 'before') p.over(50, 80, p.a)
+      p.scroll()
+      if (over === 'after') p.over(50, 80, p.a)
+      assert.equal(p.click(p.a, 50, 80), true, `${how}, ${over}`)
+    }
+  }
+  const late = start()
+  late.scroll()
+  late.over(50, 80, late.b)
+  assert.equal(late.click(late.a, 50, 80), false)
+  // the page brings its own question into view after a press
+  const own = start(true)
+  own.scroll()
+  assert.equal(own.click(own.a, 50, 80), false)
+  own.key('Tab')
+  assert.equal(own.click(own.a, 50, 80), false, 'a key that scrolled nothing')
+})
+
+test('what a page draws under the pointer as it opens is taken once the page has been in front for a moment', () => {
+  let p = pointer(50)
+  let stop = p.el('stop', 'takes')
+  p.move(50, 80)
+  p.over(50, 80, stop)
+  assert.equal(p.click(stop, 50, 80), false, 'the older pause')
+  p.wait(1000)
+  assert.equal(p.click(stop, 50, 80), true)
+  // a list that closes makes the page new as well, and a pointer that has left since is not at rest
+  p = pointer()
+  stop = p.el('stop', 'takes')
+  p.click(p.el('row:custom:a', 'acts'), 50, 80)
+  p.front()
+  p.over(50, 80, stop)
+  p.wait(1000)
+  assert.equal(p.click(stop, 50, 80), false)
+  p.front()
+  p.move(53, 80, stop)
+  p.move(50, 80, stop)
+  p.wait(1000)
+  assert.equal(p.click(stop, 50, 80), true)
+})
+
+test('a control without a key is known by its server or by itself, and a label stands for its switch', () => {
+  const p = pointer()
+  const host = (/** @type {string} */ name) => p.of({ host: name, press: 'acts' })
+  assert.equal(p.click(host('se-got-wg-001'), 50, 80), true)
+  assert.equal(p.click(host('se-got-wg-001'), 50, 80), true, 'the same server drawn again')
+  assert.equal(p.click(host('se-got-wg-002'), 50, 80), false)
+  const [one, two] = [p.of({ press: 'takes' }), p.of({ press: 'takes' })]
+  p.move(60, 80, one)
+  assert.deepEqual([p.click(one, 60, 80), p.click(one, 60, 80), p.click(two, 60, 80)], [true, true, false])
+
+  const box = p.el('strict', 'takes')
+  p.move(70, 80, p.label(box))
+  assert.deepEqual([p.click(p.label(box), 70, 80), p.click(box, 70, 80)], [true, true], 'a click on the words is passed on to the switch')
+  assert.equal(p.click(p.label(p.el('plain', '')), 90, 80), true)
+  assert.equal(p.click(box, 90, 80), false, 'the words of a box nobody guards were clicked there')
+})
+
+test('a click on the words of a guarded switch is judged by where the switch will stand, as one on the switch itself is', () => {
+  for (const [press, on, taken] of /** @type {[string, boolean, boolean][]} */ ([['off', true, true], ['off', false, false], ['on', false, true], ['on', true, false]])) {
+    for (const words of [true, false]) {
+      // on the switch the change comes first, on its words the click does
+      const p = pointer(0)
+      const box = p.box(press, words ? !on : on)
+      assert.equal(p.click(words ? p.label(box) : box, 50, 80), taken, `${press}, going ${on ? 'on' : 'off'}, ${words ? 'words' : 'switch'}`)
+    }
+  }
+})
+
+test('"Turn off Force direct" and "Allow without an exit" stand behind the guard wherever they are drawn', LIMIT, async () => {
+  const w = world({ prefsAck: true, prefsAckCount: 3 })
+  await w.advance(50)
+  const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+  const settings = async (/** @type {any} */ over) => pageOn(w, SETTINGS, st => ({ ...st, ...over }), { resetCard: card, providerCards: card })
+  const marks = [['dx', (await settings({ containers: { [ID]: DIRECT } })).find(`dx:${ID}`)]]
+  const held = await settings({ closed: [ID], cookieNoteOff: false })
+  marks.push(['al', held.find(`al:${ID}`)])
+  await held.press(`al:${ID}`)
+  marks.push(['allow-go', held.find('allow-go')])
+  const popup = await pageOn(w, POPUP, st => ({ ...st, containers: { 'firefox-default': DIRECT } }))
+  marks.push(['popup', popup.find('direct-off')])
+  const on = world({})
+  await on.advance(50)
+  assert.equal((await on.message({ cmd: 'forceDirect', cookieStoreId: ID, name: ID, host: 'none' }, SETTINGS)).ok, true)
+  marks.push(['picker', (await pickerOn(on, 'direct')).find('direct-off')])
+  for (const [where, el] of marks) assert.equal(el && el.dataset.press, 'takes', where)
+})
+
 // a browser in which every window is private, always
 /** @param {Record<string, unknown>} store @param {boolean} [always] */
 const lasting = (store, always = true) => world(store, [], (b) => {

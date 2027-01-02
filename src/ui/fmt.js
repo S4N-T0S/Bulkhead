@@ -1125,7 +1125,7 @@
   // switch that loosens when it goes that way
   /**
    * @param {string} kind
-   * @param {{ trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean }} p
+   * @param {{ trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean, came?: boolean }} p
    * @returns {boolean}
    */
   function pressHeld (kind, p) {
@@ -1133,7 +1133,7 @@
     if (!p.trusted) return false
     if ((kind === 'on' || kind === 'off') && (kind === 'on') !== (p.checked === true)) return false
     // the second click of a double click lands on whatever the first one drew
-    if (p.detail > 1 || p.repeat) return true
+    if (p.detail > 1 || p.repeat || (p.detail > 0 && p.came)) return true
     return kind !== 'acts' && !p.settled
   }
 

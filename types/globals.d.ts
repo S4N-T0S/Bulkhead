@@ -495,7 +495,7 @@ declare var fmt: {
   tableRows(identities: { cookieStoreId: string, name: string, colorCode: string }[], assigned: unknown, listed: boolean, closed?: unknown): { cookieStoreId: string, name: string, colorCode: string, gone?: boolean, held?: boolean }[]
   nameList(names: string[], gone?: number): string
   frontClock(): { see(front: boolean, now: number): void, settled(now: number): boolean }
-  pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean }): boolean
+  pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean, came?: boolean }): boolean
   bounced(detail: number, openedAt: number, now: number): boolean
   BOUNCE_MS: number
   ALL_MULLVAD_DOWN: string

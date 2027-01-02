@@ -3,11 +3,12 @@
 // project-local Developer Edition with a fresh temp profile, and asserts on
 // the "[test] ..." lines the selftest dumps to stdout.
 //
-// Two suites, one after the other. "main" is selftest.js, the killswitch
+// Three suites, one after the other. "main" is selftest.js, the killswitch
 // against real sites and, with a tunnel, live Mullvad relays. "tor" is
 // selftest-tor.js, who checks an exit and how, against stand-ins on this
-// machine. Usage:
-//   node test/e2e/run.mjs [--suite=main|tor]   (MOZ_HEADLESS=1 for headless, set on CI)
+// machine. "direct" is selftest-direct.js, Force direct with a dead proxy in
+// Firefox's own settings. Usage:
+//   node test/e2e/run.mjs [--suite=main|tor|direct]   (MOZ_HEADLESS=1 for headless, set on CI)
 
 import { createReadStream } from 'node:fs'
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -54,10 +55,10 @@ const SOCKET_LOG = join(root, '.cache', 'e2e-log')
 const firefox = await firefoxBinary()
 console.log(`e2e: firefox=${firefox}`)
 
-const SUITES = { main: mainBench, tor: torBench }
+const SUITES = { main: mainBench, tor: torBench, direct: directBench }
 const only = (process.argv.find(a => a.startsWith('--suite=')) || '').slice('--suite='.length)
 if (only && !Object.hasOwn(SUITES, only)) {
-  console.error(`e2e: no suite "${only}", there is ${Object.keys(SUITES).join(' and ')}`)
+  console.error(`e2e: no suite "${only}", there is ${Object.keys(SUITES).join(', ')}`)
   process.exit(2)
 }
 let failed = 0
@@ -793,6 +794,54 @@ async function torBench () {
       console.log(`e2e: sockets for the closed port: ${JSON.stringify(sockets)}`)
       await rm(SOCKET_LOG, { recursive: true, force: true }).catch(() => null)
       return [`[test] copy ready=${ready}`, `[test] T closed sockets seen=${sockets.exit > 0} direct=${sockets.direct} other=${sockets.other}`]
+    }
+  }
+}
+
+async function directBench () {
+  /** @param {import('node:net').Server} server @returns {Promise<number>} */
+  const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(/** @type {{ port: number }} */ (server.address()).port)))
+  const page = `page-1.${PAGES}`
+  // the page's name leads to the first, and the exit carries it to the second
+  /** @type {Record<string, string[]>} */
+  const arrived = { direct: [], exit: [] }
+  const servers = Object.keys(arrived).map(way => createServer((req, res) => {
+    if (req.url === '/arrived') return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(arrived))
+    arrived[way].push(String(req.url))
+    res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end('<!doctype html><title>ok</title>ok')
+  }))
+  const [direct, behind] = await Promise.all(servers.map(listen))
+  const socks = socksServer(undefined, target => target.host === page ? { host: '127.0.0.1', port: behind } : 'refuse')
+  const exit = await listen(socks)
+
+  return {
+    selftest: 'selftest-direct.js',
+    config: `globalThis.TEST = ${JSON.stringify({ direct, exit, page })}\n`,
+    configFirst: false,
+    prefs: [
+      '--pref=network.proxy.type=1',
+      '--pref=network.proxy.socks=127.0.0.1',
+      '--pref=network.proxy.socks_port=9',
+      '--pref=network.proxy.socks_version=5',
+      '--pref=network.proxy.socks_remote_dns=true',
+      `--pref=network.dns.localDomains=${page}`
+    ],
+    expected: [
+      '[test] begin forced=true exit=true',
+      '[test] D dead proxy forced=completed/1/0 bare=NS_ERROR_PROXY_CONNECTION_REFUSED/0/0 exit=completed/0/1 stopped=0',
+      '[test] D then an exit before=completed/1/0 ok=true shut=NS_ERROR_ABORT/0/0/closing tabs=1 gone=true open=true after=completed/0/1'
+    ],
+    env: {},
+    timeoutMs: 300_000,
+    note: '',
+    /** @returns {string[]} */
+    verdict () {
+      for (const s of servers) {
+        s.closeAllConnections()
+        s.close()
+      }
+      socks.kill()
+      return []
     }
   }
 }

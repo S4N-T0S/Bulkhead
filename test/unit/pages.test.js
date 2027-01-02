@@ -1086,6 +1086,140 @@ test('"Turn off Force direct" and "Allow without an exit" stand behind the guard
   for (const [where, el] of marks) assert.equal(el && el.dataset.press, 'takes', where)
 })
 
+test('what comes with a server that was set is handed on with it', LIMIT, async () => {
+  const w = world({ containers: { [ID]: { provider: 'custom', ip: '203.0.113.5', port: 1080, host: 'custom:ab12cd34ef56', socksHost: '', city: '', country: '', cc: '', custom: true, label: 'ssh box', check: 'off' } }, customExits: [{ id: 'ab12cd34ef56', label: 'ssh box', host: '203.0.113.5', port: 1080, username: '', password: '', check: 'off' }] })
+  await w.advance(50)
+  const state = JSON.parse(JSON.stringify(await w.message({ cmd: 'getState' })))
+  const clock = { t: 10_000 }
+  const { ctx } = open(w, SETTINGS, ['ui/parts.js', 'ui/picker.js', 'ui/provider-picker.js'], { performance: { now: () => clock.t } })
+  for (const note of ['It opens later.', undefined]) {
+    /** @type {any[]} */
+    const done = []
+    const picker = ctx.createProviderPicker({ where: 'dialog', store: ID, name: 'Work', tab: 'mullvad', snapshot: () => state, loadRelays: async () => ({}), send: async () => ({ ok: true, note }), refresh: async () => {}, webrtcOn: () => true, head () {}, say () {}, close () {}, toSettings () {}, done: (/** @type {any[]} */ ...a) => done.push(a) })
+    picker.open()
+    await settle()
+    for (const key of ['mullvad-direct', 'leave-go']) {
+      clock.t += 1000
+      clickOn(picker.el.querySelectorAll().find((/** @type {any} */ el) => el.dataset.k === key || el.dataset.host === key))
+      await settle()
+    }
+    assert.deepEqual(done, [[note]])
+  }
+})
+
+test('both pages say once what came with a server that was set, and it goes with the next change of that row', LIMIT, async () => {
+  const NOTE = 'It opens later.'
+  const id = 'firefox-default'
+  const REFUSED = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+  const PASSED = () => ({ status: 200, body: JSON.stringify({ mullvad_exit_ip: true, mullvad_exit_ip_hostname: 'se-got-wg-socks5-001' }) })
+  for (const [sender, key, line] of /** @type {[any, string, string][]} */ ([[SETTINGS, `ch:${id}`, 'table-said'], [POPUP, 'change', 'said']])) {
+    const w = world({ containers: { [id]: { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: '', country: '', cc: '' } } })
+    w.answer = REFUSED
+    await w.advance(20_000)
+    const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+    /** @type {any} */
+    let given
+    const page = await pageOn(w, sender, st => ({ ...st, blockLog: [] }), { resetCard: card, providerCards: card, createProviderPicker: (/** @type {any} */ o) => {
+      given = o
+      return { el: new Node('div'), open () {}, update () {}, close () {} }
+    } })
+    Object.assign(page.$('picker-dialog'), { showModal () {}, close () {} })
+    const notes = () => page.root.querySelectorAll().filter((/** @type {any} */ el) => /^banner/.test(el.className) && el.textContent === NOTE).length
+    const pick = async (/** @type {string | undefined} */ note, before = async () => {}) => {
+      await page.press(key)
+      await before()
+      given.done(note)
+      await settle()
+    }
+    const checked = async (/** @type {() => any} */ answer) => {
+      w.answer = answer
+      await w.message({ cmd: 'probe', cookieStoreId: id })
+      await w.advance(20_000)
+      await page.tick()
+    }
+    await pick(NOTE)
+    await page.tick()
+    assert.equal(notes(), 1, `${key}, nothing has changed`)
+    await checked(() => ({ status: 200, body: JSON.stringify({ mullvad_exit_ip: true, mullvad_exit_ip_hostname: 'se-sto-wg-socks5-001' }) }))
+    assert.equal(notes(), 0, `${key}, blocked for another reason`)
+    await pick(NOTE)
+    assert.equal(notes(), 1, key)
+    await checked(PASSED)
+    assert.equal(notes(), 0, `${key}, open`)
+    await pick(NOTE)
+    assert.equal(notes(), 0, `${key}, open before the page draws it`)
+    await checked(REFUSED)
+    assert.equal(notes(), 0, `${key}, an exit that was open fails`)
+
+    await pick(NOTE)
+    await pick(undefined)
+    assert.equal(notes(), 0, `${key}, another exit that comes with nothing`)
+    await pick(NOTE)
+    const tunnel = () => w.message({ cmd: 'assign', cookieStoreId: id, host: 'mullvad-direct' })
+    await tunnel()
+    await page.tick()
+    assert.equal(notes(), 0, `${key}, another exit set elsewhere`)
+
+    await w.message({ cmd: 'unassign', cookieStoreId: id })
+    await page.tick()
+    page.$(line).textContent = ''
+    if (sender === POPUP) continue
+    await pick(NOTE, tunnel)
+    assert.deepEqual([notes(), page.$(line).textContent.split(NOTE).length], [1, 2], 'on screen, and read out once')
+  }
+})
+
+test('what came with a second server set while the row is blocked is said too, in the place of the first', LIMIT, async () => {
+  const id = 'firefox-default'
+  const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+  for (const [sender, key] of /** @type {[any, string][]} */ ([[SETTINGS, `ch:${id}`], [POPUP, 'change']])) {
+    const w = world({ containers: { [id]: { ip: '10.124.0.20', port: 1080, host: 'se-got-wg-001', socksHost: 'se-got-wg-socks5-001', city: '', country: '', cc: '' } } })
+    w.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+    await w.advance(20_000)
+    /** @type {any} */
+    let given
+    const page = await pageOn(w, sender, st => ({ ...st, blockLog: [] }), { resetCard: card, providerCards: card, createProviderPicker: (/** @type {any} */ o) => {
+      given = o
+      return { el: new Node('div'), open () {}, update () {}, close () {} }
+    } })
+    Object.assign(page.$('picker-dialog'), { showModal () {}, close () {} })
+    const said = () => page.root.querySelectorAll().filter((/** @type {any} */ el) => el.className === 'banner warn' && /^(First|Second)/.test(el.textContent)).map((/** @type {any} */ el) => el.textContent)
+    await page.press(key)
+    given.done('First server.')
+    await settle()
+    assert.deepEqual(said(), ['First server.'], key)
+    await page.press(key)
+    assert.equal((await w.message({ cmd: 'assign', cookieStoreId: id, host: 'mullvad-direct' })).ok, true)
+    given.done('Second server.')
+    await settle()
+    assert.deepEqual(said(), ['Second server.'], key)
+  }
+})
+
+test('what came with a server that was set is read out, after the word that the row is switching where it is', LIMIT, async () => {
+  const NOTE = 'It opens later.'
+  const id = 'firefox-default'
+  const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+  for (const [sender, key, line, first] of /** @type {[any, string, string, string][]} */ ([[SETTINGS, `ch:${id}`, 'table-said', 'No container: exit set, Mullvad tunnel exit. Blocked for a few seconds while old connections are closed.'], [POPUP, 'prow:mullvad', 'said', '']])) {
+    for (const note of [NOTE, undefined]) {
+      const w = world({}, [], undefined, true)
+      await w.advance(50)
+      /** @type {any} */
+      let given
+      const page = await pageOn(w, sender, st => st, { resetCard: card, providerCards: card, createProviderPicker: (/** @type {any} */ o) => {
+        given = o
+        return { el: new Node('div'), open () {}, update () {}, close () {} }
+      } })
+      Object.assign(page.$('picker-dialog'), { showModal () {}, close () {} })
+      await page.press(key)
+      assert.equal((await w.message({ cmd: 'assign', cookieStoreId: id, host: 'mullvad-direct' })).ok, true)
+      given.done(note)
+      await settle()
+      assert.equal(page.$(line).textContent, [first, note].filter(Boolean).join(' '), `${key}, ${note}`)
+    }
+  }
+})
+
 // a browser in which every window is private, always
 /** @param {Record<string, unknown>} store @param {boolean} [always] */
 const lasting = (store, always = true) => world(store, [], (b) => {
@@ -1124,4 +1258,82 @@ test('where every window is always private the tunnel button of the popup gives 
   await settle()
   assert.deepEqual([page.asking(), page.find('close-note'), Boolean(page.find('change'))], [false, undefined, true])
   assert.deepEqual(page.sent, [{ cmd: 'assign', cookieStoreId: 'firefox-default', host: 'mullvad-direct' }])
+})
+
+const NO_LIST = 'Could not load the Mullvad server list. Check the Mullvad app is connected.'
+const settingsPage = (/** @type {any} */ w) => open(w, SETTINGS, ['ui/parts.js', 'ui/picker.js', 'ui/provider-picker.js']).ctx
+/** @param {any} w @param {() => Promise<any>} loadRelays @param {any} [ctx] */
+const mullvadTab = async (w, loadRelays, ctx = settingsPage(w)) => {
+  const state = JSON.parse(JSON.stringify(await w.message({ cmd: 'getState' })))
+  ctx.window.innerHeight = 800
+  const picker = ctx.createProviderPicker({ where: 'dialog', store: ID, name: 'Work', tab: 'mullvad', snapshot: () => state, loadRelays, send: async () => ({}), refresh: async () => {}, webrtcOn: () => true, head () {}, say () {}, close () {}, toSettings () {}, done () {} })
+  picker.open()
+  await settle()
+  return picker.el.querySelectorAll().filter((/** @type {any} */ el) => el.className === 'banner danger')
+}
+
+test('the Mullvad tab shows the sentence the background gives for a list that did not come', LIMIT, async () => {
+  const proxied = 'Could not load the Mullvad server list. Firefox\'s own proxy settings send it through a proxy'
+  /** @param {string} proxyType @param {string} socks @param {string} levelOfControl */
+  const set = (proxyType, socks, levelOfControl = 'controllable_by_this_extension') => ({ levelOfControl, value: { proxyType, proxyDNS: true, socksVersion: 5, http: '', ssl: '', socks } })
+  for (const [setting, text] of /** @type {[any, string][]} */ ([
+    [set('manual', '127.0.0.1:1080'), `${proxied}. If that proxy is meant to lead nowhere, make it SOCKS v5 at 127.0.0.1 port 9, with Proxy DNS ticked.`],
+    [set('manual', '127.0.0.1:9', 'not_controllable'), NO_LIST],
+    [set('manual', '127.0.0.1:9', 'controlled_by_other_extensions'), NO_LIST],
+    [set('none', ''), NO_LIST],
+    [set('autoConfig', ''), NO_LIST],
+    [set('system', ''), NO_LIST],
+    [null, NO_LIST]
+  ])) {
+    const w = world()
+    w.proxySetting = setting
+    w.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+    await w.advance(50)
+    assert.deepEqual((await mullvadTab(w, () => w.message({ cmd: 'getRelays' }))).map((/** @type {any} */ el) => el.textContent), [text])
+  }
+})
+
+test('that sentence is written as text, and anything that is no sentence leaves the old one', LIMIT, async () => {
+  const w = world()
+  await w.advance(50)
+  const [shown] = await mullvadTab(w, async () => ({ noList: '<b>a</b> &amp; b' }))
+  assert.deepEqual([shown.textContent, shown.children.length], ['<b>a</b> &amp; b', 0])
+  for (const answer of [{}, null, undefined, { noList: '' }, { noList: 9 }, { noList: { a: 1 } }, { ok: false, error: 'refused' }]) {
+    assert.deepEqual((await mullvadTab(w, async () => answer)).map((/** @type {any} */ el) => el.textContent), [NO_LIST], JSON.stringify(answer))
+  }
+  assert.deepEqual((await mullvadTab(w, () => Promise.reject(new Error('no')))).map((/** @type {any} */ el) => el.textContent), [NO_LIST])
+  assert.deepEqual(await mullvadTab(w, async () => ({ relays: [], noList: 'x' })), [])
+})
+
+test('the page reads no proxy setting of its own, and keeps no sentence for the next time the picker is opened', LIMIT, async () => {
+  const w = world()
+  await w.advance(50)
+  const ctx = settingsPage(w)
+  let read = 0
+  ctx.browser.proxy = { settings: { get: async () => {
+    read++
+    return { levelOfControl: 'controllable_by_this_extension', value: { proxyType: 'manual', proxyDNS: true, socksVersion: 5, http: '', ssl: '', socks: '127.0.0.1:1080' } }
+  } } }
+  const shown = async (/** @type {any} */ answer) => (await mullvadTab(w, async () => answer, ctx)).map((/** @type {any} */ el) => el.textContent)
+  assert.deepEqual([await shown({}), await shown({ noList: 'a' }), await shown({})], [[NO_LIST], ['a'], [NO_LIST]])
+  assert.equal(read, 0)
+})
+
+test('both pages hand that sentence on to the picker', LIMIT, async () => {
+  const id = 'firefox-default'
+  const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+  for (const [sender, key] of /** @type {[any, string][]} */ ([[SETTINGS, `ch:${id}`], [POPUP, 'prow:mullvad']])) {
+    const w = world()
+    w.proxySetting = { levelOfControl: 'not_controllable', value: { proxyType: 'manual', proxyDNS: true, socksVersion: 5, http: '', ssl: '', socks: '127.0.0.1:1080' } }
+    await w.advance(50)
+    /** @type {any} */
+    let given
+    const page = await pageOn(w, sender, st => st, { resetCard: card, providerCards: card, createProviderPicker: (/** @type {any} */ o) => {
+      given = o
+      return { el: new Node('div'), open () {}, update () {}, close () {} }
+    } })
+    Object.assign(page.$('picker-dialog'), { showModal () {}, close () {} })
+    await page.press(key)
+    assert.match((await given.loadRelays()).noList, /make it SOCKS v5 at 127\.0\.0\.1 port 9, with Proxy DNS ticked\.$/, key)
+  }
 })

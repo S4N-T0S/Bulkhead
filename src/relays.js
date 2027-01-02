@@ -328,6 +328,21 @@
   }
 
   /**
+   * A server's address out of Mullvad's list of SOCKS servers,
+   * https://api.mullvad.net/network/v1-beta1/socks-proxies.
+   * @param {unknown} json
+   * @param {string} socksName
+   * @returns {string} '' unless one entry has that name and a server's address
+   */
+  function socksAddress (json, socksName) {
+    const hits = Array.isArray(json) ? json.filter(e => e && typeof e === 'object' && e.hostname === socksName) : []
+    const ip = hits.length === 1 ? hits[0].ipv4_address : ''
+    if (!isTunnelAddress(ip) || ip === '10.64.0.1') return ''
+    // a leading zero can be read as octal, which is an address outside the tunnel
+    return ip.split('.').map(Number).join('.') === ip ? ip : ''
+  }
+
+  /**
    * Identity of the proxy an assignment points at. A probe result is only
    * meaningful for the config that was in place when it was issued.
    * @param {ContainerConfig | undefined} c
@@ -378,6 +393,7 @@
     offlineAssigned,
     mergeAssignments,
     isTunnelAddress,
+    socksAddress,
     configKey,
     renamedTo
   }

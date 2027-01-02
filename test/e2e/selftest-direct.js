@@ -3,7 +3,7 @@
 // shipped. Firefox's own settings hold a SOCKS5 proxy that leads nowhere, so
 // only a container on Force direct or on an exit of its own loads anything.
 
-/* global browser, state, blockLog, lastBlockedPage, saveCustomExit, forceDirect, log, TEST, CLOSE_SETTLE_MS */
+/* global browser, state, blockLog, lastBlockedPage, saveCustomExit, forceDirect, refreshRelays, relayMemo, log, TEST, CLOSE_SETTLE_MS */
 
 ;(() => {
   /** @param {string} line */
@@ -64,6 +64,19 @@
     return out
   }
 
+  // how each of Bulkhead's own requests to Mullvad ended, for one job
+  /** @type {string[]} */
+  const ends = []
+  browser.webRequest.onErrorOccurred.addListener(d => ends.push(d.error), { urls: ['https://api.mullvad.net/*'], tabId: -1 })
+  /** @param {() => Promise<unknown>} job @param {number} n how many are due @returns {Promise<string>} */
+  async function asks (job, n) {
+    ends.length = 0
+    await job().catch(() => null)
+    await waitFor(() => ends.length >= n, STUCK_MS)
+    await sleep(300)
+    return ends.join()
+  }
+
   /** @param {string} name */
   const container = async name => (await browser.contextualIdentities.create({ name, color: 'blue', icon: 'circle' })).cookieStoreId
   /** @param {string} way */
@@ -120,6 +133,19 @@
     const helpers = tabs.filter(id => !mine.has(id))
     const gone = await waitFor(() => allGone(helpers), STUCK_MS)
     t(`D then an exit before=${before} ok=${moved.ok} shut=${shut}/${reason} tabs=${helpers.length} gone=${gone} open=${open} after=${await load(forced, 'after')}`)
+
+    // both lists go past the dead proxy for a server being chosen, after a trial
+    // that the gate stops, and the daily refresh meets the proxy
+    const list = await asks(() => refreshRelays(false, false, false, true), 2)
+    const timer = await asks(() => refreshRelays(true, false, true), 1)
+    const name = 'se-got-wg-socks5-001'
+    Object.assign(relayMemo, { ts: Date.now(), relays: [{ host: 'se-got-wg-001', socksName: `${name}.relays.mullvad.net`, socksHost: name, socksPort: 1080, cc: 'se', country: 'Sweden', city: 'Gothenburg', active: true, owned: true, speed: 10, messages: [] }] })
+    /** @type {any} */
+    let out = {}
+    const server = await asks(async () => {
+      out = await assign(bare, 'se-got-wg-001')
+    }, 2)
+    t(`M chosen list=${list} server=${server} set=${Object.hasOwn(state.containers, bare)} said=${/^Could not look up \S+ Firefox's own proxy settings stop the lookup/.test(out.error)} timer=${timer}`)
 
     for (const id of [forced, bare, exited]) await browser.contextualIdentities.remove(id).catch(() => null)
     t('done')

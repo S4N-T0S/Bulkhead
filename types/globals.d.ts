@@ -289,7 +289,7 @@ declare const UNROUTABLE_HOST: string
 declare function ours(state: KillswitchState, req: { tabId?: number, originUrl?: string, documentUrl?: string }): boolean
 declare function issuedFor(issued: Map<string, Issued> | undefined, url: string): { token: string, entry: Issued, exact: boolean } | null
 declare function strayCheck(state: KillswitchState, req: { url: string, tabId?: number, originUrl?: string, documentUrl?: string }): boolean
-declare function ownLook(state: KillswitchState, req: { url: string, tabId?: number, originUrl?: string, documentUrl?: string }): boolean
+declare function ownLook(state: KillswitchState, req: { url: string, type?: string, tabId?: number, originUrl?: string, documentUrl?: string }): boolean
 declare function isLoopbackUrl(url: string): boolean
 declare function neverProxied(url: string): boolean
 declare function routedThrough(via: RouteInfo | null | undefined, c: ContainerConfig, cookieStoreId: string): boolean
@@ -347,6 +347,7 @@ declare var relaylib: {
   offlineAssigned(containers: Record<string, ContainerConfig>, relays: Relay[]): OfflineAssignment[]
   mergeAssignments(prev: Record<string, ContainerConfig>, next: Record<string, ContainerConfig>, starting?: (c: ContainerConfig) => Health): { containers: Record<string, ContainerConfig>, stale: string[] }
   isTunnelAddress(ip: string): boolean
+  socksAddress(json: unknown, socksName: string): string
   configKey(c: ContainerConfig | undefined): string
   renamedTo(c: ContainerConfig, observedSocksHost: string, relays: Relay[]): Relay | undefined
 }
@@ -496,6 +497,7 @@ declare var fmt: {
   nameList(names: string[], gone?: number): string
   frontClock(): { see(front: boolean, now: number): void, settled(now: number): boolean }
   pressHeld(kind: string, p: { trusted: boolean, detail: number, repeat: boolean, settled: boolean, checked?: boolean, came?: boolean }): boolean
+  toldOf(told: { text: string, at: string }, c: ContainerView | undefined): string
   bounced(detail: number, openedAt: number, now: number): boolean
   BOUNCE_MS: number
   ALL_MULLVAD_DOWN: string
@@ -674,7 +676,8 @@ interface ProviderPickerOptions {
   tabId?: number
   /** The last snapshot. Read again at every drawing */
   snapshot(): StateSnapshot
-  loadRelays(): Promise<{ relays?: Relay[] }>
+  /** noList: what to show instead of the picker's own sentence when the list did not come */
+  loadRelays(): Promise<{ relays?: Relay[], noList?: string }>
   send(msg: object): Promise<any>
   /** Resolves once snapshot() answers with a newer one */
   refresh(): Promise<unknown>
@@ -683,8 +686,8 @@ interface ProviderPickerOptions {
   head(title: string, now: string): void
   /** A line for a screen reader, written only when it changes */
   say(text: string): void
-  /** An exit was assigned */
-  done(): void
+  /** An exit was assigned, with what the background has to say of it */
+  done(note?: string): void
   close(): void
   /** A place on the Settings page, as openSettings takes it */
   toSettings(at: string): void

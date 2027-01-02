@@ -361,6 +361,7 @@
     asked: { gone: false, name: '', host: '' },
     // a closed container has no row, so its id is kept in of
     failed: { id: '', text: '', of: '', at: '' },
+    told: { id: '', text: '', at: '' },
     askedAt: 0,
     legend: false,
     /** @type {Record<string, boolean>} */
@@ -705,6 +706,9 @@
       if (ui.failed.id === id) {
         out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner danger', text: ui.failed.text }))))
       }
+      if (ui.told.id === id && fmt.toldOf(ui.told, c)) {
+        out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner warn', text: ui.told.text }))))
+      }
       if (held && !locked && ui.allowAsk === id) {
         const w = fmt.allowWords(who)
         out.push(h('tr', { class: 'askrow', dataFor: id }, h('td', { colSpan: 5 }, h('div', { class: 'banner warn', role: 'group', ariaLabel: w.group },
@@ -833,14 +837,16 @@
       say: (text) => {
         if ($('picker-said').textContent !== text) $('picker-said').textContent = text
       },
-      done: () => {
+      done: (note) => {
         if (ui.failed.id === cookieStoreId) clearFailed()
+        ui.told = { id: cookieStoreId, text: note || '', at: '' }
         dialog.close()
         refresh().then(() => {
           const now = containerOf(cookieStoreId)
           const who = ident ? ident.name : contextName(cookieStoreId)
           if (setOn(cookieStoreId) === before) return
-          if (fmt.closingOf(now) === 'closing') sayTable(fmt.closingSaid(who, /** @type {ContainerView} */ (now), statusOf(cookieStoreId, now).short))
+          if (fmt.closingOf(now) === 'closing') sayTable([fmt.closingSaid(who, /** @type {ContainerView} */ (now), statusOf(cookieStoreId, now).short), note].filter(Boolean).join(' '))
+          else if (note) sayTable(note)
           else if (fmt.onDirect(now)) sayTable(fmt.DIRECT.saidOn(who))
           else if (before === 'direct') sayTable(fmt.DIRECT.saidOff(who, now ? fmt.exitName(now) : ''))
           else if (!now) sayTable(fmt.DIRECT.saidNone(who))

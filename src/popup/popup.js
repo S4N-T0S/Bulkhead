@@ -55,6 +55,7 @@
     circ: '',
     busy: false,
     error: '',
+    told: { text: '', at: '' },
     facts: false,
     listFailed: false
   }
@@ -493,6 +494,7 @@
         card),
       ui.stopAsk ? null : note(st, fmt.closingMore(c)),
       ui.stopAsk || !reroute ? null : rerouteNote(reroute),
+      fmt.toldOf(ui.told, c) ? h('div', { class: 'banner warn', text: ui.told.text }) : null,
       errorLine(),
       fixed() ? h('p', { class: 'sub', text: fmt.MADE.line }) : null,
       ui.stopAsk ? stopQuestion(c) : buttons(c, st, locked)
@@ -704,7 +706,7 @@
       webrtcOn: () => hardening ? hardening.webRTC.on === true : undefined,
       head: () => {},
       say,
-      done: () => closePicker(true),
+      done: note => closePicker(true, note),
       close: () => closePicker(false),
       toSettings
     })
@@ -718,8 +720,8 @@
     })
   }
 
-  /** @param {boolean} assigned */
-  async function closePicker (assigned) {
+  /** @param {boolean} assigned @param {string} [note] */
+  async function closePicker (assigned, note) {
     if (!picker) return
     const open = /** @type {HTMLElement | null} */ (picker.el.querySelector('[role="tab"][aria-selected="true"]'))
     const tab = open && open.dataset.k ? open.dataset.k.slice('tab:'.length) : 'mullvad'
@@ -728,12 +730,14 @@
     parts.uncovered()
     say('')
     const land = () => focusOn('change', `prow:${tab}`, 'prow:mullvad')
+    if (assigned) ui.told = { text: note || '', at: '' }
     if (assigned) view.replaceChildren()
     else {
       renderMain()
       land()
     }
     await refresh().catch(() => renderMain())
+    if (note) say(note)
     if (!view.contains(document.activeElement)) land()
   }
 

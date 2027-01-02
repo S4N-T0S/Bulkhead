@@ -1137,6 +1137,15 @@
     return kind !== 'acts' && !p.settled
   }
 
+  // what came with an exit that was set is said until its row next changes
+  /** @param {{ text: string, at: string }} told @param {ContainerView | undefined} c @returns {string} */
+  function toldOf (told, c) {
+    const at = c ? `${c.host} ${c.gate.reason}` : ''
+    if (!c || c.gate.open || (told.at && told.at !== at)) told.text = ''
+    told.at = at
+    return told.text
+  }
+
   /** @param {number} detail @param {number} openedAt @param {number} now @returns {boolean} */
   function bounced (detail, openedAt, now) {
     return detail > 1 || (detail > 0 && now - openedAt < BOUNCE_MS)
@@ -1561,7 +1570,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { DIRECT, CLOSING, closeWords, tellsFirst, closingOf, closingWords, closingSaid, closingMore, canRetry, noExitName, directAllowWords, onDirect, briefly, mayDirect, wordFor, asksDirect, mayPress, plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { DIRECT, CLOSING, closeWords, tellsFirst, closingOf, closingWords, closingSaid, closingMore, canRetry, noExitName, directAllowWords, onDirect, briefly, mayDirect, wordFor, asksDirect, mayPress, plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, toldOf, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

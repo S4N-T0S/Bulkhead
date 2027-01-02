@@ -497,3 +497,30 @@ test('"used by" leaves out the word for Force direct by itself, whatever comes w
   }
   assert.deepEqual([...assignedElsewhere(containers)], [['custom:direct', ['b']], ['direct-wg-001', ['c']], ['custom:abc', ['d']]])
 })
+
+const { socksAddress } = require('../../src/relays.js')
+const SOCKS = 'se-got-wg-socks5-001.relays.mullvad.net'
+const socksEntry = (over = {}) => ({ online: true, hostname: SOCKS, ipv4_address: '10.124.0.20', ipv6_address: 'fd00:aaaa::14', location: { city: 'Gothenburg', code: 'se-got' }, port: 1080, weight: 100, ...over })
+const socksOther = { ...socksEntry(), hostname: 'se-got-wg-socks5-002.relays.mullvad.net', ipv4_address: '10.124.0.49' }
+
+test('socksAddress gives the one address the list has for a server', () => {
+  assert.equal(socksAddress([socksOther, socksEntry()], SOCKS), '10.124.0.20')
+  assert.equal(socksAddress([socksOther, socksEntry()], socksOther.hostname), '10.124.0.49')
+  assert.equal(socksAddress([null, 7, 'x', [], {}, socksEntry()], SOCKS), '10.124.0.20')
+})
+
+test('socksAddress gives nothing for a name that is missing or there twice', () => {
+  for (const list of [[], [socksOther], [socksEntry(), socksEntry()], [socksEntry(), socksEntry({ ipv4_address: '10.124.0.21' })], [socksEntry(), socksEntry({ ipv4_address: null })], [socksEntry({ hostname: SOCKS.toUpperCase() })], [socksEntry({ hostname: [SOCKS] })], [socksEntry({ hostname: `${SOCKS}.` })]]) {
+    assert.equal(socksAddress(list, SOCKS), '', JSON.stringify(list))
+  }
+  for (const json of [undefined, null, {}, 'x', 7, { [SOCKS]: '10.124.0.20' }, { length: 1, 0: socksEntry() }]) assert.equal(socksAddress(json, SOCKS), '', JSON.stringify(json))
+})
+
+test('socksAddress gives nothing for an address that is not a plain one of a server in the tunnel', () => {
+  for (const ip of [
+    '010.124.0.20', '10.124.00.20', '10.124.0.020', '10.0124.0.20', // zeros some parsers read as octal
+    ' 10.124.0.20', '10.124.0.20 ', '10.124.0.20\n', '10.124.0.20:1080', '10.124.0', '10.124.0.20.1', '0x0a.124.0.20',
+    '10.63.0.1', '10.128.0.1', '192.168.1.10', '8.8.8.8', '127.0.0.1', '10.124.0.256', 'fd00:aaaa::14', '', null, undefined, 175898644, ['10.124.0.20'],
+    '10.64.0.1' // the app's own server, whichever that is
+  ]) assert.equal(socksAddress([socksEntry({ ipv4_address: ip })], SOCKS), '', JSON.stringify(ip))
+})

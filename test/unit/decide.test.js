@@ -2532,3 +2532,69 @@ test('the gate and the pages say that a row waits ahead of its exit\'s own state
     }
   }
 })
+
+const MULLVAD_LISTS = ['https://api.mullvad.net/www/relays/all/', 'https://api.mullvad.net/network/v1-beta1/socks-proxies']
+const listReq = (/** @type {string} */ url, over = {}) => lookReq({ url: `${url}#bkh_probe=${TOKEN}`, ...over })
+
+test('a look may ask for Mullvad\'s two lists, once, bare and as a fetch of this page', () => {
+  for (const url of MULLVAD_LISTS) {
+    for (const containers of [{}, { 'firefox-container-1': UP }, { 'firefox-container-1': DOWN }]) {
+      for (const strict of [true, false]) {
+        const s = st({ strict, containers, issued: looking({ url }) })
+        assert.equal(ownLook(s, listReq(url)), true)
+        assert.deepEqual(decide(s, listReq(url)), { verdict: 'allow', reason: R.LOOK })
+        assert.deepEqual(decide({ ...s, ready: false }, listReq(url)), { verdict: 'block', reason: R.NOT_READY })
+        assert.deepEqual(decide({ ...s, issued: looking({ url, used: true }) }, listReq(url)), { verdict: 'block', reason: R.REROUTED })
+        for (const proxyInfo of [FOREIGN, ROUTE, NOWHERE, { type: 'direct' }, { type: 'socks', host: '127.0.0.1', port: 9, proxyDNS: true }]) {
+          assert.deepEqual(decide(s, listReq(url, { proxyInfo })), { verdict: 'block', reason: R.REROUTED }, JSON.stringify(proxyInfo))
+        }
+        for (const type of ['speculative', 'main_frame', 'sub_frame', 'image', 'websocket', 'beacon', 'other', undefined]) {
+          assert.equal(ownLook(s, listReq(url, { type })), false, String(type))
+          assert.equal(verdict(s, listReq(url, { type })), 'block', String(type))
+        }
+        for (const [name, who] of Object.entries(NOT_OURS)) {
+          assert.equal(ownLook(s, listReq(url, who)), false, name)
+          assert.deepEqual(decide(s, listReq(url, who)), { verdict: 'block', reason: R.REROUTED }, name)
+        }
+      }
+    }
+    for (const kind of ['check', undefined, 'LOOK']) assert.equal(ownLook(st({ containers: {}, issued: looking({ url, kind }) }), listReq(url)), false, String(kind))
+  }
+})
+
+test('the set of addresses a look may leave this computer for holds Mullvad\'s two lists and no third', (t) => {
+  const has = t.mock.method(Set.prototype, 'has')
+  for (const url of MULLVAD_LISTS) ownLook(st({ containers: {}, issued: looking({ url }) }), listReq(url))
+  const sets = new Set(has.mock.calls.filter(c => MULLVAD_LISTS.includes(c.arguments[0])).map(c => c.this))
+  has.mock.restore()
+  assert.deepEqual([...sets].map(s => [...s]), [MULLVAD_LISTS])
+})
+
+test('a look for any other address outside this computer gets no way out, whatever it was issued for', () => {
+  const [list, socks] = MULLVAD_LISTS
+  for (const url of [list.slice(0, -1), `${list}x`, `${list}?`, `${list}?a=1`, list.replace('https:', 'http:'), list.replace('.net', '.net:443'), list.replace('.net', '.net:8443'), list.replace('api.', ''), list.replace('api.', 'api.evil.'), list.replace('.net', '.net.evil.test'), list.replace('https://', 'https://a@'), list.toUpperCase(), ` ${list}`, `${socks}/`, `${socks}?x`, socks.replace('v1-beta1', 'v1'), 'https://api.mullvad.net/', 'https://am.i.mullvad.net/json', 'https://example.com/']) {
+    const s = st({ containers: {}, issued: looking({ url }) })
+    assert.equal(ownLook(s, listReq(url)), false, url)
+    assert.equal(verdict(s, listReq(url)), 'block', url)
+  }
+  // a token for the one list is none for the other
+  for (const [a, b] of [[list, socks], [socks, list]]) assert.equal(ownLook(st({ containers: {}, issued: looking({ url: a }) }), listReq(b)), false)
+  assert.equal(ownLook(st({ containers: {}, issued: looking({ url: list }) }), listReq(list, { url: list })), false)
+})
+
+test('a look for Mullvad\'s lists never goes past an exit of No container, and the one for a port still does', () => {
+  const id = 'firefox-default'
+  for (const url of MULLVAD_LISTS) {
+    for (const over of [
+      ...[UP, DOWN, UNKNOWN, MISROUTED, TAKEN, { ...UP, ip: '' }, {}, { provider: 'direct', ip: '', port: 0, host: 'direct' }].map(c => ({ containers: { [id]: c } })),
+      { containers: {}, removed: new Set([id]) },
+      { containers: {}, toClose: new Map([[id, { word: 'closing' }]]) },
+      { containers: {}, toClose: new Map([[id, { word: 'close-failed' }]]) }
+    ]) {
+      const s = st({ ...over, issued: looking({ url }) })
+      assert.equal(ownLook(s, listReq(url)), false, JSON.stringify(over))
+      assert.deepEqual(decide(s, listReq(url)), { verdict: 'block', reason: R.REROUTED })
+      assert.equal(ownLook({ ...s, issued: looking() }, lookReq()), true)
+    }
+  }
+})

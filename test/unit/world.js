@@ -75,8 +75,16 @@ function world (storage = {}, windows = [], rig, clocked = false) {
       void req
       return /** @type {any} */ ({ status: 200, body: '{}' })
     },
-    /** @type {{ url: string, via: string, gate: string }[]} */
+    /** @type {{ url: string, via: string, gate: string, bare: boolean }[]} */
     fetches: [],
+    // what browser.proxy.settings.get answers, and the proxy Firefox or an
+    // earlier extension has on a request that the router leaves to it
+    /** @type {any} */
+    proxySetting: null,
+    /** @type {any} */
+    ownProxy: null,
+    // what Firefox labels Bulkhead's own requests with
+    ownStore: 'firefox-default',
     opened: 0,
     isolated: false,
     // the tabs Bulkhead opened, and how each was reloaded
@@ -163,7 +171,10 @@ function world (storage = {}, windows = [], rig, clocked = false) {
       onChanged: ev('storage')
     },
     privacy: { websites: { firstPartyIsolate: { get: async () => ({ value: w.isolated }) } }, network: { webRTCIPHandlingPolicy: webrtc, networkPredictionEnabled: prediction, httpsOnlyMode: { get: async () => ({ value: w.httpsOnly, levelOfControl: 'not_controllable' }) } } },
-    proxy: { onRequest: ev('proxy') },
+    proxy: { onRequest: ev('proxy'), settings: { get: async () => {
+      if (!w.proxySetting) throw new Error('no answer')
+      return JSON.parse(JSON.stringify(w.proxySetting))
+    } } },
     webRequest: { onBeforeRequest: ev('gate'), onBeforeSendHeaders: ev('headers'), onCompleted: ev('completed'), onErrorOccurred: ev('error'), onResponseStarted: ev('response') },
     tabs: {
       onRemoved: ev('tabRemoved'),
@@ -284,11 +295,11 @@ function world (storage = {}, windows = [], rig, clocked = false) {
     if (reload === 'forced' && verdict && verdict.cancel && via && via.host === 'bulkhead.invalid') tab.forced++
   }
   ctx.fetch = async (/** @type {string} */ url, /** @type {{ redirect?: string }} */ init = {}) => {
-    const d = { requestId: String(++rid), url: String(url), method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: 0, parentFrameId: -1, originUrl: SELF, documentUrl: SELF, cookieStoreId: 'firefox-default', incognito: false, timeStamp: now, frameAncestors: [] }
+    const d = { requestId: String(++rid), url: String(url), method: 'GET', type: 'xmlhttprequest', tabId: -1, frameId: 0, parentFrameId: -1, originUrl: SELF, documentUrl: SELF, cookieStoreId: w.ownStore, incognito: w.ownStore === 'firefox-private', timeStamp: now, frameAncestors: [] }
     const a = await routed(d)
     const info = Array.isArray(a) ? a[0] : a
-    const via = info && info.type !== 'direct' ? { type: info.type, host: info.host, port: info.port, proxyDNS: info.proxyDNS, failoverTimeout: info.failoverTimeout, username: info.username ?? null, connectionIsolationKey: info.connectionIsolationKey ?? null } : null
-    const rec = { url: d.url, via: via ? `${via.host}:${via.port}` : 'none', gate: 'allowed', password: info && info.password, redirect: init.redirect }
+    const via = info && info.type !== 'direct' ? { type: info.type, host: info.host, port: info.port, proxyDNS: info.proxyDNS, failoverTimeout: info.failoverTimeout, username: info.username ?? null, connectionIsolationKey: info.connectionIsolationKey ?? null } : info && w.ownProxy ? { ...w.ownProxy } : null
+    const rec = { url: d.url, via: via ? `${via.host}:${via.port}` : 'none', gate: 'allowed', bare: a === null, password: info && info.password, redirect: init.redirect }
     w.fetches.push(rec)
     const verdict = listeners.gate[0]({ ...d, proxyInfo: via })
     /** @param {string} code @param {string} message @param {string} [name] */

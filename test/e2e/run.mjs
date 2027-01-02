@@ -821,15 +821,18 @@ async function directBench () {
     prefs: [
       '--pref=network.proxy.type=1',
       '--pref=network.proxy.socks=127.0.0.1',
+      // the one port that counts as a proxy that leads nowhere on purpose
       '--pref=network.proxy.socks_port=9',
       '--pref=network.proxy.socks_version=5',
       '--pref=network.proxy.socks_remote_dns=true',
-      `--pref=network.dns.localDomains=${page}`
+      // with no proxy Mullvad's name leads to a closed port here
+      `--pref=network.dns.localDomains=${page},api.mullvad.net`
     ],
     expected: [
       '[test] begin forced=true exit=true',
       '[test] D dead proxy forced=completed/1/0 bare=NS_ERROR_PROXY_CONNECTION_REFUSED/0/0 exit=completed/0/1 stopped=0',
-      '[test] D then an exit before=completed/1/0 ok=true shut=NS_ERROR_ABORT/0/0/closing tabs=1 gone=true open=true after=completed/0/1'
+      '[test] D then an exit before=completed/1/0 ok=true shut=NS_ERROR_ABORT/0/0/closing tabs=1 gone=true open=true after=completed/0/1',
+      '[test] M chosen list=NS_ERROR_ABORT,NS_ERROR_CONNECTION_REFUSED server=NS_ERROR_ABORT,NS_ERROR_CONNECTION_REFUSED set=false said=true timer=NS_ERROR_PROXY_CONNECTION_REFUSED'
     ],
     env: {},
     timeoutMs: 300_000,

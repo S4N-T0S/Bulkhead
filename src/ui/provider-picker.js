@@ -66,7 +66,8 @@
       circ: '',
       // undefined until the list has answered, null when it did not come
       /** @type {Relay[] | null | undefined} */
-      relays: undefined
+      relays: undefined,
+      noList: NO_LIST
     }
 
     /** @returns {ContainerView | undefined} */
@@ -211,7 +212,7 @@
         return
       }
       if (mute) await o.send({ cmd: 'setFlag', name: 'cookieNoteOff', on: true })
-      o.done()
+      o.done(out.note)
     }
 
     async function turnOff () {
@@ -319,7 +320,7 @@
         return { el: panel, focus: null }
       }
       // with every server down the banner above has said what to look at
-      if (pk.relays === null && !down) put(panel, h('div', { class: 'banner danger', text: NO_LIST }))
+      if (pk.relays === null && !down) put(panel, h('div', { class: 'banner danger', text: pk.noList }))
       const list = serverList()
       put(panel, list.el, h('div', { class: 'checkline' },
         h('details', { open: pk.why, ontoggle: (/** @type {Event} */ e) => {
@@ -888,9 +889,10 @@
     /** @param {boolean} opening */
     function loadList (opening) {
       pk.listAsked = true
-      o.loadRelays().then(res => res && Array.isArray(res.relays) ? res.relays : null, () => null).then((relays) => {
+      o.loadRelays().catch(() => null).then((res) => {
         if (closed) return
-        pk.relays = relays
+        pk.relays = res && Array.isArray(res.relays) ? res.relays : null
+        pk.noList = res && typeof res.noList === 'string' && res.noList ? res.noList : NO_LIST
         if (pk.note && pk.note.provider === 'mullvad') pk.note = null
         servers = null
         const waiting = opening && pk.tab === 'mullvad' && !pk.leave && document.activeElement === byKey('tab:mullvad')

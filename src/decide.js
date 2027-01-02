@@ -56,7 +56,8 @@
     // a Firefox setting a container on Tor needs is not in force, see torLock
     TOR_WEBRTC: 'tor-webrtc',
     TOR_PREFETCH: 'tor-prefetch',
-    // asking a port on this computer whether Tor is there
+    // asking a port on this computer whether Tor is there, or Mullvad for one
+    // of its lists past a proxy that leads nowhere
     LOOK: 'look',
     // open on a check that passed and returned no address
     REACHABLE: 'reachable',
@@ -133,13 +134,16 @@
   }
 
   const LOOK_RE = /^http:\/\/127\.0\.0\.1(:\d{1,5})?\/$/
+  const MULLVAD_LISTS = new Set(['https://api.mullvad.net/www/relays/all/', 'https://api.mullvad.net/network/v1-beta1/socks-proxies'])
 
   // the gate judges whether the token is spent and whether a proxy is on the request
   /** @param {KillswitchState} state @param {GateRequest} req @returns {boolean} */
   function ownLook (state, req) {
     const live = issuedFor(state.issued, req.url)
-    return live !== null && live.entry.kind === 'look' && live.exact && ours(state, req)
-      && LOOK_RE.test(live.entry.url) && isLoopbackUrl(req.url)
+    if (live === null || live.entry.kind !== 'look' || !live.exact || !ours(state, req)) return false
+    // these leave the computer, so never past an exit of No container
+    if (MULLVAD_LISTS.has(live.entry.url)) return req.type === 'xmlhttprequest' && !configOf(state, 'firefox-default') && !waitsForClose(state, 'firefox-default')
+    return LOOK_RE.test(live.entry.url) && isLoopbackUrl(req.url)
   }
 
   // Addresses that cannot leave this machine and cannot be redirected

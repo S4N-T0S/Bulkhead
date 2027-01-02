@@ -12350,3 +12350,563 @@ test('a look that breaks off is logged, and a tick during its wait starts no sec
   await w.advance(200)
   assert.deepStrictEqual([count.asked, sentBy(w)], [2, STOPPED])
 })
+
+const SOCKS_LIST_URL = 'https://api.mullvad.net/network/v1-beta1/socks-proxies'
+const SOCKS_LIST = [
+  { online: true, hostname: 'se-got-wg-socks5-001.relays.mullvad.net', ipv4_address: '10.124.0.20', port: 1080, weight: 100 },
+  { online: true, hostname: 'se-got-wg-socks5-002.relays.mullvad.net', ipv4_address: '10.124.0.49', port: 1080, weight: 100 }
+]
+/** @param {string} [socks] @param {object} [value] @param {string} [levelOfControl] */
+const setTo = (socks = '127.0.0.1:9', value = {}, levelOfControl = 'controllable_by_this_extension') => ({ levelOfControl, value: { proxyType: 'manual', proxyDNS: true, socksVersion: 5, http: '', ssl: '', passthrough: '', autoConfigUrl: '', ...value, socks } })
+const socksAt = (port = 9, host = '127.0.0.1') => ({ type: 'socks', host, port, proxyDNS: true, username: '', connectionIsolationKey: '' })
+const NO_LOOKUP = 'Could not look up se-got-wg-socks5-001.relays.mullvad.net.'
+const APP_ADVICE = `${NO_LOOKUP} Check the Mullvad app is connected. These names only exist inside the tunnel.`
+
+// A Firefox whose own proxy leads nowhere, and a Mullvad that answers whoever
+// gets past it. asked() is each request to Mullvad's two lists and how it went.
+/** @param {Record<string, unknown>} [storage] @param {{ list?: any, socks?: any }} [answers] @returns {any} */
+function deadEnd (storage = {}, answers = {}) {
+  const w = world(storage)
+  w.proxySetting = setTo()
+  w.ownProxy = socksAt()
+  w.ctx.browser.dns.resolve = async () => {
+    throw new Error('NS_ERROR_UNKNOWN_PROXY_HOST')
+  }
+  w.answer = (/** @type {{ url: string, via: string }} */ req) => {
+    if (/^(127\.0\.0\.1|localhost):/.test(req.via)) return { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' }
+    const url = req.url.split('#')[0]
+    if (url === LIST_URL) return answers.list || { status: 200, body: API_LIST }
+    if (url === SOCKS_LIST_URL) return answers.socks || { status: 200, body: JSON.stringify(SOCKS_LIST) }
+    return url === NOTES_URL ? { status: 200, body: API_NOTES } : named(req)
+  }
+  w.tokens = []
+  const issue = w.ctx.issueCheck
+  w.ctx.issueCheck = (/** @type {any} */ what) => {
+    if (what.kind !== 'check') w.tokens.push(what.url)
+    return issue(what)
+  }
+  w.asked = () => w.fetches.filter((/** @type {any} */ f) => f.url.startsWith('https://api.mullvad.net/')).map((/** @type {any} */ f) => {
+    const how = f.bare ? (f.gate === 'allowed' ? 'no proxy' : 'no proxy, stopped') : f.gate === 'allowed' ? f.via : `${f.via}, stopped`
+    return `${f.url.startsWith(LIST_URL) ? 'list' : 'socks'}: ${how}`
+  })
+  w.pick = (id = ID) => w.message({ cmd: 'assign', cookieStoreId: id, host: 'se-got-wg-001' })
+  w.left = () => w.eval('[[...state.issued.values()].filter(e => e.kind !== "check").length, trials.size]').join()
+  return w
+}
+const TRIED = '127.0.0.1:9, stopped'
+const AROUND = [`list: ${TRIED}`, 'list: no proxy', `socks: ${TRIED}`, 'socks: no proxy']
+
+test('behind a proxy that leads nowhere on purpose a fresh profile gets the list, and a server is set by its address', LIMIT, async () => {
+  const w = deadEnd()
+  await w.advance(50)
+  /** @type {any[]} */
+  const inits = []
+  const fetch = w.ctx.fetch
+  w.ctx.fetch = (/** @type {string} */ url, /** @type {object} */ init) => {
+    inits.push([url, init])
+    return fetch(url, init)
+  }
+  /** @type {number[]} */
+  const waits = []
+  w.ctx.AbortSignal = { timeout: (/** @type {number} */ ms) => {
+    waits.push(ms)
+    return undefined
+  } }
+  assert.equal((await w.message({ cmd: 'getRelays' })).relays.length, 1)
+  assert.deepEqual(w.asked(), AROUND.slice(0, 2))
+  const out = await w.pick()
+  assert.equal(out.ok, true)
+  assert.equal(out.note, 'This exit stays blocked until its check passes, which needs the Mullvad app connected.')
+  assert.deepEqual(w.asked(), AROUND)
+  assert.deepEqual(w.tokens, [LIST_URL, SOCKS_LIST_URL])
+  const own = inits.filter(([url]) => url.startsWith('https://api.mullvad.net/'))
+  for (const [url, init] of own) assert.deepEqual([init.redirect, init.credentials, init.cache, init.referrer, init.method], ['error', 'omit', 'no-store', 'no-referrer', undefined], url)
+  assert.deepEqual(waits.slice(0, 4), [2000, 8000, 2000, 8000])
+  const c = w.store.containers[ID]
+  assert.deepEqual([c.provider, c.ip, c.port, c.host, c.socksHost], ['mullvad', '10.124.0.20', 1080, 'se-got-wg-001', 'se-got-wg-socks5-001'])
+  assert.equal(JSON.stringify(w.store).includes('10.124.0.49'), false, 'the SOCKS list is not kept')
+  assert.equal(w.left(), '0,0')
+  await w.advance(40_000)
+  assert.deepEqual(w.asked(), AROUND)
+})
+
+test('a server set that way is blocked until its own check has passed', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  const up = w.answer
+  w.answer = (/** @type {{ url: string, via: string }} */ req) => req.via.startsWith('10.') ? { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' } : up(req)
+  assert.equal((await w.pick()).ok, true)
+  await w.advance(10_000)
+  const sent = async () => {
+    const d = w.request()
+    const a = await w.route(d)
+    return [a && a[0] && a[0].host, Boolean(w.gate({ ...d, proxyInfo: w.via(a) }).cancel)]
+  }
+  assert.deepEqual(await sent(), ['10.124.0.20', true])
+  w.answer = up
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(10_000)
+  assert.deepEqual(await sent(), ['10.124.0.20', false])
+})
+
+test('a lookup that Firefox answers, or that fails with no such proxy set, goes as it did before', LIMIT, async () => {
+  const none = setTo('', { proxyType: 'none' })
+  for (const [label, setting, resolve, doh, error] of /** @type {[string, any, any, boolean, string][]} */ ([
+    ['no proxy', none, ['10.124.0.20'], false, ''],
+    ['no proxy, the app not connected', none, null, false, APP_ADVICE],
+    ['a working proxy without Proxy DNS', setTo('127.0.0.1:1080', { proxyDNS: false }), ['10.124.0.20'], false, ''],
+    ['the same at port 9', setTo('127.0.0.1:9', { proxyDNS: false }), null, false, APP_ADVICE],
+    ['an HTTP proxy', setTo('', { http: '127.0.0.1:9', ssl: '127.0.0.1:9' }), null, false, APP_ADVICE],
+    ['a PAC file', setTo('', { proxyType: 'autoConfig' }), null, false, APP_ADVICE],
+    ['a PAC file, an address left in the field', setTo('127.0.0.1:9', { proxyType: 'autoConfig' }), null, false, APP_ADVICE],
+    ['system settings', setTo('127.0.0.1:9', { proxyType: 'system' }), null, false, APP_ADVICE],
+    ['Firefox does not say', null, null, false, APP_ADVICE],
+    ['strict DNS-over-HTTPS', none, null, true, 'DNS-over-HTTPS is on, and at its strictest setting'],
+    ['an answer from outside the tunnel', none, ['192.168.1.10'], false, 'was answered from outside the tunnel'],
+    ['the same with the dead proxy', setTo(), ['192.168.1.10'], false, 'was answered from outside the tunnel']
+  ])) {
+    const w = deadEnd({ relayCache: listAged(1) })
+    w.proxySetting = setting
+    w.ownProxy = null
+    w.ctx.browser.dns.resolve = async (/** @type {string} */ name) => {
+      if (!name.endsWith('.relays.mullvad.net')) return { addresses: ['192.0.2.1'], isTRR: doh }
+      if (!resolve) throw new Error('NS_ERROR_UNKNOWN_HOST')
+      return { addresses: resolve, isTRR: false }
+    }
+    await w.advance(50)
+    const out = await w.pick()
+    if (error) {
+      assert.equal(out.ok, false, label)
+      assert.ok(out.error.includes(error), `${label}: ${out.error}`)
+      assert.deepEqual(w.store.containers || {}, {}, label)
+    } else assert.deepEqual(out, { ok: true }, label)
+    assert.deepEqual([w.asked(), w.tokens], [[], []], label)
+  }
+})
+
+test('another SOCKS proxy that Firefox hands names to is never gone around, and the message says what stops the lookup', LIMIT, async () => {
+  for (const [label, setting] of /** @type {[string, any][]} */ ([
+    ['port 1080', setTo('127.0.0.1:1080')],
+    ['port 9050', setTo('127.0.0.1:9050')],
+    ['port 90', setTo('127.0.0.1:90')],
+    ['by name', setTo('localhost:9')],
+    ['another host', setTo('192.168.1.10:9')],
+    ['with a space', setTo(' 127.0.0.1:9')]
+  ])) {
+    const w = deadEnd({ relayCache: listAged(1) })
+    w.proxySetting = setting
+    await w.advance(50)
+    const out = await w.pick()
+    assert.equal(out.ok, false, label)
+    assert.equal(out.error, `${NO_LOOKUP} Firefox's own proxy settings send name lookups to the SOCKS proxy at ${setting.value.socks}, so Firefox refuses this one. If that proxy is meant to lead nowhere, set it to 127.0.0.1 port 9. Bulkhead then gets the address from Mullvad with no proxy.`, label)
+    assert.equal(fmt.failed('assign', out, true), out.error, label)
+    assert.deepEqual([w.asked(), w.tokens, w.store.containers || {}], [[], [], {}], label)
+
+    const fresh = deadEnd()
+    fresh.proxySetting = setting
+    await fresh.advance(50)
+    assert.equal((await fresh.message({ cmd: 'getRelays' })).relays, undefined, label)
+    assert.deepEqual([fresh.asked(), fresh.tokens], [['list: 127.0.0.1:9'], []], label)
+  }
+})
+
+test('any other proxy on Bulkhead\'s own request, or none, means that nothing goes past it', LIMIT, async () => {
+  for (const [via, went] of /** @type {[any, string][]} */ ([
+    [socksAt(1080), '127.0.0.1:1080'],
+    [socksAt(9, 'localhost'), 'localhost:9'],
+    [socksAt(9, '127.0.0.2'), '127.0.0.2:9'],
+    [{ ...socksAt(), type: 'http' }, '127.0.0.1:9'],
+    [{ ...socksAt(), type: 'https' }, '127.0.0.1:9'],
+    [{ ...socksAt(), type: 'socks4' }, '127.0.0.1:9'],
+    [null, 'none']
+  ])) {
+    const w = deadEnd()
+    w.ownProxy = via
+    await w.advance(50)
+    await w.message({ cmd: 'getRelays' }).catch(() => null)
+    assert.deepEqual([w.asked(), w.tokens, w.left()], [[`list: ${went}, stopped`, `list: ${went}`], [], '0,0'], JSON.stringify(via))
+  }
+  // an extension registered after Bulkhead, whose answer stands over Bulkhead's
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  w.listeners.proxy.push((/** @type {any} */ d) => d.url.startsWith('https://api.mullvad.net/') ? { type: 'socks', host: '127.0.0.1', port: 7777, proxyDNS: true } : undefined)
+  const out = await w.pick()
+  assert.equal(out.ok, false)
+  assert.deepEqual([w.asked(), w.tokens], [['socks: 127.0.0.1:7777, stopped', 'socks: 127.0.0.1:7777'], []])
+})
+
+test('a proxy that another extension puts on after the trial stops the request', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  w.listeners.proxy.push((/** @type {any} */ d) => d.url.includes('bkh_probe') ? { type: 'socks', host: '127.0.0.1', port: 7777, proxyDNS: true } : undefined)
+  assert.equal((await w.pick()).ok, false)
+  assert.deepEqual([w.asked(), w.left()], [[`socks: ${TRIED}`, 'socks: 127.0.0.1:7777, stopped'], '0,0'])
+})
+
+test('a setting changed before the trial is seen by it', LIMIT, async () => {
+  for (const [via, went] of /** @type {[any, string][]} */ ([[socksAt(1080), '127.0.0.1:1080'], [null, 'none']])) {
+    const w = deadEnd({ relayCache: listAged(1) })
+    await w.advance(50)
+    const get = w.ctx.browser.proxy.settings.get
+    w.ctx.browser.proxy.settings.get = async () => {
+      const said = await get()
+      w.ownProxy = via
+      return said
+    }
+    await w.pick()
+    assert.deepEqual([w.asked(), w.tokens], [[`socks: ${went}, stopped`, `socks: ${went}`], []])
+  }
+})
+
+test('with No container on an exit both lists go through that exit, and with its exit not in force they go nowhere', LIMIT, async () => {
+  const w = deadEnd({ containers: { 'firefox-default': ON_EXIT }, customExits: [EXIT] })
+  await w.advance(50)
+  assert.equal((await w.pick()).ok, true)
+  assert.equal(w.store.containers[ID].ip, '10.124.0.20')
+  const exit = `${ON_EXIT.ip}:1080`
+  assert.deepEqual([w.asked(), w.tokens], [[`list: ${exit}, stopped`, `list: ${exit}`, `socks: ${exit}, stopped`, `socks: ${exit}`], []])
+
+  for (const containers of [{ 'firefox-default': { ...ON_EXIT, check: 'mullvad' } }, { 'firefox-default': { ...ON_EXIT, ip: '' } }, { 'firefox-default': null }]) {
+    const shut = deadEnd({ containers, customExits: [{ ...EXIT, check: 'mullvad' }], relayCache: listAged(1) })
+    shut.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+    await shut.advance(50)
+    assert.equal((await shut.pick()).ok, false)
+    assert.deepEqual(shut.tokens, [], JSON.stringify(containers))
+    assert.ok(shut.asked().every((/** @type {string} */ how) => how.endsWith(', stopped') && !how.includes('no proxy')), shut.asked().join())
+  }
+})
+
+test('an exit given to No container after the token was issued stops the request', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  const issue = w.ctx.issueCheck
+  w.ctx.issueCheck = (/** @type {any} */ what) => {
+    if (what.url === SOCKS_LIST_URL) w.eval(`state.containers['firefox-default'] = ${JSON.stringify(ON_EXIT)}`)
+    return issue(what)
+  }
+  assert.equal((await w.pick()).ok, false)
+  assert.equal(w.asked()[0], `socks: ${TRIED}`)
+  assert.match(w.asked()[1], /^socks: bulkhead\.invalid:\d+, stopped$/)
+  assert.equal(w.asked().length, 2)
+})
+
+test('the daily refresh, Refresh and a failing server never go around the proxy', LIMIT, async () => {
+  for (const relayCache of [listAged(25), listAged(5), undefined]) {
+    const w = deadEnd({ containers: { [ID]: RELAY }, ...(relayCache ? { relayCache } : {}) })
+    await w.advance(40_000)
+    await slowly(w, 26 * HOUR)
+    w.eval(`markHealth('${ID}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)
+    await w.advance(20_000)
+    w.eval(`markHealth('${ID}', 'up', '')`)
+    await w.advance(20_000)
+    await w.message({ cmd: 'settingsOpened' })
+    await w.message({ cmd: 'getRelays', force: true }).catch(() => null)
+    await w.advance(40_000)
+    assert.ok(w.asked().length > 2)
+    assert.deepEqual([...new Set(w.asked())], ['list: 127.0.0.1:9'])
+    assert.deepEqual(w.tokens, [])
+  }
+})
+
+test('a list under a day old is not asked for again, and one that is older is', LIMIT, async () => {
+  for (const [hours, expected] of /** @type {[number, string[]][]} */ ([[23, AROUND.slice(2)], [25, AROUND]])) {
+    const w = deadEnd({ relayCache: listAged(hours) })
+    await w.advance(50)
+    assert.equal((await w.pick()).ok, true)
+    assert.deepEqual(w.asked(), expected, String(hours))
+  }
+})
+
+test('nobody else gets out with the address of a request under way, and the request itself is answered once', LIMIT, async () => {
+  const PAGE = 'https://shop.test/'
+  const callers = {
+    'a page': { tabId: 4, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: 'firefox-default' },
+    'a page in a container on an exit': { tabId: 4, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: OTHER },
+    'a page in a container with no exit': { tabId: 4, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: 'firefox-container-3' },
+    'a frame': { tabId: 4, frameId: 7, parentFrameId: 0, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: 'firefox-container-3' },
+    'a worker': { tabId: -1, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: 'firefox-default' },
+    'a private window': { tabId: 6, originUrl: PAGE, documentUrl: PAGE, cookieStoreId: 'firefox-private', incognito: true },
+    'another extension': { tabId: -1, originUrl: 'moz-extension://77777777-0000-4000-8000-000000000000/_generated_background_page.html', documentUrl: 'moz-extension://77777777-0000-4000-8000-000000000000/_generated_background_page.html', cookieStoreId: 'firefox-default' },
+    'a content script': { tabId: -1, frameId: -1, originUrl: undefined, documentUrl: undefined, cookieStoreId: 'firefox-default' },
+    'the Settings page': { tabId: 1, originUrl: `${BASE}options/options.html`, documentUrl: `${BASE}options/options.html`, cookieStoreId: 'firefox-default' }
+  }
+  for (const [cmd, at] of /** @type {[string, string][]} */ ([['getRelays', LIST_URL], ['assign', SOCKS_LIST_URL]])) {
+    let arrive = () => {}
+    const held = new Promise((resolve) => {
+      arrive = () => resolve({ status: 200, body: at === LIST_URL ? API_LIST : JSON.stringify(SOCKS_LIST) })
+    })
+    const w = deadEnd({ containers: { [OTHER]: ON_EXIT }, ...(cmd === 'assign' ? { relayCache: listAged(1) } : {}) }, { list: held, socks: held })
+    await w.advance(50)
+    const job = cmd === 'assign' ? w.pick() : w.message({ cmd })
+    await w.advance(20)
+    const url = w.fetches.at(-1).url
+    assert.ok(url.startsWith(`${at}#`) && url.length > at.length + 20)
+    const early = `${at}#bkh_probe=${w.eval(`issueCheck({ kind: 'look', url: '${at}' })`)}`
+    for (const [who, over] of Object.entries(callers)) {
+      for (const type of ['xmlhttprequest', 'main_frame', 'image']) {
+        /** @param {string} copied */
+        const answers = async (copied) => {
+          const d = w.request({ url: copied, type, ...over })
+          const a = await w.route(d)
+          assert.notEqual(a, null, `${who} ${type}`)
+          return [JSON.stringify(a), Boolean(w.gate({ ...d, proxyInfo: w.via(a) }).cancel), Boolean(w.gate({ ...d, proxyInfo: socksAt() }).cancel)]
+        }
+        assert.deepEqual((await answers(early)).slice(1), [true, true], `${who} ${type}, before the request has gone`)
+        assert.deepEqual(await answers(url), await answers(at), `${who} ${type}, once it has: as without the token`)
+      }
+    }
+    w.eval('for (const [token, e] of state.issued) if (e.kind === "look" && !e.used) releaseCheck(token)')
+    const SELF = `${BASE}_generated_background_page.html`
+    const mine = { tabId: -1, originUrl: SELF, documentUrl: SELF, cookieStoreId: 'firefox-default' }
+    const again = w.request({ url, type: 'xmlhttprequest', ...mine })
+    await w.route(again)
+    assert.equal(w.gate({ ...again, proxyInfo: null }).cancel, true, 'the same token a second time')
+    assert.ok(nowhere(await w.route(w.request({ url, type: 'speculative', ...mine }))))
+    arrive()
+    assert.ok(await job)
+    const after = w.request({ url, type: 'xmlhttprequest', ...mine })
+    assert.deepEqual({ ...await w.route(after) }, { type: 'direct' }, 'a token is over with its request')
+  }
+})
+
+test('a trial the gate never saw is no sighting of the proxy, so nothing goes past it', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  const fetch = w.ctx.fetch
+  let kept = 0
+  w.ctx.fetch = (/** @type {string} */ url, /** @type {object} */ init) => {
+    if (!w.eval('[...trials.keys()]').includes(url)) return fetch(url, init)
+    kept++
+    return Promise.reject(new Error('NetworkError when attempting to fetch resource.'))
+  }
+  assert.equal((await w.pick()).ok, false)
+  assert.deepEqual([kept, w.asked(), w.tokens, w.left(), w.store.containers || {}], [1, ['socks: 127.0.0.1:9'], [], '0,0', {}])
+})
+
+test('a trial is read and stopped for Bulkhead alone', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  w.eval('trials.set("https://api.mullvad.net/www/relays/all/#abc", null)')
+  const d = w.request({ url: 'https://api.mullvad.net/www/relays/all/#abc', type: 'xmlhttprequest', cookieStoreId: 'firefox-default', originUrl: 'https://shop.test/', documentUrl: 'https://shop.test/' })
+  assert.deepEqual(w.gate({ ...d, proxyInfo: socksAt() }), {})
+  assert.equal(w.eval('trials.get("https://api.mullvad.net/www/relays/all/#abc")'), null)
+  w.eval('trials.clear()')
+})
+
+test('two choices at once: neither leaves a token or a trial behind, and nothing goes out in another way', LIMIT, async () => {
+  const w = deadEnd({ relayCache: listAged(1) })
+  await w.advance(50)
+  const both = await Promise.all([w.pick(ID), w.pick('firefox-container-3')])
+  assert.ok(both.some(out => out.ok))
+  for (const out of both) if (!out.ok) assert.ok(out.error.startsWith(NO_LOOKUP), out.error)
+  for (const how of w.asked()) assert.match(how, /^socks: (no proxy|127\.0\.0\.1:9(, stopped)?|bulkhead\.invalid:\d+, stopped)$/)
+  assert.equal(w.left(), '0,0')
+  if (!both[1].ok) assert.equal((await w.pick('firefox-container-3')).ok, true)
+  assert.deepEqual([w.store.containers[ID].ip, w.store.containers['firefox-container-3'].ip], ['10.124.0.20', '10.124.0.20'])
+})
+
+test('a SOCKS list that is of no use sets nothing, and its token stands in no message', LIMIT, async () => {
+  const [first, second] = SOCKS_LIST
+  const body = (/** @type {unknown} */ list) => ({ status: 200, body: JSON.stringify(list) })
+  for (const [label, socks] of /** @type {[string, any][]} */ ([
+    ['no connection', { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_NET_TIMEOUT' }],
+    ['HTTP 503', { status: 503, body: '' }],
+    ['HTTP 404 with a list', { ...body(SOCKS_LIST), status: 404 }],
+    ['a redirect', { status: 302, location: 'https://example.com/' }],
+    ['not JSON', { status: 200, body: '<!doctype html>' }],
+    ['cut off', { status: 200, body: JSON.stringify(SOCKS_LIST).slice(0, -5) }],
+    ['too large', { status: 200, body: `${JSON.stringify(SOCKS_LIST)}${' '.repeat(2 * 1024 * 1024)}` }],
+    ['no list', body({ servers: SOCKS_LIST })],
+    ['no entry', body([second])],
+    ['the name twice', body([first, first])],
+    ['outside the tunnel', body([{ ...first, ipv4_address: '192.168.1.10' }])],
+    ['leading zeros', body([{ ...first, ipv4_address: '010.124.0.20' }])],
+    ['the app\'s own server', body([{ ...first, ipv4_address: '10.64.0.1' }])]
+  ])) {
+    const w = deadEnd({ relayCache: listAged(1) }, { socks })
+    await w.advance(50)
+    const out = await w.pick()
+    assert.equal(out.ok, false, label)
+    assert.equal(out.error, `${NO_LOOKUP} Firefox's own proxy settings stop the lookup, and Bulkhead could not get the address from Mullvad either. Try again. If it still fails, check that network.trr.mode is 5, or choose another server.`, label)
+    assert.equal(fmt.failed('assign', out, true), out.error, label)
+    assert.deepEqual([w.store.containers || {}, w.left()], [{}, '0,0'], label)
+    await w.advance(1000)
+    assert.ok(![out.error, ...w.logs].some(text => text.includes('bkh_probe')), label)
+  }
+  const list = { status: 503, body: '' }
+  const w = deadEnd({}, { list })
+  await w.advance(50)
+  const out = await w.pick()
+  assert.equal(out.error, `Could not load the server list: ${LIST_URL}: HTTP 503.`)
+  const old = deadEnd({ relayCache: listAged(25) }, { list })
+  await old.advance(50)
+  assert.equal((await old.message({ cmd: 'getRelays' })).relays.length, 1)
+  assert.ok(old.logs.some((/** @type {string} */ l) => l.includes(`${LIST_URL}: HTTP 503`)))
+  for (const text of [...w.logs, ...old.logs]) assert.ok(!text.includes('bkh_probe'), text)
+})
+
+test('while settings cannot be read nothing goes around the proxy', LIMIT, async () => {
+  const w = deadEnd({ containers: 'damaged' })
+  await w.advance(50)
+  await w.message({ cmd: 'getRelays' }).catch(() => null)
+  assert.deepEqual(w.tokens, [])
+  assert.ok(w.asked().every((/** @type {string} */ how) => !how.includes('no proxy')), w.asked().join())
+})
+
+const LIST_BY_PROXY = 'Could not load the Mullvad server list. Firefox\'s own proxy settings send it through a proxy. If that proxy is meant to lead nowhere, make it SOCKS v5 at 127.0.0.1 port 9, with Proxy DNS ticked.'
+const NOT_OURS = ['not_controllable', 'controlled_by_other_extensions']
+/** @param {any} setting @param {any} [via] @param {object} [msg] @param {any} [w] @param {(w: any) => void} [then] @returns {Promise<any>} */
+const askedList = async (setting, via = socksAt(), msg = {}, w = deadEnd(), then = () => {}) => {
+  w.proxySetting = setting
+  w.ownProxy = via
+  await w.advance(50)
+  then(w)
+  const out = await w.message({ cmd: 'getRelays', ...msg }).then((/** @type {any} */ x) => JSON.parse(JSON.stringify(x)), () => 'failed')
+  assert.deepEqual(w.tokens, [])
+  return out
+}
+
+test('a list that does not come behind a manual proxy Bulkhead does not go past is answered with what would help', LIMIT, async () => {
+  const at = '127.0.0.1:1080'
+  const http = { ...socksAt(1080), type: 'http' }
+  for (const [label, setting, via] of /** @type {[string, any, any][]} */ ([
+    ['SOCKS v5', setTo(at), socksAt(1080)],
+    ['SOCKS v5 without Proxy DNS', setTo(at, { proxyDNS: false }), socksAt(1080)],
+    ['SOCKS v4', setTo(at, { socksVersion: 4, proxyDNS: false }), socksAt(1080)],
+    ['port 9 by name', setTo('localhost:9'), socksAt(9, 'localhost')],
+    ['port 9 by name, locked', setTo('localhost:9', {}, NOT_OURS[0]), socksAt(9, 'localhost')],
+    ['port 9 by name, held', setTo('localhost:9', {}, NOT_OURS[1]), socksAt(9, 'localhost')],
+    ['an IPv6 address', setTo('::1:1080'), socksAt(1080)],
+    ['SOCKS v5, a port left in the HTTPS field', setTo(at, { ssl: ':8080' }), socksAt(1080)],
+    ['port 9 without Proxy DNS', setTo('127.0.0.1:9', { proxyDNS: false }), socksAt()],
+    ['port 9 as SOCKS v4', setTo('127.0.0.1:9', { socksVersion: 4 }), { ...socksAt(), type: 'socks4' }],
+    ['port 9 as SOCKS v4, locked', setTo('127.0.0.1:9', { socksVersion: 4 }, NOT_OURS[0]), { ...socksAt(), type: 'socks4' }],
+    ['port 9 without Proxy DNS, locked', setTo('127.0.0.1:9', { proxyDNS: false }, NOT_OURS[0]), socksAt()],
+    ['an HTTP proxy', setTo('', { http: at, ssl: at, proxyDNS: false }), http],
+    ['one for https alone', setTo('', { ssl: at }), http],
+    ['one for https beside port 9', setTo('127.0.0.1:9', { ssl: at }), http],
+    ['the same, locked', setTo('127.0.0.1:9', { ssl: at }, NOT_OURS[0]), http],
+    ['SOCKS v5, locked', setTo(at, {}, NOT_OURS[0]), socksAt(1080)],
+    ['SOCKS v5, held', setTo(at, {}, NOT_OURS[1]), socksAt(1080)]
+  ])) assert.deepEqual(await askedList(setting, via), { noList: LIST_BY_PROXY }, label)
+})
+
+test('port 9 set by a policy or by another extension is gone past like one the user set', LIMIT, async () => {
+  for (const by of NOT_OURS) {
+    for (const more of [{}, { http: '127.0.0.1:1080' }, { ssl: ':8080' }]) {
+      const w = deadEnd()
+      w.proxySetting = setTo('127.0.0.1:9', more, by)
+      await w.advance(50)
+      const list = await w.message({ cmd: 'getRelays' })
+      assert.deepEqual([list.relays?.length, 'noList' in list], [1, false], by)
+      assert.deepEqual(w.asked(), AROUND.slice(0, 2), by)
+      const out = await w.pick()
+      assert.deepEqual([out.ok, out.error], [true, undefined], by)
+      assert.deepEqual([w.asked(), w.tokens, w.left()], [AROUND, [LIST_URL, SOCKS_LIST_URL], '0,0'], by)
+      assert.equal(w.store.containers[ID].ip, '10.124.0.20', by)
+    }
+    assert.equal(await askedList(setTo('127.0.0.1:9', {}, by), socksAt(1080)), 'failed', by)
+  }
+})
+
+test('port 9 set by a policy or by another extension is not gone past where the trial shows another proxy, or none', LIMIT, async () => {
+  for (const by of NOT_OURS) {
+    for (const [via, went] of /** @type {[any, string][]} */ ([[socksAt(1080), '127.0.0.1:1080'], [{ ...socksAt(), type: 'http' }, '127.0.0.1:9'], [null, 'none']])) {
+      const w = deadEnd({ relayCache: listAged(25) })
+      w.proxySetting = setTo('127.0.0.1:9', {}, by)
+      w.ownProxy = via
+      await w.advance(50)
+      const before = w.asked().length
+      await w.message({ cmd: 'getRelays' })
+      await w.pick()
+      const asked = w.asked().slice(before)
+      assert.ok(asked.includes(`list: ${went}, stopped`) && asked.includes(`socks: ${went}, stopped`), asked.join())
+      assert.deepEqual([asked.filter((/** @type {string} */ how) => how.includes('no proxy')), w.tokens, w.left()], [[], [], '0,0'], `${by}, ${went}`)
+    }
+  }
+})
+
+test('a list that does not come fails as before where Bulkhead cannot say that a manual proxy is the reason', LIMIT, async () => {
+  for (const [label, setting] of /** @type {[string, any][]} */ ([
+    ['no proxy', setTo('', { proxyType: 'none' })],
+    ['no proxy, an address left in the field', setTo('127.0.0.1:1080', { proxyType: 'none' })],
+    ['a PAC address', setTo('', { proxyType: 'autoConfig', autoConfigUrl: 'http://127.0.0.1/pac' })],
+    ['a PAC address, a proxy left in the field', setTo('127.0.0.1:1080', { proxyType: 'autoConfig' })],
+    ['system settings', setTo('127.0.0.1:1080', { proxyType: 'system' })],
+    ['found by itself', setTo('127.0.0.1:1080', { proxyType: 'autoDetect' })],
+    ['manual with nothing filled in', setTo('')],
+    ['the setting cannot be read', null],
+    ['an answer with nothing in it', {}],
+    ['an empty value', { levelOfControl: NOT_OURS[0], value: null }],
+    ['a value that is no object', { levelOfControl: NOT_OURS[0], value: 'manual' }],
+    ['addresses that are no text', { levelOfControl: NOT_OURS[0], value: { proxyType: 'manual', proxyDNS: true, socksVersion: 5, socks: 9, http: {}, ssl: true } }]
+  ])) assert.equal(await askedList(setting), 'failed', label)
+  for (const [label, setting] of /** @type {[string, any][]} */ ([
+    ['an HTTP proxy for http alone', setTo('', { http: '127.0.0.1:1080' })],
+    ['the same, locked', setTo('', { http: '127.0.0.1:1080' }, NOT_OURS[0])],
+    ['a port with no host in the SOCKS field', setTo(':1080')],
+    ['in the HTTPS field', setTo('', { ssl: ':8080' })],
+    ['in every field', setTo(':9', { http: ':8080', ssl: ':8080' }, NOT_OURS[0])],
+    ['a host with no port', setTo('127.0.0.1', { ssl: '127.0.0.1' })]
+  ])) assert.equal(await askedList(setting, null, {}, deadEnd({}, { list: { status: 503, body: '' } })), 'failed', label)
+  assert.equal(await askedList(setTo('127.0.0.1:1080'), socksAt(1080), { force: true }), 'failed', 'Refresh')
+  const gone = deadEnd({}, { list: { status: 503, body: '' } })
+  gone.proxySetting = setTo('127.0.0.1:9', { ssl: ':8080' })
+  await gone.advance(50)
+  assert.equal(await gone.message({ cmd: 'getRelays' }).then(() => 'answered', () => 'failed'), 'failed', 'past the proxy, and Mullvad does not answer')
+  assert.deepEqual(gone.asked(), AROUND.slice(0, 2))
+})
+
+test('a stored list is given whatever the setting says', LIMIT, async () => {
+  for (const hours of [1, 30]) {
+    for (const setting of [setTo('127.0.0.1:1080'), setTo('', { http: '127.0.0.1:1080' }), setTo('127.0.0.1:9', {}, NOT_OURS[0]), setTo('', { proxyType: 'none' }), null]) {
+      const w = deadEnd({ relayCache: listAged(hours) })
+      w.proxySetting = setting
+      await w.advance(50)
+      const out = await w.message({ cmd: 'getRelays' })
+      assert.deepEqual([out.relays.length, 'noList' in out], [1, false], `${hours} h, ${JSON.stringify(setting)}`)
+    }
+  }
+})
+
+test('a list that did not go by Firefox\'s own proxy never has that proxy named as the reason', LIMIT, async () => {
+  const own = 'firefox-default'
+  const at = `${ON_EXIT.ip}:1080`
+  const nowhere = /^list: bulkhead\.invalid:\d+, stopped$/
+  const row = { containers: { [own]: ON_EXIT }, customExits: [EXIT] }
+  const unproven = { containers: { [own]: { ...ON_EXIT, check: 'mullvad' } }, customExits: [{ ...EXIT, check: 'mullvad' }] }
+  const refused = { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' }
+  for (const [label, storage, went, answer, then] of /** @type {[string, any, RegExp, any, ((w: any) => void)?][]} */ ([
+    ['an exit that is up, and Mullvad answers with an error', row, new RegExp(`^list: ${at}$`), { status: 503, body: '' }],
+    ['an exit whose proxy is gone', row, new RegExp(`^list: ${at}$`), refused],
+    ['an exit that is down', unproven, new RegExp(`^list: ${at}, stopped$`), refused, w => w.eval(`markHealth('${own}', 'down', 'NS_ERROR_PROXY_CONNECTION_REFUSED')`)],
+    ['an entry nothing can use', { containers: { [own]: { ...ON_EXIT, ip: '' } } }, nowhere, refused],
+    ['blocked', {}, nowhere, refused, w => w.eval(`state.removed.add('${own}')`)],
+    ['waiting for the step before its first exit', {}, nowhere, refused, w => w.eval(`state.toClose.set('${own}', 'closing')`)],
+    ['settings that cannot be read', { containers: 'damaged' }, nowhere, refused]
+  ])) {
+    for (const setting of [setTo('127.0.0.1:1080'), setTo('', { ssl: '127.0.0.1:1080' }), setTo('127.0.0.1:9', {}, NOT_OURS[0])]) {
+      const w = deadEnd(storage, { list: answer })
+      assert.equal(await askedList(setting, socksAt(1080), {}, w, then), 'failed', label)
+      // the trial goes ahead of it behind port 9
+      assert.equal(w.asked().length, setting.value.socks === '127.0.0.1:9' ? 2 : 1, label)
+      assert.match(w.asked().at(-1), went, label)
+    }
+  }
+  for (const id of ['firefox-private', ID]) {
+    const w = deadEnd({ containers: { [id]: ON_EXIT }, customExits: [EXIT] })
+    assert.deepEqual(await askedList(setTo('127.0.0.1:1080'), socksAt(1080), {}, w), { noList: LIST_BY_PROXY }, id)
+    assert.deepEqual(w.asked(), ['list: 127.0.0.1:1080'])
+  }
+})
+
+test('the reason for a missing list is read once the list has failed', LIMIT, async () => {
+  const w = deadEnd()
+  w.proxySetting = setTo('127.0.0.1:1080')
+  w.answer = () => {
+    w.proxySetting = setTo('', { proxyType: 'none' })
+    return { error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' }
+  }
+  await w.advance(50)
+  await assert.rejects(w.message({ cmd: 'getRelays' }))
+})

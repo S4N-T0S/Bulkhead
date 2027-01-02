@@ -201,3 +201,18 @@ test('the first read waits to hear whether every window is always private', LIMI
   assert.deepEqual(await Promise.all(waiting), [EXIT.host, EXIT.host])
   assert.deepEqual([w.eval('toClose.size'), w.helpers, 'toClose' in w.store], [0, [], false])
 })
+
+test('where every window is always private it is the exit of Private windows that the server list goes by', LIMIT, async () => {
+  const manual = { levelOfControl: 'controllable_by_this_extension', value: { proxyType: 'manual', proxyDNS: true, socksVersion: 5, http: '', ssl: '', socks: '127.0.0.1:1080' } }
+  for (const [on, always, named] of /** @type {[string, boolean, boolean][]} */ ([[ROWS[0], true, false], [ROWS[1], true, true], [ROWS[0], false, true], [ROWS[1], false, false]])) {
+    const w = lasting({ containers: { [on]: ON_EXIT } }, { says: () => always })
+    w.ownStore = always ? ROWS[0] : ROWS[1]
+    w.proxySetting = manual
+    w.ownProxy = { type: 'socks', host: '127.0.0.1', port: 1080, proxyDNS: true }
+    w.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+    await w.advance(50)
+    const said = await w.message({ cmd: 'getRelays' }).then((/** @type {any} */ x) => /Firefox's own proxy settings send it/.test(x.noList), () => false)
+    const went = w.fetches.filter((/** @type {any} */ f) => f.url.startsWith('https://api.mullvad.net/')).map((/** @type {any} */ f) => f.via)
+    assert.deepEqual([said, went], [named, [named ? '127.0.0.1:1080' : `${EXIT.host}:1080`]], `${on}, ${always}`)
+  }
+})

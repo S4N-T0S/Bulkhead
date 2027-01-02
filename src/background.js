@@ -51,7 +51,10 @@ const RELAY_SHRINK_WAIT_MS = 7 * 24 * 60 * 60 * 1000
 // an empty socksHost, which the probe reads as "any Mullvad exit is fine".
 const MULLVAD_DIRECT = { host: 'mullvad-direct', ip: '10.64.0.1', port: 1080 }
 const PUBLIC_RELAYS_URL = 'https://api.mullvad.net/www/relays/all/'
+const SOCKS_LIST_URL = 'https://api.mullvad.net/network/v1-beta1/socks-proxies'
 const RELAYS_MAX_BYTES = 2 * 1024 * 1024
+// the discard port, where no proxy listens. One anywhere else may only be off for now
+const DEAD_PROXY = '127.0.0.1:9'
 // no API for the /servers banner, this is the page data the site loads
 const NOTICES_URL = 'https://mullvad.net/en/__data.json'
 const NOTICES_MAX_BYTES = 64 * 1024
@@ -210,6 +213,9 @@ const CHECK_REQUESTS_CAP = 500
 const checkErrors = new Map()
 /** @type {Map<string, (code: string) => void>} */
 const checkErrorWaits = new Map()
+// address of a trial request -> the proxy the gate saw on it, see leadsNowhere
+/** @type {Map<string, RouteInfo | null | undefined>} */
+const trials = new Map()
 // cookieStoreId -> when its checker was last asked
 /** @type {Map<string, number>} */
 const lastAsked = new Map()
@@ -1085,6 +1091,10 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
     } catch (e) {
       log('[bulkhead] closing step threw:', String(e))
     }
+    return { cancel: true }
+  }
+  if (trials.has(d.url) && ours(state, d)) {
+    trials.set(d.url, /** @type {{ proxyInfo?: RouteInfo | null }} */ (d).proxyInfo)
     return { cancel: true }
   }
   const live = issuedFor(state.issued, d.url)
@@ -3071,8 +3081,68 @@ async function fetchJson (url, timeoutMs, maxBytes) {
     redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   })
-  if (!res.ok || !res.body) throw new Error(`${url}: HTTP ${res.status}`)
-  return (await readCapped(res, maxBytes, `${url}: over ${maxBytes} bytes`)).json()
+  // a page shows this, so without a token
+  const asked = url.split('#')[0]
+  if (!res.ok || !res.body) throw new Error(`${asked}: HTTP ${res.status}`)
+  return (await readCapped(res, maxBytes, `${asked}: over ${maxBytes} bytes`)).json()
+}
+
+/** @returns {Promise<Record<string, any> | null>} the manual proxy in Firefox's own settings */
+async function manualProxy () {
+  try {
+    const { value } = await browser.proxy.settings.get({})
+    return value.proxyType === 'manual' ? value : null
+  } catch {
+    return null
+  }
+}
+
+// The SOCKS proxy that Firefox's own settings hand names to. With one set
+// Firefox refuses every dns.resolve.
+/** @returns {Promise<{ at: string, dead: boolean } | null>} dead when it leads nowhere on purpose */
+async function namesProxy () {
+  const p = await manualProxy()
+  return p && p.proxyDNS === true && p.socks ? { at: p.socks, dead: p.socks === DEAD_PROXY } : null
+}
+
+/** @returns {Promise<string>} why the server list did not come, empty when Firefox's own proxy is not known to be the reason */
+async function whyNoList () {
+  // the row our own requests are labelled with, whose exit goes ahead of Firefox's proxy
+  const own = alwaysPrivate ? 'firefox-private' : 'firefox-default'
+  if (!state.ready || configOf(state, own) || waitsForClose(state, own)) return ''
+  const p = await manualProxy()
+  // Firefox ignores a field with no host or no port, and a port left behind reads as ":8080"
+  const [ssl, socks] = [p?.ssl, p?.socks].map(at => typeof at === 'string' && /[^:].*:\d+$/.test(at))
+  if (!p || (!ssl && !socks)) return ''
+  // https goes to ssl first, and is not sent past that one
+  if (!ssl && p.socks === DEAD_PROXY && p.socksVersion === 5 && p.proxyDNS === true) return ''
+  return 'Could not load the Mullvad server list. Firefox\'s own proxy settings send it through a proxy. If that proxy is meant to lead nowhere, make it SOCKS v5 at 127.0.0.1 port 9, with Proxy DNS ticked.'
+}
+
+// The setting can't show a proxy that another extension puts on our requests,
+// so the gate reads it off one that it always stops.
+/** @param {string} url @returns {Promise<boolean>} */
+async function leadsNowhere (url) {
+  const names = await namesProxy()
+  if (!names || !names.dead) return false
+  const trial = `${url}#${randomToken()}`
+  trials.set(trial, null)
+  await fetch(trial, { cache: 'no-store', credentials: 'omit', referrer: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(2000) }).catch(() => null)
+  const via = trials.get(trial)
+  trials.delete(trial)
+  return via != null && via.type === 'socks' && `${via.host}:${via.port}` === DEAD_PROXY
+}
+
+// Only for a user who is choosing a server, never from a timer.
+/** @param {string} url @param {number} timeoutMs @returns {Promise<unknown>} */
+async function askMullvad (url, timeoutMs) {
+  if (!await leadsNowhere(url)) return fetchJson(url, timeoutMs, RELAYS_MAX_BYTES)
+  const token = issueCheck({ kind: 'look', url })
+  try {
+    return await fetchJson(`${url}#${PROBE_MARKER}=${token}`, 8000, RELAYS_MAX_BYTES)
+  } finally {
+    releaseCheck(token)
+  }
 }
 
 /** @param {Response} res @param {number} maxBytes @param {string} tooLong @returns {Promise<Response>} */
@@ -3095,13 +3165,13 @@ async function readCapped (res, maxBytes, tooLong) {
   return new Response(new Blob(chunks))
 }
 
-/** @param {boolean} force @param {boolean} [wait] wait for the status messages too @param {boolean} [own] no page asked for it @returns {Promise<typeof relayMemo>} */
-async function refreshRelays (force, wait = false, own = false) {
+/** @param {boolean} force @param {boolean} [wait] wait for the status messages too @param {boolean} [own] no page asked for it @param {boolean} [choosing] @returns {Promise<typeof relayMemo>} */
+async function refreshRelays (force, wait = false, own = false, choosing = false) {
   if (!force && !listStale()) return relayMemo
 
   let relays
   try {
-    relays = relaylib.adaptPublic(await fetchJson(PUBLIC_RELAYS_URL, 20000, RELAYS_MAX_BYTES))
+    relays = relaylib.adaptPublic(await (choosing ? askMullvad(PUBLIC_RELAYS_URL, 20000) : fetchJson(PUBLIC_RELAYS_URL, 20000, RELAYS_MAX_BYTES)))
     // would flag most assigned servers as retired
     if (relaylib.lostMostActive(relays, relayMemo.relays) && Date.now() - relayMemo.ts < RELAY_SHRINK_WAIT_MS) {
       throw new Error(`relay list: ${relays.length} servers, most of the active ones gone`)
@@ -3311,6 +3381,7 @@ async function assign (cookieStoreId, host, shown, told) {
 
   /** @type {ContainerConfig} */
   let config
+  let note = ''
   if (host === MULLVAD_DIRECT.host) {
     config = {
       provider: 'mullvad',
@@ -3332,7 +3403,7 @@ async function assign (cookieStoreId, host, shown, told) {
   } else {
     let memo
     try {
-      memo = await refreshRelays(false)
+      memo = await refreshRelays(false, false, false, true)
     } catch (e) {
       return { ok: false, error: `Could not load the server list: ${(e instanceof Error ? e.message : String(e)).replace(/\.+$/, '')}.` }
     }
@@ -3350,6 +3421,19 @@ async function assign (cookieStoreId, host, shown, told) {
     try {
       answered = (await browser.dns.resolve(relay.socksName, ['disable_trr', 'bypass_cache'])).addresses || []
     } catch {}
+    const names = answered.length ? null : await namesProxy()
+    if (names) {
+      // the whole list, so Mullvad isn't told which server it is for
+      const ip = names.dead ? relaylib.socksAddress(await askMullvad(SOCKS_LIST_URL, 8000).catch(() => null), relay.socksName) : ''
+      if (!ip) {
+        const why = names.dead
+          ? 'stop the lookup, and Bulkhead could not get the address from Mullvad either. Try again. If it still fails, check that network.trr.mode is 5, or choose another server.'
+          : `send name lookups to the SOCKS proxy at ${providers.clip(names.at, VIA_MAX)}, so Firefox refuses this one. If that proxy is meant to lead nowhere, set it to 127.0.0.1 port 9. Bulkhead then gets the address from Mullvad with no proxy.`
+        return { ok: false, error: `Could not look up ${relay.socksName}. Firefox's own proxy settings ${why}` }
+      }
+      answered = [ip]
+      note = 'This exit stays blocked until its check passes, which needs the Mullvad app connected.'
+    }
     if (!answered.length) {
       // With network.trr.mode at 3 this fails with NS_ERROR_UNKNOWN_HOST
       // whatever flags are passed: strict DoH refuses the native resolver
@@ -3431,7 +3515,7 @@ async function assign (cookieStoreId, host, shown, told) {
   if (!out.ok) return out
   const said = await inForce(out, cookieStoreId)
   readOver(cookieStoreId)
-  return said
+  return said.ok && note ? { ...said, note } : said
 }
 
 // A page asks how things stand as soon as its change is answered, so the
@@ -4727,8 +4811,14 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       await settingsOpened()
       return { ok: true }
     case 'getRelays': {
-      const memo = await refreshRelays(msg.force === true, msg.force === true)
-      return { relays: memo.relays, ts: memo.ts }
+      try {
+        const memo = await refreshRelays(msg.force === true, msg.force === true, false, msg.force !== true)
+        return { relays: memo.relays, ts: memo.ts }
+      } catch (e) {
+        const noList = msg.force === true ? '' : await whyNoList()
+        if (noList) return { noList }
+        throw e
+      }
     }
     case 'assign':
       return assign(msg.cookieStoreId, msg.host, msg.name, msg.told)

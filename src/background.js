@@ -187,6 +187,10 @@ const JUDGE_RETRY_MS = 2000
 const JUDGE_TRIES = 5
 let judgeTries = 0
 let judging = false
+// ids the first of two looks missed, dropped when Firefox reports a new name or colour
+/** @type {Set<string>} */
+const doubted = new Set()
+let doubting = false
 
 // token -> the proxy the gate saw carrying that probe, or null for a request
 // that travelled direct. A probe answers "did this reach the network", and
@@ -2047,6 +2051,7 @@ browser.alarms.onAlarm.addListener((a) => {
   if (a.name !== 'tick') return
   if (removed.size) retitle()
   judgeAgain()
+  lookForced().catch(e => log('[bulkhead] look at the containers failed:', String(e)))
 
   const now = Date.now()
   const today = new Date(now).toDateString()
@@ -2197,6 +2202,7 @@ async function containerName (id) {
 
 browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   const id = contextualIdentity.cookieStoreId
+  doubted.delete(id)
   const seen = seenAs.get(id)
   // tabs from its time on an exit may be another container's
   if (seen && seen.name !== contextualIdentity.name) noteSeen(id, seen.exit ? {} : { name: contextualIdentity.name })
@@ -2307,6 +2313,44 @@ function endRenamed (id, here) {
   if (!r || !r.direct || r.now === hashOf(here.name)) return false
   endDirect(id)
   return true
+}
+
+// a blocked number keeps its choice, since the list may have been wrong at the start
+/** @returns {string[]} */
+function forcedIds () {
+  return Object.keys(kept).filter(id => kept[id].direct && !removed.has(id))
+}
+
+/** @returns {Promise<Map<string, { name?: unknown } | undefined>>} ids on Force direct that Firefox does not list or lists under another name, with what it lists */
+async function notListed () {
+  const list = await listWithin(LOOK_MS)
+  const out = new Map()
+  for (const id of list ? forcedIds() : []) {
+    const here = /** @type {any[]} */ (list).find(i => i && i.cookieStoreId === id)
+    if (!here || hashOf(here.name) !== kept[id].now) out.set(id, here)
+  }
+  return out
+}
+
+// A container reset sends no event. One list can be wrong, so it takes two.
+async function lookForced () {
+  if (doubting || !forcedIds().length) return
+  doubting = true
+  try {
+    doubted.clear()
+    for (const id of (await notListed()).keys()) doubted.add(id)
+    if (doubted.size) {
+      await new Promise(resolve => setTimeout(resolve, RETITLE_MS))
+      for (const [id, here] of await notListed()) {
+        if (!doubted.has(id)) continue
+        // as for a rename, or no press could choose it again
+        if (here && !seenAs.get(id)?.exit) noteSeen(id, { name: here.name })
+        endDirect(id)
+      }
+    }
+  } finally {
+    doubting = false
+  }
 }
 
 /** @param {string} id @param {ContainerConfig} [had] */

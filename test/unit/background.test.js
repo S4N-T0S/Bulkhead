@@ -12056,6 +12056,217 @@ test('a container is known again at a start by the name Firefox has, whatever of
   }
 })
 
+// the 30 s tick and the two looks at Firefox's list it can lead to
+/** @param {any} w @param {number} [ms] */
+const ticks = async (w, ms = 2100) => {
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(ms)
+}
+// what Firefox answers at each look from here on, the last one again and again
+/** @param {any} w @param {...(Record<string, string> | null | 'silent')} answers @returns {{ asked: number }} */
+const looksAt = (w, ...answers) => {
+  const count = { asked: 0 }
+  w.ctx.browser.contextualIdentities.query = async () => {
+    const list = answers[Math.min(count.asked++, answers.length - 1)]
+    if (list === 'silent') return new Promise(() => {})
+    if (!list) throw new Error('Contextual identities are currently disabled')
+    return Object.entries(list).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+  }
+  return count
+}
+const FULL = { ...LISTS, [SIX]: 'Old' }
+const OTHERS = { ...LISTS, [SIX]: 'New' }
+/** @param {any} w */
+const forcedNow = w => [sentBy(w), w.store.containers[SIX], w.store.kept[SIX]]
+
+test('Force direct ends, in storage too, where two looks at Firefox\'s list miss the container it was chosen for', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    for (const [what, first, second] of /** @type {[string, Record<string, string>, Record<string, string>][]} */ ([
+      ['not listed', LISTS, LISTS], ['another name', OTHERS, OTHERS], ['one and then the other', LISTS, OTHERS], ['an empty list', {}, {}]
+    ])) {
+      const w = await session(onForced(direct), listsOld())
+      looksAt(w, first, second)
+      await ticks(w, 1900)
+      assert.deepStrictEqual(forcedNow(w), [IN_FORCE, FORCED, chose(direct)], `${what}, after one look`)
+      await w.advance(200)
+      assert.deepStrictEqual(forcedNow(w), [STOPPED, FORCED, ENDED], what)
+      assert.equal(meets(w, OTHER), EXIT.host, what)
+      // a container of the old name on the number later is not the one
+      for (const next of ['Old', 'New', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${what} ${next}`)
+      looksAt(w, FULL)
+      await ticks(w)
+      assert.deepStrictEqual(sentBy(w), STOPPED, `${what}, listed again`)
+    }
+  }
+})
+
+test('Force direct stays where Firefox lists the container, does not answer, or lists it again at the second look', LIMIT, async () => {
+  for (const [what, ...answers] of /** @type {[string, ...(Record<string, string> | null | 'silent')[]][]} */ ([
+    ['the same name', FULL], ['refused', null], ['no answer', 'silent'],
+    ['a short list, then a full one', LISTS, FULL], ['another name, then its own', OTHERS, FULL],
+    ['a short list, then refused', LISTS, null], ['a short list, then no answer', LISTS, 'silent']
+  ])) {
+    const w = await session(onForced(), listsOld())
+    const before = JSON.stringify(w.store)
+    const count = looksAt(w, ...answers)
+    await ticks(w, 13_000)
+    assert.equal(count.asked, answers.length, what)
+    // each tick starts anew, so one bad look each time is never two
+    looksAt(w, ...answers)
+    await ticks(w, 13_000)
+    assert.deepStrictEqual([sentBy(w), JSON.stringify(w.store)], [IN_FORCE, before], what)
+    // nor is one bad look at the end of a tick and one at the start of the next
+    looksAt(w, ...answers, FULL, LISTS, FULL)
+    await ticks(w, 13_000)
+    await ticks(w, 13_000)
+    assert.deepStrictEqual([sentBy(w), JSON.stringify(w.store)], [IN_FORCE, before], what)
+    // and a look that got nothing does not stop the later ones
+    looksAt(w, OTHERS)
+    await ticks(w)
+    assert.deepStrictEqual(forcedNow(w), [STOPPED, FORCED, ENDED], what)
+  }
+})
+
+test('a renamed default container that is back under its first name with no report is blocked by the next tick until it is chosen again', LIMIT, async () => {
+  /** @type {Record<string, string>} */
+  const list = { [ID]: 'Mine', [OTHER]: 'Work' }
+  const w = await session({ containers: {}, customExits: [EXIT] }, list)
+  assert.deepStrictEqual([await told(w, turnOn('none', 'Mine', ID)), await told(w, turnOn('none', 'Work', OTHER))], [{ ok: true }, { ok: true }])
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w, ID), sentBy(w, OTHER)], [IN_FORCE, IN_FORCE])
+  list[ID] = 'Personal'
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w, ID), sentBy(w, OTHER)], [STOPPED, IN_FORCE])
+  assert.deepStrictEqual([w.store.containers[ID], 'direct' in w.store.kept[ID], w.store.kept[OTHER].direct], [FORCED, false, 'only'])
+  for (const name of ['Personal', 'Mine']) {
+    const reload = await session(w.store, { ...list, [ID]: name }, false)
+    const start = await session(reload.store, { ...list, [ID]: name })
+    const second = await session(start.store, { ...list, [ID]: name })
+    for (const x of [reload, start, second]) assert.deepStrictEqual([sentBy(x, ID), sentBy(x, OTHER)], [STOPPED, IN_FORCE], name)
+    assert.deepStrictEqual([await told(second, turnOn('closed', name, ID)), sentBy(second, ID)], [{ ok: true }, IN_FORCE], name)
+  }
+  // in the same session as well
+  assert.deepStrictEqual([await told(w, turnOn('closed', 'Personal', ID)), sentBy(w, ID)], [{ ok: true }, IN_FORCE])
+  await ticks(w)
+  assert.deepStrictEqual(sentBy(w, ID), IN_FORCE)
+})
+
+test('a report between the two looks decides by itself, and the looks start over', LIMIT, async () => {
+  for (const [event, name] of REPORTS) {
+    const list = listsOld()
+    const w = await session(onForced(), list)
+    list[SIX] = 'New'
+    await ticks(w, 1000)
+    report(w, event, name)
+    assert.deepStrictEqual(sentBy(w), STOPPED, `${event} ${name}`)
+    await w.advance(5000)
+    assert.deepStrictEqual([sentBy(w), 'direct' in w.store.kept[SIX]], [STOPPED, false], `${event} ${name}`)
+    for (const next of ['Old', 'New']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${event} ${name} ${next}`)
+  }
+  // a new colour under its own name, with a list that lacks it before and after
+  const w = await session(onForced(), listsOld())
+  looksAt(w, LISTS)
+  await ticks(w, 1000)
+  report(w, 'identityUpdated', 'Old')
+  await w.advance(5000)
+  assert.deepStrictEqual(forcedNow(w), [IN_FORCE, FORCED, chose()])
+  await ticks(w)
+  assert.deepStrictEqual(forcedNow(w), [STOPPED, FORCED, ENDED])
+})
+
+test('a container first missing at the second look is not ended by that one look', LIMIT, async () => {
+  const seven = 'firefox-container-7'
+  const store = onForced()
+  store.containers[seven] = FORCED
+  store.kept[seven] = chose('only', 'Seven')
+  const w = await session(store, { ...FULL, [seven]: 'Seven' })
+  looksAt(w, { ...LISTS, [seven]: 'Seven' }, LISTS, { ...FULL, [seven]: 'Seven' })
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w), sentBy(w, seven), w.store.kept[seven].direct], [STOPPED, IN_FORCE, 'only'])
+  await ticks(w)
+  assert.deepStrictEqual(sentBy(w, seven), IN_FORCE)
+})
+
+test('two ticks close together make no look count twice', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const count = looksAt(w, LISTS, FULL)
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(1000)
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(900)
+  assert.deepStrictEqual([count.asked, sentBy(w)], [1, IN_FORCE])
+  await w.advance(5000)
+  assert.deepStrictEqual([count.asked, forcedNow(w)], [2, [IN_FORCE, FORCED, chose()]])
+})
+
+test('the look on the tick goes by the record, also where the press for Force direct is not read yet', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session(HAD, list)
+  w.failReads = 0
+  at(w, 'written', () => {
+    w.failReads = 1000
+  })
+  await told(w, turnOn(ON_EXIT.host)).catch(() => null)
+  assert.deepStrictEqual([w.eval(`forcedDirect(state, '${SIX}')`), w.store.kept[SIX].direct], [false, 'only'])
+  list[SIX] = 'New'
+  await ticks(w)
+  w.failReads = 0
+  await w.advance(6000)
+  await w.eval('readBack()')
+  await w.advance(50)
+  assert.deepStrictEqual([sentBy(w), w.store.containers[SIX], 'direct' in w.store.kept[SIX]], [STOPPED, FORCED, false])
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT)
+})
+
+test('a number that was not listed at the start keeps its choice through every tick', LIMIT, async () => {
+  const w = await session(onForced(), { ...LISTS })
+  const count = looksAt(w, LISTS)
+  for (let i = 0; i < 4; i++) await ticks(w, 30_000)
+  assert.deepStrictEqual([forcedNow(w), await laterStarts(w, 'Old')], [[STOPPED, FORCED, chose()], STAYS])
+  // the title of a blocked number asks once a tick
+  assert.equal(count.asked, 4)
+})
+
+test('the block of the look is stored by a later try where storage does not take it', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const mend = failWrites(w, Infinity)
+  looksAt(w, OTHERS)
+  await ticks(w)
+  assert.deepStrictEqual(forcedNow(w), [STOPPED, FORCED, chose()])
+  mend()
+  await w.advance(6000)
+  assert.deepStrictEqual([forcedNow(w), await laterStarts(w, 'Old')], [[STOPPED, FORCED, ENDED], SHUT])
+})
+
+test('the tick asks for no list while nothing is on Force direct, and leaves an exit and a container with none alone', LIMIT, async () => {
+  const seven = 'firefox-container-7'
+  for (const store of [{ containers: {} }, HAD, ALONE, { ...HAD, kept: { [SIX]: ENDED } }, { ...HAD, containers: { ...HAD.containers, [SIX]: TOR } }]) {
+    const w = await session(store, { ...FULL, [seven]: 'Seven' })
+    const before = JSON.stringify(w.store)
+    const count = looksAt(w, OTHERS)
+    const was = [sentBy(w), sentBy(w, OTHER), sentBy(w, seven)]
+    for (let i = 0; i < 3; i++) await ticks(w, 30_000)
+    assert.deepStrictEqual([count.asked, JSON.stringify(w.store), [sentBy(w), sentBy(w, OTHER), sentBy(w, seven)]], [0, before, was], before)
+  }
+  // beside one on Force direct they stay as they are, whatever the list says of them
+  const w = await session(onForced(), { ...FULL, [seven]: 'Seven' })
+  const was = [sentBy(w, OTHER), sentBy(w, seven)]
+  looksAt(w, { [SIX]: 'Old' }, { [SIX]: 'Old', [OTHER]: 'Another', [seven]: 'Another' })
+  for (let i = 0; i < 2; i++) await ticks(w)
+  assert.deepStrictEqual([sentBy(w), sentBy(w, OTHER), sentBy(w, seven)], [IN_FORCE, ...was])
+  looksAt(w, {})
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w), sentBy(w, OTHER), sentBy(w, seven), w.store.containers[OTHER]], [STOPPED, ...was, ON_EXIT])
+})
+
+test('a container that had an exit in this session is not chosen anew under the name the look found', LIMIT, async () => {
+  // only a file changed by hand has such a record beside an exit
+  const w = await session({ ...HAD, kept: { [SIX]: chose() } }, listsOld())
+  looksAt(w, OTHERS)
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w), await told(w, turnOn('closed', 'New')), sentBy(w)], [STOPPED, MADE, STOPPED])
+})
+
 test('the badge of a row whose number was given out twice does not offer to remove its exit, which is refused', LIMIT, async () => {
   for (const [value, says] of /** @type {[any, string][]} */ ([
     [true, 'First-party isolation was on in Firefox, so Bulkhead cannot finish switching. Restart Firefox'],
@@ -12080,4 +12291,62 @@ test('the badge of a row whose number was given out twice does not offer to remo
       assert.deepEqual([out.ok, out.code], twice ? [false, 'made'] : [true, undefined])
     }
   }
+})
+
+test('the look ends every container it missed twice, in the same turn', LIMIT, async () => {
+  const seven = 'firefox-container-7'
+  const eight = 'firefox-container-8'
+  const store = onForced()
+  Object.assign(store.containers, { [seven]: FORCED, [eight]: FORCED })
+  Object.assign(store.kept, { [seven]: chose('only', 'Seven'), [eight]: chose('only', 'Eight') })
+  const w = await session(store, { ...FULL, [seven]: 'Seven', [eight]: 'Eight' })
+  looksAt(w, { ...LISTS, [seven]: 'New', [eight]: 'Eight' })
+  await ticks(w)
+  assert.deepStrictEqual([sentBy(w), sentBy(w, seven), sentBy(w, eight)], [STOPPED, STOPPED, IN_FORCE])
+  assert.deepStrictEqual([SIX, seven, eight].map(id => w.store.kept[id].direct), [undefined, undefined, 'only'])
+})
+
+test('the look goes by the name Firefox has, and not by what the pages show of it', LIMIT, async () => {
+  for (const [name, other] of [['Work', 'Work '], ['Work', 'Wo\u202Erk'], ['Wo\u202Erk', 'Work'], ['Wo\u202Erk', 'Wor\u202Ek']]) {
+    assert.equal(fmt.shown(name).trim(), fmt.shown(other).trim())
+    const w = await session({ ...onForced(), kept: { [SIX]: chose('only', name) } }, { ...LISTS, [SIX]: name })
+    await ticks(w)
+    assert.deepStrictEqual(sentBy(w), IN_FORCE, name)
+    looksAt(w, { ...LISTS, [SIX]: other })
+    await ticks(w)
+    assert.deepStrictEqual([sentBy(w), 'direct' in w.store.kept[SIX]], [STOPPED, false], name)
+  }
+})
+
+test('a look that breaks off does not stop the later ones', LIMIT, async () => {
+  for (const at of [1, 2]) {
+    const w = await session(onForced(), listsOld())
+    let n = 0
+    w.ctx.browser.contextualIdentities.query = async () => {
+      const breaks = ++n === at
+      return [{ cookieStoreId: SIX, get name () {
+        if (breaks) throw new Error('no')
+        return 'New'
+      } }]
+    }
+    await ticks(w)
+    assert.deepStrictEqual([n, sentBy(w)], [at, IN_FORCE])
+    await ticks(w)
+    assert.deepStrictEqual([sentBy(w), 'direct' in w.store.kept[SIX]], [STOPPED, false], String(at))
+  }
+})
+
+test('a look that breaks off is logged, and a tick during its wait starts no second one', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, get name () {
+    throw new Error('no')
+  } }]
+  await ticks(w)
+  assert.equal(w.logs.filter((/** @type {string} */ l) => l.includes('look at the containers failed: Error: no')).length, 1)
+  const count = looksAt(w, OTHERS, OTHERS, FULL)
+  await ticks(w, 1000)
+  await ticks(w, 900)
+  assert.deepStrictEqual([count.asked, sentBy(w)], [1, IN_FORCE])
+  await w.advance(200)
+  assert.deepStrictEqual([count.asked, sentBy(w)], [2, STOPPED])
 })

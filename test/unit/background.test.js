@@ -7068,3 +7068,59 @@ test('"Allow without an exit" is refused and taken alike with "Do not show again
     assert.deepEqual([await next.message(ALLOWED, SETTINGS), meets(next, SIX)], [{ ok: true }, 'direct'])
   }
 })
+
+/** @returns {Record<string, string>} */
+const listsOld = () => ({ ...LISTS, [SIX]: 'Old' })
+
+// where a request of that container goes
+/** @param {any} w @param {string} [id] @returns {string} */
+const fares = (w, id = SIX) => meets(w, id)
+
+// how it fares at two starts of Firefox and one of Bulkhead alone in between, each listing name
+/** @param {any} w @param {string | undefined} name @returns {Promise<string[]>} */
+const laterStarts = async (w, name) => {
+  const first = await restarted(w, name)
+  const reload = await restarted(first, name, false)
+  const second = await restarted(reload, name)
+  return [first, reload, second].map(x => fares(x))
+}
+const SHUT = ['nowhere', 'nowhere', 'nowhere']
+
+// answers come from the page's own realm, so they are copied to be compared
+/** @param {any} w @param {object} msg @returns {Promise<any>} */
+const told = async (w, msg) => ({ ...await w.message(msg, SETTINGS) })
+
+// runs then() during the next write of the assignments, before or after they are stored
+/** @param {any} w @param {boolean} stored @param {() => void} then */
+const inWrite = (w, stored, then) => {
+  const { local } = w.ctx.browser.storage
+  const real = local.set
+  local.set = async (/** @type {Record<string, unknown>} */ items) => {
+    if (!('containers' in items)) return real(items)
+    local.set = real
+    if (!stored) then()
+    await real(items)
+    if (stored) then()
+  }
+}
+/** @param {any} w */
+const damage = async (w) => {
+  await w.set({ containers: 'x' })
+  await w.advance(50)
+  assert.notEqual(w.eval('state.damaged'), '')
+}
+/** @param {any} w @param {string} event @param {string} name @param {string} [id] */
+const report = (w, event, name, id = SIX) => w.fire(event, { contextualIdentity: { cookieStoreId: id, name } })
+
+test('a container made on the number of one with an exit while damaged assignments are being saved stays blocked after a restart', LIMIT, async () => {
+  for (const stored of [false, true]) {
+    const list = listsOld()
+    const w = await session(HAD, list)
+    await damage(w)
+    inWrite(w, stored, () => report(w, 'identityCreated', 'New'))
+    assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), fares(w)], [{ ok: true }, 'nowhere'])
+    await w.advance(50)
+    assert.deepStrictEqual(await laterStarts(w, 'New'), SHUT)
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), [EXIT.host, EXIT.host, EXIT.host])
+  }
+})

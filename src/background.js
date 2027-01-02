@@ -2307,8 +2307,8 @@ function takeEarly (assigned) {
 
 function storeNotes () {
   if (!listTaken) return
-  // while settings are damaged, a reset or a save stores them
-  serialize(async () => state.damaged ? undefined : setNoted({})).catch(() => {
+  // damaged settings are left alone until a reset or a save has written
+  serialize(async () => state.damaged && !mended ? undefined : setNoted({})).catch(() => {
     clearTimeout(madeRetry)
     madeRetry = setTimeout(storeNotes, 5000)
   })

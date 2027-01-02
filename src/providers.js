@@ -49,6 +49,18 @@
     return typeof r.check === 'string' ? r.check : ''
   }
 
+  /** @returns {{ provider: 'direct' }} */
+  function directMark () {
+    return { provider: 'direct' }
+  }
+
+  /** @param {unknown} raw @returns {boolean} */
+  function isDirect (raw) {
+    const r = record(raw)
+    if (!r || Array.isArray(r)) return false
+    return Object.keys(r).join() === 'provider' && r.provider === 'direct'
+  }
+
   // one saved by 1.0.10 has no provider and is a custom exit or a Mullvad server
   /**
    * @param {unknown} raw
@@ -57,6 +69,7 @@
   function readContainer (raw) {
     const r = record(raw)
     if (!r) return undefined
+    if (r.provider === 'direct') return isDirect(r) ? { provider: 'direct', ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' } : undefined
     if (Object.hasOwn(r, 'provider')) return /** @type {any} */ ({ ...r })
     const custom = r.custom === true || (typeof r.host === 'string' && r.host.startsWith('custom:'))
     return /** @type {any} */ ({ ...r, provider: custom ? 'custom' : 'mullvad' })
@@ -151,6 +164,9 @@
     return sha256(Uint8Array.from([...(salt.match(/../g) || []).map(x => parseInt(x, 16)), ...utf8(name)]))
   }
 
+  /** @param {unknown} x @returns {x is 'only' | 'yes'} */
+  const choseDirect = x => x === 'only' || x === 'yes'
+
   // a record that can't be read matches no container, so its number stays blocked
   /** @param {unknown} raw @returns {KeptRecord} */
   function keptRecord (raw) {
@@ -162,6 +178,7 @@
     const out = { ask: strings(r.ask), was: strings(r.was) }
     if (r.now !== undefined) out.now = /** @type {string | null} */ (r.now)
     if (r.bare) out.bare = r.bare
+    else if (choseDirect(r.direct)) out.direct = r.direct
     return out
   }
 
@@ -186,6 +203,8 @@
    */
   function judgeRecord (r, entry, hash) {
     if (entry === undefined) return 'shut'
+    const e = record(entry)
+    if (e && e.provider === 'direct') return choseDirect(r.direct) && !r.bare && typeof hash === 'string' && r.now === hash && !r.ask.includes(hash) ? 'stored' : 'shut'
     if (hash === undefined) return 'stored'
     if (hash === null || r.ask.includes(hash)) return 'shut'
     if (r.now === undefined) return 'stored'
@@ -663,7 +682,7 @@
    * @returns {boolean}
    */
   function asksCookieNote (from, to, noteOff) {
-    if (typeof from !== 'string' || from === '' || typeof to !== 'string' || to === '') return false
+    if (typeof from !== 'string' || from === '' || from === 'direct' || typeof to !== 'string' || to === '') return false
     return from !== to && noteOff !== true
   }
 
@@ -1112,7 +1131,7 @@
     return { record: { hosts }, convict: hosts.length >= PAGE_FAIL_HOSTS }
   }
 
-  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, readContainer, goneMark, isGone, ASKED_KEPT, sha256, readSalt, nameHash, keptRecord, alsoAsked, usedBefore, judgeRecord, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, hiddenNet, asksOnion, movedToHttps, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, asksAgain, lanesOf, createLanes, pageFailures }
+  const api = { CHECKERS, TIMING, CHECKS_FOR, OWN_SCHEMES, directMark, isDirect, readContainer, goneMark, isGone, ASKED_KEPT, sha256, readSalt, nameHash, keptRecord, alsoAsked, usedBefore, judgeRecord, assignments, records, strings, clip, torPorts, storedTorPorts, torConfig, looksLikeTor, createTorLogins, siteOf, alone, pageSite, resolveCheck, offers, checkList, sharedChecks, hostProblem, looksLikeName, asksCookieNote, alsoMatches, torPortOf, torCaption, torPick, openingTab, wantsList, isIp, hiddenNet, asksOnion, movedToHttps, parseCheckUrl, readOwn, checkAddress, readAnswer, keptHealth, polls, floorFor, dueIn, errorProbeDue, timeoutFor, asksAgain, lanesOf, createLanes, pageFailures }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

@@ -76,6 +76,11 @@ footer {
   font-size: 12px;
   font-weight: 600;
 }
+.pstub.direct { border-top-color: var(--bad); }
+.pstub.direct .glyph { color: var(--bad); }
+.exit-card.bare { padding: 0; border: 0; }
+.exit-card.bare .torrows { background: transparent; border-top-left-radius: 0; }
+.directacts .qbtn { margin-left: auto; width: 32px; min-height: 0; padding: 5px 0; font-size: 13px; }
 .exit-wrap { display: flex; flex-direction: column; align-items: flex-start; }
 .exit-wrap .exit-card { align-self: stretch; }
 .exit-wrap .pstub + .exit-card { border-top-left-radius: 0; }
@@ -111,6 +116,9 @@ main > p { margin: 0; }
 /* Firefox caps a popup at 600px, so the footer gives way to the picker, to "Remove exit?" and to a view that would pass it */
 body.picking > main { padding-bottom: 8px; }
 body:is(.picking, .asking, .tight) > footer { display: none; }
+body.picking:has(.factsbox.direct) > footer { display: flex; }
+body.picking:has(.factsbox.direct) > main { padding-bottom: 12px; }
+body.picking .factsbox.direct { padding-top: 10px; }
 
 .backbar button { font-weight: 600; }
 

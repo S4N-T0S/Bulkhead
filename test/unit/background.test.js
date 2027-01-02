@@ -7069,13 +7069,32 @@ test('"Allow without an exit" is refused and taken alike with "Do not show again
   }
 })
 
+const FORCED = { provider: 'direct' }
+const FORCED_CONFIG = { provider: 'direct', ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' }
+const RENAMED = { ok: false, code: 'changed', error: fmt.CHANGED }
+/** @param {'only' | 'yes'} [direct] @param {string} [name] @returns {any} */
+const chose = (direct = 'only', name = 'Old') => ({ ...by({ ask: [], now: name, was: [] }), direct })
+const ENDED = by({ ask: [], now: 'Old', was: [] })
+/** @param {'only' | 'yes'} [direct] @returns {any} */
+const onForced = direct => ({ ...HAD, containers: { [SIX]: FORCED, [OTHER]: ON_EXIT }, kept: { [SIX]: chose(direct) } })
 /** @returns {Record<string, string>} */
 const listsOld = () => ({ ...LISTS, [SIX]: 'Old' })
 
-// where a request of that container goes
+// 'forced' while the container is on Force direct, else what meets() says. A
+// load from cache is one the gate sees and the router was never asked about.
 /** @param {any} w @param {string} [id] @returns {string} */
-const fares = (w, id = SIX) => meets(w, id)
-
+const fares = (w, id = SIX) => {
+  const cached = w.gate({ ...w.request({ cookieStoreId: id, type: 'image' }), proxyInfo: null }).cancel !== true
+  if (w.eval(`forcedDirect(state, '${id}')`)) {
+    assert.ok(cached, 'the gate agrees')
+    return 'forced'
+  }
+  const met = meets(w, id)
+  if (met === 'nowhere') assert.equal(cached, false, 'nor from cache')
+  return met
+}
+/** @param {any} w */
+const forcedStands = w => [fares(w), ...stands(w).slice(1)]
 // how it fares at two starts of Firefox and one of Bulkhead alone in between, each listing name
 /** @param {any} w @param {string | undefined} name @returns {Promise<string[]>} */
 const laterStarts = async (w, name) => {
@@ -7085,10 +7104,1310 @@ const laterStarts = async (w, name) => {
   return [first, reload, second].map(x => fares(x))
 }
 const SHUT = ['nowhere', 'nowhere', 'nowhere']
+const STAYS = ['forced', 'forced', 'forced']
 
 // answers come from the page's own realm, so they are copied to be compared
 /** @param {any} w @param {object} msg @returns {Promise<any>} */
 const told = async (w, msg) => ({ ...await w.message(msg, SETTINGS) })
+
+// the next n writes to storage fail, all of them if n is Infinity
+/** @param {any} w @param {number} n @returns {() => void} */
+const failWrites = (w, n) => {
+  const { local } = w.ctx.browser.storage
+  const real = local.set
+  let left = n
+  local.set = async (/** @type {Record<string, unknown>} */ items) => {
+    if (left-- > 0) throw new Error('storage did not take it')
+    return real(items)
+  }
+  return () => {
+    left = 0
+  }
+}
+
+// stores the choice as one write of entry and record, then reads it back
+/** @param {any} w @param {string} name @param {'only' | 'yes'} [direct] @returns {Promise<unknown>} */
+const choose = (w, name, direct = 'yes') => {
+  w.ctx.choice = { id: SIX, name, direct }
+  return w.eval(`(({ id, name, direct }) => serialize(async () => {
+    const { containers } = await browser.storage.local.get('containers')
+    const record = { ask: [], now: hashOf(name), was: [], direct }
+    called.set(id, record.now)
+    containers[id] = providers.directMark()
+    await setNoted({ containers }, { ...kept, [id]: record })
+    kept[id] = record
+    judged.add(id)
+    reopen(id)
+  }).then(readBack))(choice)`)
+}
+
+test('Force direct is in force at a start only where Firefox lists the container it was chosen for', LIMIT, async () => {
+  for (const direct of /** @type {('only' | 'yes')[]} */ (['only', 'yes'])) {
+    const store = onForced(direct)
+    for (const byFirefox of [true, false]) {
+      const w = await session(store, listsOld(), byFirefox)
+      assert.deepStrictEqual([forcedStands(w), JSON.stringify(w.store)], [['forced', FORCED, store.kept[SIX]], JSON.stringify(store)], direct)
+      assert.deepStrictEqual(await laterStarts(w, 'Old'), STAYS, direct)
+
+      // a list without it says nothing of whose it is, so the choice waits
+      const missing = await session(store, { ...LISTS }, byFirefox)
+      assert.deepStrictEqual(forcedStands(missing), ['nowhere', FORCED, store.kept[SIX]], direct)
+      assert.deepStrictEqual(await laterStarts(missing, undefined), SHUT, direct)
+      assert.deepStrictEqual(await laterStarts(await restarted(missing, undefined), 'Old'), STAYS, direct)
+    }
+  }
+})
+
+test('a container on Force direct that is seen under another name at a start stays blocked, also at a later start with the old name', LIMIT, async () => {
+  for (const byFirefox of [true, false]) {
+    for (const deleted of [false, true]) {
+      const list = { ...LISTS, [SIX]: 'Shopping' }
+      const w = await session(onForced(), list, byFirefox)
+      assert.deepStrictEqual(forcedStands(w), ['nowhere', FORCED, ENDED])
+      if (deleted) {
+        await drop(w, list, SIX, 'Shopping')
+        assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false])
+      }
+      for (const name of ['Old', 'Shopping', undefined]) assert.deepStrictEqual(await laterStarts(w, name), SHUT, `${deleted} ${name}`)
+      // renamed to the old name with Bulkhead off, after a start that saw neither
+      assert.deepStrictEqual(await laterStarts(await restarted(w, undefined), 'Old'), SHUT, String(deleted))
+    }
+  }
+})
+
+test('a start with no list keeps a container on Force direct blocked until the list comes, and then goes by it', LIMIT, async () => {
+  for (const how of /** @type {const} */ (['refuses', 'never answers'])) {
+    for (const [name, fared, direct] of [['Old', 'forced', true], ['New', 'nowhere', false], [undefined, 'nowhere', true]]) {
+      const { w, ff } = await listless({ containers: { [SIX]: FORCED }, kept: { [SIX]: chose() } }, how)
+      assert.deepStrictEqual(forcedStands(w), ['nowhere', FORCED, chose()], how)
+      ff.list = name === undefined ? {} : { [SIX]: String(name) }
+      await w.advance(15_000)
+      assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], [fared, direct], `${how} ${name}`)
+      assert.deepStrictEqual(await laterStarts(w, 'Old'), direct ? STAYS : SHUT, `${how} ${name}`)
+    }
+  }
+})
+
+test('an entry for Force direct that no record vouches for is blocked, at the router, at the gate and for a load from cache', LIMIT, async () => {
+  const salted = { nameSalt: SALT }
+  /** @type {[string, any, any, object][]} */
+  const rows = [
+    ['no record', FORCED, undefined, salted],
+    ['a record without the word', FORCED, ENDED, salted],
+    ['junk for the word', FORCED, { ...ENDED, direct: 'maybe' }, salted],
+    ['a record that cannot be read', FORCED, 'x', salted],
+    ['a record of an allowance', FORCED, { ...chose(), bare: 'yes' }, salted],
+    ['a record of a deleted one', FORCED, { ...chose(), now: null }, salted],
+    ['the salt gone', FORCED, chose(), { nameSalt: undefined }],
+    ['an address beside the word', { ...FORCED, ip: '203.0.113.5', port: 1080 }, chose(), salted],
+    ['another key beside the word', { ...FORCED, gone: false }, chose(), salted]
+  ]
+  for (const [what, entry, record, salt] of rows) {
+    const w = await session({ ...HAD, ...salt, containers: { [SIX]: entry, [OTHER]: ON_EXIT }, ...(record ? { kept: { [SIX]: record } } : {}) }, listsOld())
+    const TYPES = ['main_frame', 'sub_frame', 'image', 'xmlhttprequest', 'websocket', 'beacon', 'speculative']
+    for (const type of TYPES) {
+      const d = w.request({ cookieStoreId: SIX, type })
+      assert.deepStrictEqual([nowhere(await w.route(d)), w.gate({ ...w.request({ cookieStoreId: SIX, type }), proxyInfo: null }).cancel], [true, true], `${what} ${type}`)
+    }
+    assert.deepStrictEqual([fares(w), w.store.containers[SIX], fares(w, OTHER)], ['nowhere', entry, EXIT.host], what)
+    await told(w, { cmd: 'setStrict', on: false })
+    assert.equal(fares(w), 'nowhere', what)
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, what)
+  }
+})
+
+test('Force direct stored for No container or Private windows is an entry nothing can use', LIMIT, async () => {
+  for (const id of ['firefox-default', 'firefox-private', 'firefox-container-1234567890123456']) {
+    const w = await session({ ...HAD, containers: { [id]: FORCED }, kept: { [id]: chose() } }, { ...LISTS, [id]: 'Old' })
+    assert.deepStrictEqual([meets(w, id), w.eval(`state.containers['${id}'].provider`), w.store.containers], ['nowhere', '', { [id]: FORCED }], id)
+    const next = await session(w.store, { ...LISTS, [id]: 'Old' }, false)
+    assert.equal(meets(next, id), 'nowhere', id)
+  }
+})
+
+test('a container made on the number of one on Force direct is blocked in the same turn and for good, whatever its name', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    for (const name of ['New', 'Old', undefined]) {
+      for (const listedAtStart of [true, false]) {
+        const label = `${direct} ${name} ${listedAtStart}`
+        const w = await session(onForced(direct), listedAtStart ? listsOld() : { ...LISTS })
+        w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name } })
+        assert.equal(fares(w), 'nowhere', label)
+        await w.advance(50)
+        assert.deepStrictEqual([forcedStands(w), w.store.madeOn], [['nowhere', FORCED, by({ ask: [name ?? ''], now: 'Old', was: [] })], [SIX]], label)
+        for (const next of ['Old', 'New', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+      }
+    }
+  }
+})
+
+test('a name that fell off the list of those made on the number does not bring Force direct back', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session(onForced(), list)
+  for (const name of ['Old', ...Array.from({ length: 8 }, (_, i) => `New ${i}`)]) await make(w, list, SIX, name)
+  assert.deepStrictEqual([fares(w), w.store.kept[SIX].ask.includes(hashed('Old')), w.store.kept[SIX].ask.length], ['nowhere', false, 8])
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT)
+})
+
+test('what Firefox reports before the first read ends Force direct as it does later', LIMIT, async () => {
+  /** @type {[string, string, string | null | undefined][]} */
+  const events = [
+    ['identityCreated', 'made', 'New'], ['identityCreated', 'made under its name', 'Old'],
+    ['identityUpdated', 'renamed', 'New'], ['identityUpdated', 'a new colour', 'Old'],
+    ['identityRemoved', 'deleted', 'Old'], ['identityRemoved', 'deleted, another name', 'New'],
+    ['identityRemoved', 'deleted, a name that is no text', null]
+  ]
+  for (const [event, what, name] of events) {
+    const w = world(JSON.parse(JSON.stringify(onForced())))
+    const list = event === 'identityRemoved' ? { ...LISTS } : { ...LISTS, [SIX]: String(name) }
+    w.ctx.browser.contextualIdentities.query = async () => Object.entries(list).map(([cookieStoreId, called]) => ({ cookieStoreId, name: called }))
+    w.answer = named
+    w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name } })
+    await w.advance(50)
+    assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], what)
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, what)
+    assert.deepStrictEqual(await laterStarts(await restarted(w, undefined, false), 'Old'), SHUT, what)
+  }
+})
+
+test('a deletion with no name before the first read ends Force direct, so a later start that lists the old name does not open it', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    const w = world(JSON.parse(JSON.stringify(onForced(direct))))
+    w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: ID, name: 'Personal' }]
+    w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX } })
+    assert.equal(meets(w, SIX), 'held')
+    await w.advance(50)
+    assert.deepStrictEqual(forcedStands(w), ['nowhere', FORCED, ENDED], direct)
+    assert.equal(w.eval('removedOn.get("firefox-container-6")'), 'direct')
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, direct)
+  }
+})
+
+test('a container on Force direct that is deleted is blocked in the same turn, its open tabs too, and its number stays blocked', LIMIT, async () => {
+  for (const name of ['Old', 'New', undefined]) {
+    const w = await session(onForced(), listsOld())
+    w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name } })
+    assert.equal(fares(w), 'nowhere', name)
+    await w.advance(50)
+    assert.deepStrictEqual(forcedStands(w), ['nowhere', MARK, { ask: [], now: null, was: [] }], name)
+    for (const next of ['Old', 'New', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${name} ${next}`)
+  }
+})
+
+test('a deletion on a number that is already blocked ends Force direct on it as well', LIMIT, async () => {
+  for (const name of ['Old', 'New', undefined, null]) {
+    const w = await session(onForced(), { ...LISTS })
+    assert.equal(w.store.kept[SIX].direct, 'only')
+    w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name } })
+    await w.advance(50)
+    assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], String(name))
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, String(name))
+  }
+})
+
+test('a deletion, a creation or a rename that storage did not take blocks at once and is stored by a later try', LIMIT, async () => {
+  for (const event of ['identityRemoved', 'identityCreated', 'identityUpdated']) {
+    const w = await session(onForced(), listsOld())
+    const mend = failWrites(w, Infinity)
+    w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: event === 'identityRemoved' ? 'Old' : 'New' } })
+    assert.equal(fares(w), 'nowhere', event)
+    await w.advance(20)
+    // Firefox itself has another list by now
+    assert.deepStrictEqual(await laterStarts(w, event === 'identityRemoved' ? undefined : 'New'), SHUT, event)
+    mend()
+    await w.advance(6000)
+    assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], event)
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, event)
+  }
+})
+
+test('another name on a container on Force direct blocks it in the same turn until the user chooses again', LIMIT, async () => {
+  for (const reloaded of [false, true]) {
+    for (const name of ['New', 'old', '', undefined, null]) {
+      const label = `${reloaded} ${name}`
+      const list = listsOld()
+      let w = await session(onForced(), list)
+      if (reloaded) w = await session(w.store, list, false)
+      w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+      assert.equal(fares(w), 'nowhere', label)
+      await w.advance(50)
+      assert.deepStrictEqual(forcedStands(w), ['nowhere', FORCED, ENDED], label)
+      // named back while Bulkhead runs, or while it is off
+      await rename(w, list, 'Old')
+      assert.equal(fares(w), 'nowhere', label)
+      for (const next of ['Old', 'New', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+    }
+  }
+  const list = listsOld()
+  const w = await session(onForced(), list)
+  await rename(w, list, 'New')
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT)
+  // the way out of it, once Firefox lists it
+  assert.deepStrictEqual([await told(w, changeNew), forcedStands(w)[0]], [{ ok: true }, SPARE.host])
+  assert.deepStrictEqual(await laterStarts(w, 'New'), [SPARE.host, SPARE.host, SPARE.host])
+  const other = await session(onForced(), { ...LISTS, [SIX]: 'New' })
+  assert.deepStrictEqual([await told(other, ALLOWED), ...forcedStands(other)], [{ ok: true }, 'direct', MARK, by({ ask: [], now: 'New', bare: 'yes', was: [] })])
+  assert.deepStrictEqual([...await laterStarts(other, 'New'), ...await laterStarts(other, 'Old')], ['direct', 'direct', 'direct', ...SHUT])
+})
+
+test('a new colour on a container on Force direct changes nothing, and on one made in its place unseen it blocks', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session(onForced(), list)
+  const before = JSON.stringify(w.store)
+  const sets = writes(w)
+  await rename(w, list, 'Old')
+  assert.deepStrictEqual([fares(w), JSON.stringify(w.store), sets], ['forced', before, []])
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), STAYS)
+  // the list has another container on the number, and no event said so
+  list[SIX] = 'Shopping'
+  await w.advance(60_000)
+  w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'Shopping' } })
+  assert.equal(fares(w), 'nowhere')
+  await w.advance(50)
+  for (const next of ['Shopping', 'Old']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, next)
+})
+
+test('a report on a blocked number that was on Force direct ends it, under its own name too', LIMIT, async () => {
+  for (const [name, now] of [['New', hashed('Old')], ['Old', null]]) {
+    const w = await session(onForced(), { ...LISTS })
+    w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+    await w.advance(50)
+    assert.deepStrictEqual(forcedStands(w), ['nowhere', FORCED, { ask: [], now, was: [] }], String(name))
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, String(name))
+  }
+})
+
+test('any report on a container on Force direct before Bulkhead has seen the list ends it', LIMIT, async () => {
+  for (const name of ['Old', 'New']) {
+    for (const how of /** @type {const} */ (['refuses', 'never answers'])) {
+      const { w, ff } = await listless({ containers: { [SIX]: FORCED }, kept: { [SIX]: chose() } }, how)
+      w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name } })
+      ff.list = { [SIX]: name }
+      await w.advance(15_000)
+      assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], `${name} ${how}`)
+      assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, `${name} ${how}`)
+    }
+  }
+})
+
+test('a rename between the choice of Force direct and the read that follows is not followed', LIMIT, async () => {
+  // what is in memory meanwhile is the exit it had, or an entry nothing can use
+  for (const containers of [{ [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, { [OTHER]: ON_EXIT }]) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      const list = listsOld()
+      const w = await session({ ...HAD, containers }, list)
+      at(w, 'written', () => {
+        w.failReads = 99
+      })
+      assert.equal(await choose(w, 'Old', direct), false)
+      assert.notEqual(fares(w), 'forced')
+      await rename(w, list, 'Shopping')
+      assert.equal(fares(w), 'nowhere')
+      w.failReads = 0
+      await w.advance(60_000)
+      await told(w, { cmd: 'setStrict', on: false })
+      assert.deepStrictEqual([fares(w), w.store.containers[SIX], 'direct' in w.store.kept[SIX]], ['nowhere', FORCED, false])
+      for (const next of ['Shopping', 'Old']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, next)
+    }
+  }
+  // with no rename the read puts it in force
+  const w = await session({ ...HAD, containers: { [OTHER]: ON_EXIT } }, listsOld())
+  assert.equal(await choose(w, 'Old', 'only'), true)
+  assert.deepStrictEqual([fares(w), ...await laterStarts(w, 'Old')], ['forced', ...STAYS])
+})
+
+test('a blocked number that was on Force direct keeps its entry in one shape, and holds nothing that comes with an exit', LIMIT, async () => {
+  const alone = { ...HAD, containers: { [SIX]: FORCED }, kept: { [SIX]: chose() } }
+  /** @type {[string, (list: Record<string, string>) => Promise<any>][]} */
+  const paths = [
+    ['not listed at a start', () => session(alone, { ...LISTS })],
+    ['listed under another name at a start', () => session(alone, { ...LISTS, [SIX]: 'New' })],
+    ['made while Bulkhead runs', async (list) => {
+      const w = await session(alone, list)
+      await make(w, list)
+      return w
+    }],
+    ['renamed while Bulkhead runs', async (list) => {
+      const w = await session(alone, list)
+      await rename(w, list, 'New')
+      return w
+    }],
+    ['made before the first read', async (list) => {
+      const w = world(JSON.parse(JSON.stringify(alone)))
+      w.ctx.browser.contextualIdentities.query = async () => Object.entries(list).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+      w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+      await w.advance(50)
+      return w
+    }]
+  ]
+  for (const [what, path] of paths) {
+    const w = await path(listsOld())
+    const held = w.eval('heldExit.get("firefox-container-6")')
+    assert.deepStrictEqual({ ...held, ...FORCED_CONFIG }, { ...held }, what)
+    assert.deepStrictEqual(Object.keys(held).filter(key => !(key in FORCED_CONFIG) && !/^(health|exitIp)/.test(key)), [], what)
+    assert.deepStrictEqual([fares(w), w.eval('Object.keys(state.containers).length'), w.eval('limitsWebRTC(state)'), { ...w.eval('removedHold(state)') }], ['nowhere', 0, false, { any: false, tor: false }], what)
+    await told(w, { cmd: 'setStrict', on: true })
+    assert.deepStrictEqual([w.eval('removedOn.has("firefox-container-6") && removedOn.get("firefox-container-6") !== "direct"'), w.webrtc.value], [false, 'default'], what)
+  }
+  const list = listsOld()
+  const w = await session(alone, list)
+  await drop(w, list, SIX, 'Old')
+  assert.deepStrictEqual([w.eval('removedOn.get("firefox-container-6")'), w.eval('limitsWebRTC(state)')], ['direct', false])
+})
+
+test('what a number had before still counts once it was on Force direct', LIMIT, async () => {
+  for (const [had, on] of /** @type {[any, string][]} */ ([[ON_EXIT, 'exit'], [TOR, 'tor']])) {
+    const list = listsOld()
+    const w = await session({ ...HAD, containers: { [SIX]: had } }, list)
+    await make(w, list)
+    assert.equal(w.eval('removedOn.get("firefox-container-6")'), on)
+    await choose(w, 'New')
+    assert.equal(fares(w), 'forced')
+    await drop(w, list)
+    assert.deepStrictEqual([fares(w), w.eval('removedOn.get("firefox-container-6")')], ['nowhere', on])
+  }
+})
+
+const TO_EXIT = { cmd: 'assign', cookieStoreId: SIX, host: `custom:${SPARE.id}`, name: 'Old' }
+/** @type {[string, any, string, string][]} */
+const WAYS_OFF = [
+  ['an exit', TO_EXIT, SPARE.host, 'nowhere'],
+  ['Tor', { ...TO_EXIT, host: 'tor:tor' }, '127.0.0.1', 'nowhere'],
+  ['no exit', { cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'Old' }, 'direct', 'direct'],
+  ['a reset', { cmd: 'resetAssignments' }, 'direct', 'direct']
+]
+/** @param {string} what @param {'only' | 'yes'} direct */
+const beforeOff = async (what, direct) => {
+  const w = await session(onForced(direct), listsOld())
+  if (what === 'a reset') {
+    await w.set({ containers: 'x' })
+    await w.advance(50)
+    assert.equal(w.eval('state.damaged') !== '', true)
+  }
+  assert.equal(fares(w), 'forced', what)
+  return w
+}
+
+test('each way off Force direct is in force from its write on, also when the read after it fails', LIMIT, async () => {
+  for (const [what, msg, host, meanwhile] of WAYS_OFF) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      for (const failing of [false, true]) {
+        const label = `${what} ${direct} ${failing}`
+        const w = await beforeOff(what, direct)
+        if (failing) {
+          at(w, 'written', () => {
+            w.failReads = 99
+          })
+        }
+        const out = await told(w, msg)
+        assert.deepStrictEqual([out, fares(w)], [{ ok: true }, failing ? meanwhile : host], label)
+        await w.advance(3000)
+        assert.equal(fares(w), failing ? meanwhile : host, label)
+        w.failReads = 0
+        await w.advance(60_000)
+        assert.equal(fares(w), host, label)
+        // a record that was there for Force direct alone goes with it
+        const left = what === 'a reset' || direct === 'only' ? undefined : { ...by({ ask: [], now: 'Old', was: [] }), ...(what === 'no exit' ? { bare: 'yes' } : {}) }
+        assert.deepStrictEqual(forcedStands(w)[2], left, label)
+        assert.deepStrictEqual(await laterStarts(w, 'Old'), [host, host, host], label)
+        // nothing of the choice is left for a container of another name
+        const next = await laterStarts(w, 'New')
+        assert.deepStrictEqual(next, left ? SHUT : [host, host, host], label)
+      }
+    }
+  }
+})
+
+test('a way off Force direct that cannot be stored leaves it as it was', LIMIT, async () => {
+  for (const [what, msg, host] of WAYS_OFF) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      const label = `${what} ${direct}`
+      const w = await beforeOff(what, direct)
+      const before = JSON.stringify(w.store)
+      const mend = failWrites(w, Infinity)
+      const out = await told(w, msg).catch(() => ({ ok: false }))
+      assert.deepStrictEqual([out.ok, fares(w), JSON.stringify(w.store)], [false, 'forced', before], label)
+      mend()
+      await w.advance(6000)
+      assert.deepStrictEqual([fares(w), JSON.stringify(w.store)], ['forced', before], label)
+      if (what !== 'a reset') assert.deepStrictEqual(await laterStarts(w, 'Old'), STAYS, label)
+      assert.deepStrictEqual([await told(w, msg), fares(w)], [{ ok: true }, host], label)
+    }
+  }
+})
+
+test('a container that left Force direct on a number used for nothing else is an ordinary one again', LIMIT, async () => {
+  for (const [what, msg, host] of WAYS_OFF.slice(0, 3)) {
+    const list = listsOld()
+    const w = await session(onForced(), list)
+    let first = ''
+    at(w, 'written', () => {
+      first = JSON.stringify(w.store)
+    })
+    await told(w, msg)
+    // the record goes in the same write
+    assert.deepStrictEqual(JSON.parse(first).kept, {}, what)
+    assert.equal(fares(await session(JSON.parse(first), list, false)), host, what)
+    await w.advance(50)
+    assert.deepStrictEqual([w.store.kept, w.store.nameSalt, w.eval('usedNumber("firefox-container-6")')], [{}, '', false], what)
+    assert.equal(w.eval('[letGo, called, judged].some(ids => ids.has("firefox-container-6"))'), false, what)
+    await rename(w, list, 'New')
+    assert.equal(fares(w), host, what)
+    await drop(w, list)
+    assert.equal(fares(w), what === 'no exit' ? 'direct' : 'nowhere', what)
+  }
+})
+
+test('a record stays where the number was blocked, or on an exit, when the choice is made', LIMIT, async () => {
+  for (const [msg, host, bare] of /** @type {[any, string, object][]} */ ([[TO_EXIT, SPARE.host, {}], [{ ...ALLOWED, name: 'Old' }, 'direct', { bare: 'yes' }]])) {
+    const list = { ...LISTS }
+    const w = await session(onForced(), list)
+    assert.equal(fares(w), 'nowhere')
+    // Firefox lists it again, and no event says so
+    list[SIX] = 'Old'
+    assert.deepStrictEqual([await told(w, msg), fares(w), w.store.kept[SIX]], [{ ok: true }, host, { ...ENDED, ...bare }], msg.cmd)
+    assert.deepStrictEqual([...await laterStarts(w, 'Old'), ...await laterStarts(w, 'New')], [host, host, host, ...SHUT], msg.cmd)
+  }
+  const w = await session({ ...onForced(), containers: { [SIX]: ON_EXIT } }, listsOld())
+  assert.deepStrictEqual([await told(w, TO_EXIT), fares(w), w.store.kept[SIX]], [{ ok: true }, SPARE.host, { ...ENDED, was: [ON_EXIT.host] }])
+})
+
+test('Force direct needs its word, a judged number and the name last seen, whatever else changes in storage', LIMIT, async () => {
+  // the entry changes under Bulkhead, and the record does not
+  const w = await session({ ...HAD, containers: { [SIX]: ON_EXIT }, kept: { [SIX]: ENDED } }, listsOld())
+  await w.set({ containers: { [SIX]: FORCED } })
+  await w.advance(50)
+  assert.equal(fares(w), 'nowhere')
+  for (const change of ['judged.delete(id)', 'called.set(id, hashOf("New"))', 'called.delete(id)', 'kept[id].now = null', 'delete kept[id].direct']) {
+    const other = await session(onForced(), listsOld())
+    assert.equal(other.eval(`vouched('${SIX}')`), true)
+    assert.equal(other.eval(`((id) => { ${change}; return vouched(id) })('${SIX}')`), false, change)
+  }
+  for (const id of ['firefox-default', 'firefox-private']) assert.equal(w.eval(`readContainers({ containers: { '${id}': { provider: 'direct' } } })['${id}'].provider`), '', id)
+})
+
+test('another name ends Force direct also where a press has just noted that name', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  w.eval(`called.set('${SIX}', hashOf('New'))`)
+  w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+  assert.equal(fares(w), 'nowhere')
+  await w.advance(50)
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT)
+})
+
+test('choosing Force direct again leaves it in force when the read after it fails', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  at(w, 'written', () => {
+    w.failReads = 99
+  })
+  assert.equal(await choose(w, 'Old'), false)
+  w.eval(`holdShut('${SIX}')`)
+  assert.equal(fares(w), 'forced')
+  // and off it to an exit is shut before anything is read
+  w.eval(`leaveDirect('${SIX}', true)`)
+  assert.equal(fares(w), 'nowhere')
+})
+
+test('a rename while Force direct is taken off to no exit blocks the container, and the press says that it changed', LIMIT, async () => {
+  const [, msg] = WAYS_OFF[2]
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    for (const again of ['works', 'fails']) {
+      const label = `${direct} ${again}`
+      const list = listsOld()
+      const w = await session(onForced(direct), list)
+      at(w, 'written', () => {
+        list[SIX] = 'New'
+        w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+        if (again === 'fails') failWrites(w, 1)
+      })
+      const out = await told(w, msg).catch(() => 'threw')
+      assert.deepStrictEqual([out, fares(w)], [again === 'fails' ? 'threw' : RENAMED, 'nowhere'], label)
+      await w.advance(6000)
+      assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], label)
+      if (again === 'works') assert.deepStrictEqual(w.store.containers[SIX], FORCED, label)
+      for (const next of ['New', 'Old', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+    }
+    // the list already has the new name, and its event is still to come
+    const list = { ...LISTS, [SIX]: 'Old' }
+    const w = await session(onForced(direct), list)
+    list[SIX] = 'New'
+    assert.deepStrictEqual([await told(w, { ...msg, name: 'New' }), fares(w)], [RENAMED, 'nowhere'], direct)
+    await w.advance(50)
+    assert.deepStrictEqual([w.store.containers[SIX], 'direct' in w.store.kept[SIX]], [FORCED, false], direct)
+    assert.deepStrictEqual([...await laterStarts(w, 'Old'), ...await laterStarts(w, 'New')], [...SHUT, ...SHUT], direct)
+  }
+})
+
+test('a name seen by a press whose write fails ends Force direct as well', LIMIT, async () => {
+  for (const [what, msg] of WAYS_OFF.slice(0, 3)) {
+    const list = listsOld()
+    const w = await session(onForced(), list)
+    list[SIX] = 'New'
+    const mend = failWrites(w, Infinity)
+    const out = await told(w, { ...msg, name: 'New' }).catch(() => ({ ok: false }))
+    assert.deepStrictEqual([out.ok, fares(w)], [false, 'nowhere'], what)
+    mend()
+    await w.advance(6000)
+    assert.deepStrictEqual([fares(w), ...await laterStarts(w, 'Old')], ['nowhere', ...SHUT], what)
+  }
+})
+
+test('an exit chosen for a container on Force direct that is renamed meanwhile is in force, and the choice before it is gone', LIMIT, async () => {
+  for (const [what, msg, host] of WAYS_OFF.slice(0, 2)) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      const list = listsOld()
+      const w = await session(onForced(direct), list)
+      at(w, 'written', () => {
+        list[SIX] = 'New'
+        w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+      })
+      assert.deepStrictEqual([await told(w, msg), fares(w)], [{ ok: true }, host], what)
+      await w.advance(50)
+      assert.deepStrictEqual([fares(w), w.store.containers[SIX].host], [host, msg.host], what)
+      assert.deepStrictEqual(await laterStarts(w, 'New'), [host, host, host], what)
+      assert.ok((await laterStarts(w, 'Old')).every(fared => fared !== 'forced'), what)
+    }
+  }
+})
+
+test('a creation or a deletion while Force direct is taken off leaves the number blocked', LIMIT, async () => {
+  for (const [what, msg] of WAYS_OFF.slice(0, 3)) {
+    for (const event of ['identityCreated', 'identityRemoved']) {
+      for (const direct of /** @type {const} */ (['only', 'yes'])) {
+        const label = `${what} ${event} ${direct}`
+        const list = listsOld()
+        const w = await session(onForced(direct), list)
+        at(w, 'written', () => {
+          if (event === 'identityRemoved') delete list[SIX]
+          w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name: 'Old' } })
+        })
+        await told(w, msg)
+        assert.equal(fares(w), 'nowhere', label)
+        await w.advance(50)
+        assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], label)
+        for (const next of ['Old', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+      }
+    }
+  }
+})
+
+test('a reset takes every container off Force direct, and leaves a blocked number blocked', LIMIT, async () => {
+  const SEVEN = CLOSED
+  const list = { ...listsOld(), [ID]: 'Old' }
+  const w = await session({ ...HAD, containers: { [SIX]: FORCED, [ID]: FORCED, [SEVEN]: FORCED, [OTHER]: ON_EXIT }, kept: { [SIX]: chose(), [ID]: chose('yes'), [SEVEN]: chose() } }, list)
+  assert.deepStrictEqual([SIX, ID, SEVEN, OTHER].map(id => fares(w, id)), ['forced', 'forced', 'nowhere', EXIT.host])
+  await w.set({ containers: 'x' })
+  await w.advance(50)
+  at(w, 'written', () => {
+    w.failReads = 99
+  })
+  assert.deepStrictEqual(await told(w, { cmd: 'resetAssignments' }), { ok: true })
+  assert.deepStrictEqual([SIX, ID, SEVEN].map(id => fares(w, id)), ['direct', 'direct', 'nowhere'])
+  w.failReads = 0
+  await w.advance(60_000)
+  assert.deepStrictEqual([[SIX, ID, SEVEN, OTHER].map(id => fares(w, id)), w.store.containers, w.store.kept], [['direct', 'direct', 'nowhere', 'direct'], { [SEVEN]: MARK }, {}])
+  for (const byFirefox of [false, true]) {
+    const next = await session(w.store, { ...list, [SEVEN]: 'Old' }, byFirefox)
+    assert.deepStrictEqual([SIX, ID, SEVEN].map(id => fares(next, id)), ['direct', 'direct', 'nowhere'])
+  }
+})
+
+test('saving the assignments stores Force direct as its exact entry, with its record', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    const w = await session(onForced(direct), listsOld())
+    await w.set({ containers: 'x', kept: 'x', nameSalt: 'x' })
+    await w.advance(50)
+    assert.equal(fares(w), 'forced')
+    assert.deepStrictEqual(await told(w, { cmd: 'saveAssignments' }), { ok: true })
+    assert.deepStrictEqual([forcedStands(w), w.store.nameSalt, w.store.containers[OTHER].host], [['forced', FORCED, chose(direct)], SALT, ON_EXIT.host])
+    assert.deepStrictEqual([...await laterStarts(w, 'Old'), ...await laterStarts(w, 'New')], [...STAYS, ...SHUT])
+  }
+})
+
+test('a container that was renamed while the list is damaged stays blocked once the assignments are saved', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session(onForced(), list)
+  await w.set({ containers: 'x' })
+  await w.advance(50)
+  await rename(w, list, 'New')
+  assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), ...forcedStands(w)], [{ ok: true }, 'nowhere', FORCED, ENDED])
+  for (const next of ['Old', 'New']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, next)
+})
+
+test('saving the assignments never makes a usable entry of one that was blocked', LIMIT, async () => {
+  /** @type {[string, any, any, string][]} */
+  const rows = [
+    ['an address beside the word', { ...FORCED, ip: '203.0.113.5', port: 1080 }, chose(), 'Old'],
+    ['no record', FORCED, undefined, 'Old'],
+    ['another name', FORCED, chose(), 'New']
+  ]
+  for (const [what, entry, record, name] of rows) {
+    const w = await session({ ...HAD, containers: { [SIX]: entry }, ...(record ? { kept: { [SIX]: record } } : {}) }, { ...LISTS, [SIX]: name })
+    await w.set({ containers: 'x' })
+    await w.advance(50)
+    assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), fares(w)], [{ ok: true }, 'nowhere'], what)
+    // what was held is stored as it was, anything else as an entry nothing can use
+    assert.deepStrictEqual(w.store.containers[SIX].provider, what === 'another name' ? 'direct' : '', what)
+    for (const next of ['Old', 'New']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${what} ${next}`)
+  }
+  for (const change of ['ip = "203.0.113.5"', 'port = 1080', 'host = "x"']) {
+    const w = await session(onForced(), listsOld())
+    w.eval(`state.containers['${SIX}'].${change}`)
+    await w.set({ containers: 'x' })
+    await w.advance(50)
+    await told(w, { cmd: 'saveAssignments' })
+    assert.deepStrictEqual([w.store.containers[SIX].provider, fares(w), ...await laterStarts(w, 'Old')], ['', 'nowhere', ...SHUT], change)
+  }
+})
+
+test('a number that was on Force direct is blocked also with a thousand numbers closed', LIMIT, async () => {
+  const marks = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`firefox-container-${i + 100}`, MARK]))
+  for (const event of ['identityCreated', 'identityUpdated', 'identityRemoved']) {
+    for (const name of ['Old', 'New']) {
+      if (event === 'identityUpdated' && name === 'Old') continue
+      const w = await session({ ...onForced(), containers: { ...marks, [SIX]: FORCED } }, listsOld())
+      assert.equal(fares(w), 'forced')
+      w.fire(event, { contextualIdentity: { cookieStoreId: SIX, name } })
+      assert.equal(fares(w), 'nowhere', event)
+      await w.advance(50)
+      assert.deepStrictEqual([fares(w), w.eval('state.removed.size'), 'direct' in w.store.kept[SIX], ...await laterStarts(w, 'Old')], ['nowhere', 1001, false, ...SHUT], event)
+    }
+  }
+  const missing = await session({ ...onForced(), containers: { ...marks, [SIX]: FORCED } }, { ...LISTS })
+  assert.deepStrictEqual([fares(missing), missing.eval('state.removed.size'), ...await laterStarts(missing, 'Old')], ['nowhere', 1001, ...STAYS])
+})
+
+test('through any order of choices, reports, reloads and starts, Force direct is in force only for the container it was last chosen for', { timeout: 120_000 }, async () => {
+  let seen = 0
+  let inForce = 0
+  for (let seed = 1; seed <= 60; seed++) {
+    let x = seed * 2654435761 >>> 0
+    const next = (/** @type {number} */ n) => {
+      x = Math.imul(x ^ x >>> 15, 2246822519) + 0x9e3779b9 >>> 0
+      return (x >>> 8) % n
+    }
+    const NAMES = ['Work', 'Bank']
+    const list = { ...LISTS, [SIX]: 'Work' }
+    let w = await session({ ...HAD, containers: seed % 3 ? { [OTHER]: ON_EXIT } : HAD.containers }, list)
+    // whose choice of Force direct still counts, by all Bulkhead was told
+    /** @type {string | undefined} */
+    let owner
+    /** @type {string[]} */
+    const done = []
+    /** @param {string} step */
+    const holdsUp = (step) => {
+      done.push(step)
+      const fared = fares(w)
+      seen++
+      if (fared !== 'forced') return
+      inForce++
+      assert.deepStrictEqual([owner !== undefined, owner], [true, list[SIX]], `seed ${seed}: ${done.join(', ')}`)
+    }
+    const start = async (/** @type {boolean} */ byFirefox) => {
+      w = await session(w.store, list, byFirefox)
+      if (list[SIX] !== undefined && list[SIX] !== owner) owner = undefined
+      holdsUp(byFirefox ? 'Firefox starts' : 'Bulkhead starts')
+    }
+    for (let i = 0; i < 18; i++) {
+      const here = list[SIX]
+      const name = NAMES[next(2)]
+      if (i === 8) await start(false)
+      if (i === 16) await start(true)
+      switch (next(12)) {
+        case 0: case 1: case 2:
+          if (here === undefined || !w.eval('state.ready')) break
+          if (await choose(w, here, next(2) ? 'only' : 'yes').then(() => true, () => false)) owner = here
+          holdsUp(`chosen for ${here}`)
+          break
+        case 3: {
+          if (here === undefined) break
+          const out = await told(w, { ...TO_EXIT, name: here, host: next(2) ? 'tor:tor' : TO_EXIT.host }).catch(() => ({ ok: false }))
+          if (out.ok) owner = undefined
+          holdsUp(`an exit for ${here}`)
+          break
+        }
+        case 4: {
+          if (here === undefined) break
+          const out = await told(w, { ...takeOffNew, name: here }).catch(() => ({ ok: false }))
+          if (out.ok) owner = undefined
+          holdsUp(`no exit for ${here}`)
+          break
+        }
+        case 5:
+          owner = undefined
+          await make(w, list, SIX, name)
+          holdsUp(`${name} made`)
+          break
+        case 6:
+          if (here === undefined) break
+          owner = undefined
+          await drop(w, list, SIX, here)
+          holdsUp(`${here} deleted`)
+          break
+        case 7:
+          if (here === undefined) break
+          if (name !== here) owner = undefined
+          await rename(w, list, name)
+          holdsUp(`renamed ${name}`)
+          break
+        case 8:
+          // with Bulkhead off
+          if (next(3)) list[SIX] = name
+          else delete list[SIX]
+          await start(next(2) === 1)
+          break
+        case 9: {
+          if (here === undefined) break
+          const mend = failWrites(w, 1)
+          owner = undefined
+          await rename(w, list, name === here ? `${name} 2` : name)
+          holdsUp('renamed, and the write fails')
+          await w.advance(6000)
+          mend()
+          holdsUp('and is made up for')
+          break
+        }
+        case 10:
+          w.failReads = 1 + next(4)
+          if (next(2)) await w.advance(60_000)
+          holdsUp('reads fail')
+          break
+        default:
+          await start(next(2) === 1)
+      }
+    }
+  }
+  assert.ok(inForce > seen / 10, `${inForce} of ${seen}`)
+})
+
+const KINDS = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'object', 'object_subrequest', 'xmlhttprequest', 'xslt', 'ping', 'beacon', 'xml_dtd', 'font', 'media', 'websocket', 'csp_report', 'imageset', 'web_manifest', 'speculative', 'json', 'other']
+const LOCAL = 'http://127.0.0.1:8080/callback'
+/** @param {any} w @param {any} d */
+const lastAnswer = (w, d) => w.eval('tailListener()')(d)
+/** @param {any} a @returns {string} */
+const says = a => a === null ? 'null' : nowhere(a) ? 'nowhere' : Array.isArray(a) ? a[0].host : a && a.type === 'direct' ? 'direct' : `odd ${JSON.stringify(a)}`
+/** @param {any} w @param {any} d @returns {string[]} */
+const both = (w, d) => [says(w.route(d)), says(lastAnswer(w, d))]
+// asks the gate and gives its reason, with what it was told
+/** @param {any} w */
+const gateOn = (w) => {
+  const real = w.ctx.decide
+  /** @type {any} */
+  let last
+  w.ctx.decide = (/** @type {any} */ s, /** @type {any} */ d) => {
+    const out = real(s, d)
+    last = { said: `${out.verdict} ${out.reason}`, told: [d.routed, d.unrouted, d.forced, d.maybeForced] }
+    return out
+  }
+  return (/** @type {any} */ d, /** @type {any} */ proxyInfo = null) => {
+    const { cancel } = w.gate({ ...d, proxyInfo })
+    assert.equal(cancel === true, last.said.startsWith('block'), last.said)
+    return last
+  }
+}
+const PASSES = 'allow forced-direct'
+const OLD_ROUTE = 'block not-ready'
+const TAKEN = 'block rerouted'
+const FOREIGN = { type: 'socks', host: '192.0.2.1', port: 1080, proxyDNS: true, username: null, connectionIsolationKey: null }
+
+test('an entry for Force direct with no fitting record gets no route for any kind of request, from the router or from the second listener', LIMIT, async () => {
+  for (const record of [undefined, ENDED, chose('only', 'New'), { ...chose(), direct: 'maybe' }]) {
+    for (const containers of [{ [SIX]: FORCED }, { [SIX]: FORCED, [OTHER]: ON_EXIT }]) {
+      const w = await session({ ...HAD, containers, ...(record ? { kept: { [SIX]: record } } : {}) }, listsOld())
+      const gate = gateOn(w)
+      for (const type of KINDS) {
+        for (const tabId of [-1, 4]) {
+          const d = w.request({ cookieStoreId: SIX, type, tabId })
+          assert.deepEqual(both(w, d), ['nowhere', 'nowhere'], type)
+          for (const at of [d, w.request({ cookieStoreId: SIX, type, tabId })]) assert.match(gate(at).said, /^block/, type)
+        }
+      }
+    }
+  }
+})
+
+test('a container on Force direct is answered null for every kind of request but a preconnect, and every other label as if it were not there', LIMIT, async () => {
+  const LABELS = [SIX, ID, OTHER, 'firefox-container-66', 'firefox-container-06', 'firefox-container-6 ', ' firefox-container-6', 'firefox-container-6\n', 'Firefox-Container-6', 'firefox-container-', 'firefox-default', 'firefox-private', '__proto__', '', undefined, null]
+  const URLS = ['https://example.com/', 'http://example.com:8080/x', 'https://addons.mozilla.org/', 'https://other.example/.well-known/webauthn', LOCAL, 'http://evil.localhost/', 'about:blank', 'no address']
+  for (const others of [{}, { [OTHER]: ON_EXIT }]) {
+    for (const strict of [true, false]) {
+      for (const allowLocal of [true, false]) {
+        const store = { ...HAD, containers: others, strict, allowLocal }
+        const w = await session({ ...store, containers: { ...others, [SIX]: FORCED }, kept: { [SIX]: chose() } }, listsOld())
+        const without = await session(store, listsOld())
+        assert.equal(w.eval(`forcedDirect(state, '${SIX}')`), true)
+        for (const cookieStoreId of LABELS) {
+          for (const type of KINDS) {
+            for (const tabId of [-1, 4]) {
+              for (const url of URLS) {
+                const page = { cookieStoreId, type, tabId, url }
+                const at = JSON.stringify([page, Object.keys(others), strict, allowLocal])
+                const d = w.request(page)
+                const got = both(w, d)
+                if (cookieStoreId !== SIX) {
+                  assert.deepEqual(got, both(without, without.request(page)), at)
+                  continue
+                }
+                // a page load with no tab and no document is one for a thumbnail
+                const shut = type === 'speculative' || (type === 'main_frame' && tabId === -1)
+                assert.deepEqual(got, shut ? ['nowhere', 'nowhere'] : ['null', 'null'], at)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+test('every refusal of the router comes ahead of Force direct', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const page = () => w.request({ cookieStoreId: SIX, type: 'xmlhttprequest' })
+  assert.deepEqual(both(w, page()), ['null', 'null'])
+  // Bulkhead's own request to the address of a check, and one with its token
+  w.eval('state.issued.set("a".repeat(32), { kind: "check", url: "https://check.example/", id: "firefox-container-2" })')
+  const own = { tabId: -1, originUrl: w.SELF, documentUrl: w.SELF }
+  assert.deepEqual(both(w, { ...page(), ...own, url: 'https://check.example/x' }), ['nowhere', 'nowhere'])
+  assert.deepEqual(both(w, { ...page(), ...own, url: `https://check.example/x#bkh_probe=${'a'.repeat(32)}` }), ['nowhere', 'nowhere'])
+  // refused as a passkey lookup before it was redirected
+  const lookup = w.request({ cookieStoreId: 'firefox-default', type: 'xmlhttprequest', tabId: -1, url: 'https://other.example/.well-known/webauthn' })
+  assert.deepEqual(both(w, lookup), ['nowhere', 'nowhere'])
+  assert.deepEqual(both(w, { ...lookup, cookieStoreId: SIX }), ['nowhere', 'nowhere'])
+  // a preconnect that no rule ahead has refused
+  const { refusesRoute } = w.ctx
+  w.ctx.refusesRoute = () => false
+  assert.deepEqual(both(w, { ...page(), type: 'speculative' }), ['nowhere', 'nowhere'])
+  w.ctx.refusesRoute = refusesRoute
+  // the entry still in the list of a blocked number, or one that is not exact
+  w.eval(`removed.add('${SIX}')`)
+  assert.deepEqual(both(w, page()), ['nowhere', 'nowhere'])
+  w.eval(`removed.delete('${SIX}')`)
+  for (const change of ['c.ip = "203.0.113.5"', 'c.port = 1080', 'c.host = "direct"']) {
+    w.eval(`{ const c = state.containers['${SIX}']; const was = { ...c }; ${change}; globalThis.back = () => Object.assign(c, was) }`)
+    assert.deepEqual(both(w, page()), ['nowhere', 'nowhere'], change)
+    w.eval('back()')
+  }
+  assert.deepEqual(both(w, page()), ['null', 'null'])
+  w.eval('state.ready = false')
+  assert.deepEqual(both(w, page()), ['nowhere', 'nowhere'])
+})
+
+test('Force direct waits for settings like everything else, and the second listener with it', LIMIT, async () => {
+  const w = world(JSON.parse(JSON.stringify(onForced())))
+  w.ctx.browser.contextualIdentities.query = async () => Object.entries(listsOld()).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+  const early = w.request({ cookieStoreId: SIX, type: 'image' })
+  const waits = [w.route(early), lastAnswer(w, early), w.route(w.request({ cookieStoreId: SIX, type: 'speculative' }))]
+  assert.ok(waits.every(a => typeof a.then === 'function'))
+  await w.advance(50)
+  assert.deepEqual((await Promise.all(waits)).map(says), ['null', 'null', 'nowhere'])
+  assert.equal(gateOn(w)(early).said, PASSES)
+})
+
+test('a request of a container on Force direct passes only with no proxy on it, answered for Force direct there or not asked about', LIMIT, async () => {
+  const BARE = { type: 'direct', host: '', port: -1 }
+  for (const type of ['main_frame', 'image', 'xmlhttprequest', 'websocket', 'beacon']) {
+    for (const tabId of [4, -1]) {
+      const page = { cookieStoreId: SIX, type, tabId, documentUrl: 'https://example.com/' }
+      // what the router answered before the container was put on Force direct
+      for (const [before, answer] of /** @type {[any, string][]} */ ([[{ [OTHER]: ON_EXIT }, 'direct'], [{ [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, EXIT.host], [{ [SIX]: { ...ON_EXIT, port: 0 }, [OTHER]: ON_EXIT }, 'nowhere']])) {
+        const at = `${type} ${tabId} ${answer}`
+        const w = await session({ ...HAD, containers: before }, listsOld())
+        const gate = gateOn(w)
+        const old = Array.from({ length: 4 }, () => w.request(page))
+        const vias = old.map((d) => {
+          const a = w.route(d)
+          assert.equal(says(a), answer)
+          return w.via(a)
+        })
+        await choose(w, 'Old')
+        assert.equal(gate(old[0]).said, OLD_ROUTE, at)
+        // left over from before, so nobody has taken it
+        assert.equal(gate(old[1], vias[1]).said, OLD_ROUTE, at)
+        assert.equal(gate(old[2], FOREIGN).said, OLD_ROUTE, at)
+        assert.equal(gate(old[3], BARE).said, OLD_ROUTE, at)
+        assert.equal(w.eval('rerouted.size'), 0, at)
+        // asked again for its next hop
+        assert.deepEqual([both(w, old[0]), gate(old[0]).said], [['null', 'null'], PASSES], at)
+
+        const fresh = () => {
+          const d = w.request(page)
+          assert.equal(says(w.route(d)), 'null')
+          return d
+        }
+        const sent = gate(fresh())
+        assert.deepEqual([sent.said, sent.told], [PASSES, [false, true, true, false]], at)
+        const cached = gate(w.request(page))
+        assert.deepEqual([cached.said, cached.told], [PASSES, [false, false, false, false]], at)
+        for (const taken of [FOREIGN, BARE, { type: 'http', host: '127.0.0.1', port: 8118 }]) {
+          assert.equal(gate(fresh(), taken).said, TAKEN, at)
+          assert.equal(gate(w.request(page), taken).said, TAKEN, at)
+        }
+        assert.deepEqual([gate(w.request({ ...page, cookieStoreId: ID })).said, gate(w.request({ ...page, cookieStoreId: OTHER })).said], ['allow unmanaged', 'allow unchecked'], at)
+      }
+    }
+  }
+})
+
+test('a request sent out for Force direct is stopped once its container is off it, whatever takes its place', LIMIT, async () => {
+  /** @type {[string, (w: any, list: Record<string, string>) => Promise<unknown>][]} */
+  const ways = [
+    ['an exit', w => told(w, TO_EXIT)],
+    ['no exit', w => told(w, { ...takeOffNew, name: 'Old' })],
+    ['deleted', (w, list) => drop(w, list, SIX, 'Old')],
+    ['another name', (w, list) => rename(w, list, 'New')],
+    ['a new one on the number', (w, list) => make(w, list)]
+  ]
+  for (const [what, off] of ways) {
+    for (const type of ['main_frame', 'image', 'websocket']) {
+      for (const tabId of [4, -1]) {
+        const list = listsOld()
+        const w = await session(onForced(), list)
+        const gate = gateOn(w)
+        const sent = [null, FOREIGN, { type: 'direct' }].map((via) => {
+          const d = w.request({ cookieStoreId: SIX, type, tabId, documentUrl: 'https://example.com/' })
+          assert.equal(says(w.route(d)), 'null')
+          return { d, via }
+        })
+        const local = w.request({ cookieStoreId: SIX, type, tabId, documentUrl: 'https://example.com/', url: LOCAL })
+        w.route(local)
+        await off(w, list)
+        for (const { d, via } of sent) assert.match(gate(d, via).said, /^block/, `${what} ${type} ${tabId} ${JSON.stringify(via)}`)
+        // nothing to a port on this computer leaves it
+        if (what === 'no exit') assert.equal(gate(local).said, 'allow unmanaged')
+        assert.doesNotMatch(gate(w.request({ cookieStoreId: SIX, type, tabId, documentUrl: 'https://example.com/' })).said, /forced/)
+      }
+    }
+  }
+})
+
+test('the second listener takes back what another extension put on a websocket of a container on Force direct, and a change between the two is judged by the gate', LIMIT, async () => {
+  const socket = { cookieStoreId: SIX, type: 'websocket' }
+  const w = await session(onForced(), listsOld())
+  const gate = gateOn(w)
+  const d = w.request(socket)
+  assert.deepEqual(both(w, d), ['null', 'null'])
+  // the second listener writes no note
+  assert.equal(says(lastAnswer(w, w.request(socket))), 'null')
+  assert.equal(w.eval('bareAt.size'), 1)
+  assert.equal(gate(d).said, PASSES)
+
+  const first = w.request(socket)
+  w.route(first)
+  await told(w, TO_EXIT)
+  assert.equal(gate(first, w.via(lastAnswer(w, first))).said, 'allow unchecked')
+  const second = w.request(socket)
+  w.route(second)
+  await choose(w, 'Old')
+  assert.equal(says(lastAnswer(w, second)), 'null')
+  assert.equal(gate(second).said, OLD_ROUTE)
+  const third = w.request(socket)
+  w.route(third)
+  await told(w, { ...takeOffNew, name: 'Old' })
+  assert.deepEqual([says(lastAnswer(w, third)), gate(third).said], ['direct', OLD_ROUTE])
+})
+
+test('a request that is redirected is judged by its latest answer', LIMIT, async () => {
+  const w = await session(HAD, listsOld())
+  const gate = gateOn(w)
+  // from the exit it had to Force direct, with the first answer read by the gate or not
+  for (const read of [true, false]) {
+    await told(w, TO_EXIT)
+    const d = w.request({ cookieStoreId: SIX, type: 'xmlhttprequest' })
+    const via = w.via(w.route(d))
+    if (read) assert.equal(gate(d, via).said, 'allow unchecked')
+    await choose(w, 'Old')
+    assert.equal(says(w.route(d)), 'null')
+    const out = gate(d)
+    assert.deepEqual([out.said, out.told], [PASSES, [false, true, true, false]], String(read))
+  }
+  // and the other way
+  const d = w.request({ cookieStoreId: SIX, type: 'xmlhttprequest' })
+  w.route(d)
+  await told(w, TO_EXIT)
+  assert.equal(gate(d, w.via(w.route(d))).said, 'allow unchecked')
+  await choose(w, 'Old')
+  // into another container that is on Force direct too, by the first one's note
+  await w.set({ containers: { [SIX]: FORCED, [CLOSED]: FORCED }, kept: { [SIX]: chose(), [CLOSED]: chose() } })
+  const list = { ...listsOld(), [CLOSED]: 'Old' }
+  const two = await session(w.store, list)
+  const ask = gateOn(two)
+  const sent = two.request({ cookieStoreId: SIX, type: 'xmlhttprequest' })
+  assert.deepEqual([says(two.route(sent)), says(two.route(two.request({ cookieStoreId: CLOSED })))], ['null', 'null'])
+  assert.equal(ask({ ...sent, cookieStoreId: CLOSED }).said, OLD_ROUTE)
+})
+
+test('with ports on this computer allowed, a container on Force direct is answered as for the rest, also once that is off again', LIMIT, async () => {
+  const w = await session({ ...onForced(), allowLocal: true }, listsOld())
+  const gate = gateOn(w)
+  const ask = (/** @type {object} */ over = {}) => {
+    const d = w.request({ cookieStoreId: SIX, type: 'xmlhttprequest', url: LOCAL, ...over })
+    return { d, a: both(w, d) }
+  }
+  const on = ask()
+  assert.deepEqual([on.a, gate(on.d).said], [['null', 'null'], 'allow loopback'])
+  assert.equal(gate(ask().d, FOREIGN).said, TAKEN)
+  assert.deepEqual(ask({ type: 'speculative' }).a, ['nowhere', 'nowhere'])
+  assert.deepEqual([ask({ cookieStoreId: OTHER }).a, ask({ cookieStoreId: ID }).a], [['null', 'null'], ['direct', 'direct']])
+  const { d } = ask()
+  const exit = ask({ cookieStoreId: OTHER })
+  await told(w, { cmd: 'setAllowLocal', on: false })
+  assert.deepEqual([gate(d).said, gate(ask().d).said], [PASSES, PASSES])
+  assert.deepEqual(gate(exit.d).told, [false, true, false, false])
+})
+
+test('at every step of a change Force direct is answered and passed only while the container is on it', LIMIT, async () => {
+  /** @type {[string, string, any, (w: any) => Promise<unknown>, RegExp][]} */
+  const changes = [
+    ['chosen over no exit', 'direct', { containers: { [OTHER]: ON_EXIT } }, w => choose(w, 'Old'), /^(direct )+(nowhere )*(null )+$/],
+    ['chosen over an exit', EXIT.host, {}, w => choose(w, 'Old'), /^(203\.0\.113\.5 )+(nowhere )*(null )+$/],
+    ['an exit', 'null', onForced(), w => told(w, TO_EXIT), /^(null )+(nowhere )+(203\.0\.113\.9 )+$/],
+    ['no exit', 'null', onForced(), w => told(w, { ...takeOffNew, name: 'Old' }), /^(null )+(direct )+$/],
+    ['renamed', 'null', onForced(), (w) => {
+      w.fire('identityUpdated', { contextualIdentity: { cookieStoreId: SIX, name: 'New' } })
+      return w.eval('serialize(async () => null)')
+    }, /^(nowhere )+$/],
+    ['deleted', 'null', onForced(), (w) => {
+      w.fire('identityRemoved', { contextualIdentity: { cookieStoreId: SIX, name: 'Old' } })
+      return w.eval('serialize(async () => null)')
+    }, /^(nowhere )+$/],
+    ['made anew', 'null', onForced(), (w) => {
+      w.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: 'Old' } })
+      return w.eval('serialize(async () => null)')
+    }, /^(nowhere )+$/]
+  ]
+  for (const [what, start, store, change, order] of changes) {
+    const w = await session({ ...HAD, ...store }, listsOld())
+    const gate = gateOn(w)
+    const now = w.eval(`() => {
+      if (removed.has('${SIX}')) return 'nowhere'
+      const c = state.containers['${SIX}']
+      return c === undefined ? 'direct' : c.provider === 'direct' ? 'null' : c.ip === '' ? 'nowhere' : c.ip
+    }`)
+    /** @type {{ type: string, d: any, a: any, id: string }[]} */
+    const waiting = []
+    let passed = 0
+    const send = (/** @type {string} */ id, /** @type {string} */ type) => {
+      const d = w.request({ cookieStoreId: id, type })
+      const a = w.route(d)
+      assert.equal(says(lastAnswer(w, d)), says(a), what)
+      // the gate comes any number of steps later
+      if (type !== 'speculative') for (let i = 0; i < 12; i++) waiting.push({ type, d: { ...d }, a, id })
+      return says(a)
+    }
+    const judge = (/** @type {any} */ { d, a, id }) => {
+      const { said } = gate(d, w.via(a))
+      if (id !== SIX) return assert.match(said, /^allow (unmanaged|unchecked)$/, what)
+      const mayPass = says(a) === now() && says(a) !== 'nowhere'
+      if (said.startsWith('allow')) assert.ok(mayPass, `${what}: ${says(a)} passed as ${said} on ${now()}`)
+      if (says(a) === 'null') assert.equal(said === PASSES, mayPass, `${what}: ${said}`)
+      if (said === PASSES) passed++
+      return undefined
+    }
+    send(SIX, 'image')
+    assert.equal(now(), start, what)
+    let seen = ''
+    let done = false
+    const over = () => {
+      done = true
+    }
+    change(w).then(over, over)
+    for (let i = 0, last = false; i < 5000 && !last; i++) {
+      last = done
+      const answer = send(SIX, 'xmlhttprequest')
+      assert.equal(answer, now(), what)
+      seen += `${answer} `
+      assert.equal(send(SIX, 'speculative'), 'nowhere', what)
+      assert.deepEqual([send(ID, 'image'), send(OTHER, 'image')], ['direct', EXIT.host], what)
+      // one read twice by the gate is one from cache the second time
+      const asked = new Set()
+      for (let k = 0; k < waiting.length; k += 7) {
+        if (asked.has(waiting[k].d.requestId) || !w.eval('id => bareAt.has(id) || routedAt.has(id) && !routedAt.get(id).gated')(waiting[k].d.requestId)) continue
+        asked.add(waiting[k].d.requestId)
+        judge(waiting.splice(k, 1)[0])
+      }
+      await null
+    }
+    assert.ok(done, what)
+    assert.match(seen, order, what)
+    const left = new Set()
+    for (const one of waiting) {
+      if (left.has(one.d.requestId) || !w.eval('id => bareAt.has(id) || routedAt.has(id) && !routedAt.get(id).gated')(one.d.requestId)) continue
+      left.add(one.d.requestId)
+      judge(one)
+    }
+    if (/^chosen|exit$/.test(what)) assert.ok(passed > 0, what)
+  }
+})
+
+// notes of requests that never reach the gate, until the oldest are dropped
+/** @param {any} w @param {number} n @param {string} [cookieStoreId] */
+const flood = (w, n, cookieStoreId = 'firefox-container-9') => {
+  for (let i = 0; i < n; i++) w.route(w.request({ type: 'image', cookieStoreId }))
+}
+
+test('a note of Force direct that was dropped still stops its request once the container is off it, and no request of another label', LIMIT, async () => {
+  /** @type {[string, (w: any, list: Record<string, string>) => Promise<unknown>, string, string][]} */
+  const ways = [
+    ['still on it', async () => null, OLD_ROUTE, TAKEN],
+    ['no exit', w => told(w, { ...takeOffNew, name: 'Old' }), OLD_ROUTE, OLD_ROUTE],
+    ['an exit', w => told(w, TO_EXIT), OLD_ROUTE, TAKEN],
+    ['deleted', (w, list) => drop(w, list, SIX, 'Old'), 'block no-proxy', 'block no-proxy']
+  ]
+  for (const [what, off, said, bareObject] of ways) {
+    const list = listsOld()
+    const w = await session(onForced(), list)
+    const gate = gateOn(w)
+    const before = w.request({ cookieStoreId: ID, type: 'image' })
+    w.route(before)
+    const unasked = w.request({ cookieStoreId: ID, type: 'image' })
+    const sent = Array.from({ length: 3 }, () => w.request({ cookieStoreId: SIX, type: 'image' }))
+    for (const d of sent) assert.equal(says(w.route(d)), 'null')
+    const after = w.request({ cookieStoreId: SIX, type: 'image' })
+    flood(w, MOST - 3)
+    assert.deepEqual(w.eval('[bareAt.size, [...directFloor]]'), [KEEP, [[SIX, Number(sent[2].requestId)]]], what)
+    await off(w, list)
+    const [first, second, third] = [gate(sent[0]), gate(sent[1], { type: 'direct' }), gate(sent[2])]
+    assert.deepEqual([first.said, first.told, third.said], [said, [false, true, false, true], said], what)
+    // { type: 'direct' } is no proxy either
+    assert.equal(second.said, what === 'still on it' ? OLD_ROUTE : bareObject, what)
+    // another label's below the same number, noted then or not
+    for (const d of [before, unasked]) assert.deepEqual([gate(d).said, gate({ ...d, cookieStoreId: undefined }).told[3]], ['allow unmanaged', false], what)
+    // above it nothing of this label was dropped
+    if (what === 'no exit') assert.deepEqual([gate(after).said, gate(w.request({ cookieStoreId: SIX, type: 'image' })).said], ['allow unmanaged', 'allow unmanaged'])
+    if (what === 'still on it') assert.equal(gate(w.request({ cookieStoreId: SIX, type: 'image' })).said, PASSES)
+  }
+})
+
+test('the number under which a dropped note of Force direct counts never falls, and an id that is no number raises it past all', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const gate = gateOn(w)
+  const high = w.request({ cookieStoreId: SIX, type: 'image' })
+  w.route(high)
+  flood(w, MOST)
+  const floor = () => w.eval(`directFloor.get('${SIX}')`)
+  assert.equal(floor(), Number(high.requestId))
+  // redirected, so its low id is noted anew
+  w.route({ ...high, requestId: '7' })
+  flood(w, MOST)
+  assert.equal(floor(), Number(high.requestId))
+  assert.equal(w.eval('directFloor.size'), 1)
+  const strange = { ...high, requestId: 'own-1' }
+  w.route(strange)
+  flood(w, MOST)
+  assert.equal(floor(), Infinity)
+  await told(w, { ...takeOffNew, name: 'Old' })
+  for (const d of [strange, high, w.request({ cookieStoreId: SIX, type: 'image' })]) assert.equal(gate(d).said, OLD_ROUTE)
+  assert.equal(gate(w.request({ cookieStoreId: ID, type: 'image' })).said, 'allow unmanaged')
+})
+
+test('nobody who has nothing on Force direct has a number for it', LIMIT, async () => {
+  const w = await session(HAD, listsOld())
+  flood(w, MOST + 1)
+  flood(w, MOST + 1, SIX)
+  flood(w, MOST + 1, undefined)
+  assert.ok(w.eval('notesFloor') > 0)
+  assert.equal(w.eval('directFloor.size'), 0)
+})
+
+test('a tab that another proxy took from Force direct is clear again once its page went out with none, and not by a page from cache', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }, { id: 5, cookieStoreId: SIX, url: 'https://example.com/' }]
+  const gate = gateOn(w)
+  const flagged = () => w.eval('[...rerouted.keys()]')
+  const load = (/** @type {object} */ over = {}, /** @type {any} */ via = null, asked = true) => {
+    const d = w.request({ cookieStoreId: SIX, ...over })
+    if (asked) w.route(d)
+    return gate(d, via).said
+  }
+  assert.equal(load({}, FOREIGN), TAKEN)
+  assert.equal(load({ tabId: 5 }, FOREIGN), TAKEN)
+  await w.advance(5)
+  assert.deepEqual(flagged(), [4, 5])
+  assert.deepEqual([load({}, null, false), flagged()], [PASSES, [4, 5]])
+  assert.deepEqual([load({ type: 'image' }), flagged()], [PASSES, [4, 5]])
+  assert.deepEqual([load({}, FOREIGN), flagged()], [TAKEN, [4, 5]])
+  assert.deepEqual([load(), flagged()], [PASSES, [5]])
+  // another container's page clears by its own exit alone
+  assert.deepEqual([load({ cookieStoreId: ID, tabId: 5 }), flagged()], ['allow unmanaged', [5]])
+  assert.deepEqual([load({ tabId: 5 }), flagged()], [PASSES, []])
+})
+
+test('through any order of choices, reports and requests, only a container that is on Force direct is given no proxy, and no exit is left', { timeout: 120_000 }, async () => {
+  let given = 0
+  let passed = 0
+  for (let seed = 1; seed <= 40; seed++) {
+    let x = seed * 2654435761 >>> 0
+    const next = (/** @type {number} */ n) => {
+      x = Math.imul(x ^ x >>> 15, 2246822519) + 0x9e3779b9 >>> 0
+      return (x >>> 8) % n
+    }
+    const list = listsOld()
+    let w = await session({ ...HAD, containers: seed % 2 ? { [OTHER]: ON_EXIT } : HAD.containers, strict: seed % 3 > 0 }, list)
+    let gate = gateOn(w)
+    /** @type {{ d: any, a: any }[]} */
+    let sent = []
+    /** @type {string[]} */
+    const done = []
+    for (let i = 0; i < 16; i++) {
+      const here = list[SIX]
+      const step = next(9)
+      done.push(String(step))
+      if (step < 2 && here !== undefined) await choose(w, here, next(2) ? 'only' : 'yes')
+      else if (step === 2 && here !== undefined) await told(w, { ...TO_EXIT, name: here })
+      else if (step === 3 && here !== undefined) await told(w, { ...takeOffNew, name: here })
+      else if (step === 4) await make(w, list, SIX, next(2) ? 'Old' : 'New')
+      else if (step === 5 && here !== undefined) await drop(w, list, SIX, here)
+      else if (step === 6 && here !== undefined) await rename(w, list, next(2) ? 'Old' : 'New')
+      else if (step === 7) await told(w, { cmd: 'setAllowLocal', on: next(2) === 1 })
+      else if (step === 8) {
+        w = await session(w.store, list, next(2) === 1)
+        gate = gateOn(w)
+        sent = []
+      }
+      const read = w.eval(`(id) => ({ local: state.allowLocal === true, shut: removed.has(id), entry: state.containers[id], record: kept[id], name: called.get(id), seen: judged.has(id) })`)
+      const stands = (/** @type {string} */ id) => {
+        const { local, shut, entry, record, name, seen } = read(id)
+        const managed = shut || entry !== undefined
+        const on = !shut && Boolean(entry) && entry.provider === 'direct' && Boolean(record) && ['only', 'yes'].includes(record.direct) && record.now === name && typeof name === 'string' && seen
+        return { local, managed, on, exit: !shut && Boolean(entry) && entry.ip !== '' }
+      }
+      const label = `seed ${seed}: ${done.join(' ')}`
+      for (const { d, a } of sent) {
+        const at = stands(d.cookieStoreId)
+        const { said } = gate(d, w.via(a))
+        const loopback = d.url === LOCAL
+        if (said === PASSES) {
+          passed++
+          assert.ok(at.on && a === null, label)
+        }
+        // no request the router was asked about leaves an exit bare
+        if (at.exit && w.via(a) === null && !loopback) assert.match(said, /^block/, label)
+      }
+      sent = []
+      for (const cookieStoreId of [SIX, ID, OTHER, 'firefox-default', undefined]) {
+        const at = stands(String(cookieStoreId))
+        for (const type of ['main_frame', 'image', 'xmlhttprequest', 'websocket', 'speculative']) {
+          for (const url of ['https://example.com/', LOCAL]) {
+            const d = w.request({ cookieStoreId, type, url, tabId: next(2) ? 4 : -1 })
+            const a = w.route(d)
+            for (const answer of [a, lastAnswer(w, d)]) {
+              if (answer === null) {
+                given++
+                assert.ok((at.local && url === LOCAL && at.managed) || (at.on && type !== 'speculative'), `${label} ${type} ${cookieStoreId}`)
+              } else if (at.managed) assert.equal(answer[0].type, 'socks', label)
+              else assert.ok(['direct', 'nowhere'].includes(says(answer)), label)
+            }
+            if (type !== 'speculative') sent.push({ d, a })
+          }
+        }
+      }
+    }
+  }
+  assert.ok(given > 500 && passed > 100, `${given} ${passed}`)
+})
+
+/** @type {[string, string][]} */
+const REPORTS = [['identityCreated', 'Old'], ['identityCreated', 'New'], ['identityUpdated', 'New'], ['identityRemoved', 'Old']]
 
 // runs then() during the next write of the assignments, before or after they are stored
 /** @param {any} w @param {boolean} stored @param {() => void} then */
@@ -7112,6 +8431,81 @@ const damage = async (w) => {
 /** @param {any} w @param {string} event @param {string} name @param {string} [id] */
 const report = (w, event, name, id = SIX) => w.fire(event, { contextualIdentity: { cookieStoreId: id, name } })
 
+test('what Firefox reports while damaged assignments are being saved is stored as well, with the read after it failing or not', LIMIT, async () => {
+  for (const [event, name] of REPORTS) {
+    for (const stored of [false, true]) {
+      for (const failing of [false, true]) {
+        const label = `${event} ${name} ${stored} ${failing}`
+        const w = await session(onForced(), listsOld())
+        await damage(w)
+        inWrite(w, stored, () => {
+          report(w, event, name)
+          if (failing) w.failReads = 99
+        })
+        assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), fares(w)], [{ ok: true }, 'nowhere'], label)
+        await w.advance(50)
+        // Bulkhead stops here, or once storage can be read again
+        for (const wait of [0, 60_000]) {
+          if (wait) w.failReads = 0
+          await w.advance(wait)
+          assert.deepStrictEqual([fares(w), 'direct' in w.store.kept[SIX]], ['nowhere', false], `${label} ${wait}`)
+          assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, `${label} ${wait}`)
+        }
+      }
+    }
+  }
+})
+
+test('what Firefox reports after damaged assignments were saved and before they are read is stored at once', LIMIT, async () => {
+  for (const [event, name] of REPORTS) {
+    const w = await session(onForced(), listsOld())
+    await damage(w)
+    inWrite(w, true, () => {
+      w.failReads = 99
+    })
+    assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), fares(w)], [{ ok: true }, 'forced'], event)
+    report(w, event, name)
+    await w.advance(50)
+    assert.deepStrictEqual([fares(w), w.eval('state.damaged') !== '', 'direct' in w.store.kept[SIX]], ['nowhere', true, false], event)
+    assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, event)
+  }
+})
+
+test('a report during a save that storage does not take is stored by a later try, or by the next save', LIMIT, async () => {
+  for (const [event, name] of REPORTS) {
+    // the assignments are stored and the report is not
+    for (const stored of [false, true]) {
+      /** @type {() => void} */
+      let mend = () => {}
+      const w = await session(onForced(), listsOld())
+      await damage(w)
+      inWrite(w, stored, () => {
+        report(w, event, name)
+        mend = failWrites(w, Infinity)
+      })
+      assert.deepStrictEqual([await told(w, { cmd: 'saveAssignments' }), fares(w)], [{ ok: true }, 'nowhere'], event)
+      mend()
+      await w.advance(6000)
+      assert.equal('direct' in w.store.kept[SIX], false, `${event} ${stored}`)
+      assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT, `${event} ${stored}`)
+    }
+
+    // neither is
+    const other = await session(onForced(), listsOld())
+    await damage(other)
+    const before = JSON.stringify(other.store)
+    failWrites(other, 1)
+    const pressed = told(other, { cmd: 'saveAssignments' })
+    report(other, event, name)
+    assert.equal((await pressed).ok, false, event)
+    await other.advance(6000)
+    // what is stored beside a damaged list stays as it is
+    assert.deepStrictEqual([fares(other), JSON.stringify(other.store)], ['nowhere', before], event)
+    assert.deepStrictEqual([await told(other, { cmd: 'saveAssignments' }), 'direct' in other.store.kept[SIX]], [{ ok: true }, false], event)
+    assert.deepStrictEqual(await laterStarts(other, 'Old'), SHUT, event)
+  }
+})
+
 test('a container made on the number of one with an exit while damaged assignments are being saved stays blocked after a restart', LIMIT, async () => {
   for (const stored of [false, true]) {
     const list = listsOld()
@@ -7122,5 +8516,1440 @@ test('a container made on the number of one with an exit while damaged assignmen
     await w.advance(50)
     assert.deepStrictEqual(await laterStarts(w, 'New'), SHUT)
     assert.deepStrictEqual(await laterStarts(w, 'Old'), [EXIT.host, EXIT.host, EXIT.host])
+  }
+})
+
+test('a container on Force direct that is renamed, deleted or replaced while a reset is written stays blocked after a restart', LIMIT, async () => {
+  for (const [event, name] of REPORTS) {
+    for (const stored of [false, true]) {
+      for (const failing of [false, true]) {
+        const label = `${event} ${name} ${stored} ${failing}`
+        // the last one is blocked from the start, for its name
+        const w = await session({ ...onForced(), containers: { [SIX]: FORCED, [ID]: FORCED, [OTHER]: ON_EXIT, [CLOSED]: ON_EXIT }, kept: { [SIX]: chose(), [ID]: chose('yes', 'Personal'), [CLOSED]: ENDED } }, { ...listsOld(), [CLOSED]: 'New' })
+        assert.equal(fares(w, CLOSED), 'nowhere')
+        await damage(w)
+        inWrite(w, stored, () => {
+          report(w, event, name)
+          if (failing) w.failReads = 99
+          // another one is renamed while that is being stored
+          inWrite(w, true, () => report(w, 'identityUpdated', 'Home', ID))
+        })
+        assert.deepStrictEqual([await told(w, { cmd: 'resetAssignments' }), fares(w), fares(w, ID)], [{ ok: true }, 'nowhere', 'direct'], label)
+        for (const wait of [50, 60_000]) {
+          await w.advance(wait)
+          assert.deepStrictEqual([fares(w), fares(w, ID), w.store.containers, w.store.kept], ['nowhere', 'direct', { [SIX]: MARK, [CLOSED]: MARK }, {}], `${label} ${wait}`)
+          for (const next of ['Old', 'New']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${wait} ${next}`)
+          w.failReads = 0
+        }
+        assert.equal(fares(w, OTHER), 'direct', label)
+      }
+    }
+  }
+})
+
+test('a name that is not known on either side does not vouch for Force direct', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  for (const none of ['null', 'undefined']) assert.equal(w.eval(`((id) => { kept[id].now = ${none}; called.set(id, ${none}); return vouched(id) })('${SIX}')`), false, none)
+})
+
+test('a way off Force direct keeps the record of a number Firefox has given out again', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const answer = `JSON.stringify(answered('${SIX}', 'Old', { provider: 'direct' }))`
+  assert.equal(w.eval(answer), 'null')
+  assert.deepStrictEqual(JSON.parse(w.eval(`made.add('${SIX}'); ${answer}`)), { ...ENDED, bare: 'yes' })
+})
+
+test('an entry for Force direct that no record vouches for is not in force for one step of the read that finds it', LIMIT, async () => {
+  for (const [containers, order] of /** @type {[object, RegExp][]} */ ([
+    [{ [SIX]: ON_EXIT, [OTHER]: ON_EXIT }, /^(203\.0\.113\.5 )+(nowhere )+$/],
+    [{ [OTHER]: ON_EXIT }, /^(direct )+(nowhere )+$/]
+  ])) {
+    const w = await session({ ...HAD, containers }, listsOld())
+    let done = false
+    w.set({ containers: { [SIX]: FORCED, [OTHER]: ON_EXIT } }).then(() => w.eval('serialize(async () => null)')).then(() => {
+      done = true
+    })
+    let seen = ''
+    for (let i = 0; i < 5000 && !done; i++) {
+      const d = w.request({ cookieStoreId: SIX, type: 'image' })
+      const [first, last] = both(w, d)
+      assert.equal(first, last)
+      seen += `${first} `
+      await null
+    }
+    assert.ok(done)
+    assert.match(seen, order)
+    // the word goes too, or it would not count as an entry nothing can use
+    assert.equal(w.eval(`state.containers['${SIX}'].provider`), '')
+  }
+})
+
+test('a preconnect of a container on Force direct to a port on this computer goes nowhere, whatever rule is asked first', LIMIT, async () => {
+  const w = await session({ ...onForced(), allowLocal: true }, listsOld())
+  const { refusesRoute } = w.ctx
+  for (const stand of [refusesRoute, () => false]) {
+    w.ctx.refusesRoute = stand
+    for (const url of [LOCAL, 'https://example.com/']) {
+      for (const tabId of [-1, 4]) assert.deepEqual(both(w, w.request({ cookieStoreId: SIX, type: 'speculative', url, tabId })), ['nowhere', 'nowhere'], url)
+    }
+    assert.deepEqual(both(w, w.request({ cookieStoreId: SIX, type: 'image', url: LOCAL })), ['null', 'null'])
+  }
+})
+
+test('a flood of requests with no label drops no note under a container\'s number', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const gate = gateOn(w)
+  for (const cookieStoreId of [undefined, '']) {
+    const first = w.request({ type: 'image', cookieStoreId })
+    assert.equal(says(w.route(first)), 'direct')
+    for (let i = 0; i < MOST; i++) w.route(w.request({ type: 'image', cookieStoreId }))
+    assert.ok(w.eval('notesFloor') >= Number(first.requestId))
+    assert.equal(w.eval('directFloor.size'), 0)
+    assert.deepEqual(gate(first).told, [false, true, false, false])
+  }
+  // one of the container's own that is older than what was dropped
+  assert.deepEqual(gate(w.request({ cookieStoreId: SIX, type: 'image', requestId: '1' })).told, [false, true, false, false])
+})
+
+// what the router, the listener after it and the gate make of one request
+/** @param {any} w @param {string} [id] @returns {[string, string, boolean]} */
+const sentBy = (w, id = SIX) => {
+  const d = w.request({ cookieStoreId: id, type: 'image' })
+  const a = w.route(d)
+  return [says(a), says(lastAnswer(w, d)), w.gate({ ...d, proxyInfo: w.via(a) }).cancel !== true]
+}
+const IN_FORCE = ['null', 'null', true]
+const STOPPED = ['nowhere', 'nowhere', false]
+
+test('the router answers for Force direct as it stands after a start, a report and a way off', LIMIT, async () => {
+  for (const [name, says] of /** @type {[string | undefined, any][]} */ ([['Old', IN_FORCE], ['New', STOPPED], [undefined, STOPPED]])) {
+    let w = await restarted({ store: onForced() }, name)
+    for (const byFirefox of [false, true]) {
+      assert.deepStrictEqual(sentBy(w), says, name)
+      w = await restarted(w, name, byFirefox)
+    }
+    assert.deepStrictEqual(sentBy(await restarted(w, 'Old')), name === 'New' ? STOPPED : IN_FORCE, name)
+  }
+  for (const how of /** @type {const} */ (['refuses', 'never answers'])) {
+    const { w, ff } = await listless({ containers: { [SIX]: FORCED }, kept: { [SIX]: chose() } }, how)
+    assert.deepStrictEqual(sentBy(w), STOPPED, how)
+    ff.list = { [SIX]: 'Old' }
+    await w.advance(15_000)
+    assert.deepStrictEqual(sentBy(w), IN_FORCE, how)
+  }
+  for (const [event, name] of [...REPORTS, ['identityUpdated', 'Old']]) {
+    const says = event === 'identityUpdated' && name === 'Old' ? IN_FORCE : STOPPED
+    const w = await session(onForced(), listsOld())
+    report(w, event, name)
+    assert.deepStrictEqual(sentBy(w), says, event)
+    await w.advance(50)
+    assert.deepStrictEqual([sentBy(w), sentBy(await restarted(w, 'Old')), sentBy(await restarted(w, 'Old', false))], [says, says, says], event)
+  }
+  for (const [what, msg, host, meanwhile] of WAYS_OFF) {
+    const w = await beforeOff(what, 'only')
+    at(w, 'written', () => {
+      w.failReads = 99
+    })
+    await told(w, msg)
+    assert.deepStrictEqual(sentBy(w), [meanwhile, meanwhile, meanwhile === 'direct'], what)
+    w.failReads = 0
+    await w.advance(60_000)
+    assert.deepStrictEqual(sentBy(w).slice(0, 2), [host, host], what)
+  }
+})
+
+test('the router answers for Force direct through damage, a save and reads that fail', LIMIT, async () => {
+  const others = (/** @type {any} */ w) => [sentBy(w, ID)[0], sentBy(w, OTHER)[0]]
+  for (const junk of ['x', null, 7]) {
+    const w = await session(onForced(), listsOld())
+    await w.set({ containers: junk })
+    await w.advance(2000)
+    // what was in force stays until the user decides
+    assert.notEqual(w.eval('state.damaged'), '')
+    assert.deepStrictEqual([sentBy(w), others(w)], [IN_FORCE, ['direct', EXIT.host]], String(junk))
+    const start = await restarted(w, 'Old')
+    assert.deepStrictEqual([sentBy(start), others(start)], [STOPPED, ['nowhere', 'nowhere']], String(junk))
+    assert.deepStrictEqual(await told(w, { cmd: 'saveAssignments' }), { ok: true })
+    for (const x of [w, await restarted(w, 'Old'), await restarted(w, 'Old', false)]) assert.deepStrictEqual([sentBy(x), others(x)], [IN_FORCE, ['direct', EXIT.host]], String(junk))
+    assert.deepStrictEqual(sentBy(await restarted(w, 'New')), STOPPED, String(junk))
+  }
+  const w = await session(onForced(), listsOld())
+  w.failReads = 4
+  await w.set({ strict: false })
+  await w.advance(20)
+  assert.ok(w.failReads > 0)
+  assert.deepStrictEqual(sentBy(w), IN_FORCE)
+  await w.advance(60_000)
+  assert.deepStrictEqual([w.failReads, sentBy(w)], [0, IN_FORCE])
+
+  const first = world(JSON.parse(JSON.stringify(onForced())))
+  first.ctx.browser.contextualIdentities.query = async () => Object.entries(listsOld()).map(([cookieStoreId, name]) => ({ cookieStoreId, name }))
+  first.failReads = 2
+  const early = first.request({ cookieStoreId: SIX, type: 'image' })
+  const waits = first.route(early)
+  await first.advance(20)
+  assert.deepStrictEqual([says(await waits), sentBy(first)], ['nowhere', STOPPED])
+  assert.equal(gateOn(first)(early).said, OLD_ROUTE)
+  await first.advance(10_000)
+  assert.deepStrictEqual(sentBy(first), IN_FORCE)
+})
+
+test('a request sent out for Force direct is stopped after a reset, also when the read after it fails', LIMIT, async () => {
+  for (const type of ['main_frame', 'image', 'websocket']) {
+    for (const failing of [false, true]) {
+      const w = await beforeOff('a reset', 'only')
+      const gate = gateOn(w)
+      const sent = [null, FOREIGN, { type: 'direct' }].map((via) => {
+        const d = w.request({ cookieStoreId: SIX, type })
+        assert.equal(says(w.route(d)), 'null')
+        return { d, via }
+      })
+      if (failing) {
+        at(w, 'written', () => {
+          w.failReads = 99
+        })
+      }
+      assert.deepStrictEqual(await told(w, { cmd: 'resetAssignments' }), { ok: true })
+      for (const { d, via } of sent) assert.equal(gate(d, via).said, OLD_ROUTE, `${type} ${failing} ${JSON.stringify(via)}`)
+      const next = w.request({ cookieStoreId: SIX, type })
+      assert.deepStrictEqual([says(w.route(next)), gate(next).said], ['direct', 'allow unmanaged'], type)
+    }
+  }
+})
+
+test('a check of the exit a container had goes nowhere once the container is on Force direct', LIMIT, async () => {
+  const w = await session(HAD, listsOld())
+  const gate = gateOn(w)
+  const token = 'c'.repeat(32)
+  w.eval(`state.issued.set('${token}', { kind: 'check', url: 'https://check.example/', id: '${SIX}', used: false })`)
+  const check = () => w.request({ cookieStoreId: 'firefox-default', tabId: -1, type: 'xmlhttprequest', originUrl: w.SELF, documentUrl: w.SELF, url: `https://check.example/#bkh_probe=${token}` })
+  assert.deepEqual(both(w, check()), [EXIT.host, EXIT.host])
+  await choose(w, 'Old')
+  assert.equal(fares(w), 'forced')
+  const d = check()
+  assert.deepEqual(both(w, d), ['nowhere', 'nowhere'])
+  for (const via of [null, { type: 'direct' }]) assert.match(gate(d, via).said, /^block/)
+})
+
+test('a fault in the router sends a request of a container on Force direct nowhere', LIMIT, async () => {
+  const w = await session({ ...onForced(), allowLocal: true }, listsOld())
+  const gate = gateOn(w)
+  for (const rule of ['strayCheck', 'refusesRoute', 'configOf', 'isLoopbackUrl']) {
+    const real = w.ctx[rule]
+    w.ctx[rule] = () => {
+      throw new Error('fault')
+    }
+    const d = w.request({ cookieStoreId: SIX, type: 'image' })
+    const got = both(w, d)
+    w.ctx[rule] = real
+    assert.deepEqual([got, gate(d).said], [['nowhere', 'nowhere'], OLD_ROUTE], rule)
+  }
+  assert.deepStrictEqual(sentBy(w), IN_FORCE)
+})
+
+test('a request with a note of its own is judged by that, not by an older one that was dropped', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const gate = gateOn(w)
+  const low = w.request({ cookieStoreId: SIX, type: 'image' })
+  w.route(w.request({ cookieStoreId: SIX, type: 'image' }))
+  flood(w, MOST)
+  assert.ok(w.eval(`directFloor.get('${SIX}')`) > Number(low.requestId))
+  await told(w, { ...takeOffNew, name: 'Old' })
+  // redirected, so its low id is noted anew
+  assert.equal(says(w.route(low)), 'direct')
+  const out = gate(low)
+  assert.deepEqual([out.said, out.told], ['allow unmanaged', [false, true, false, false]])
+})
+
+test('a note of Force direct is gone once the gate has read it', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const gate = gateOn(w)
+  const d = w.request({ cookieStoreId: SIX, type: 'image' })
+  w.route(d)
+  assert.equal(gate(d).said, PASSES)
+  await told(w, { ...takeOffNew, name: 'Old' })
+  // its next hop comes from cache, so the router is not asked
+  const out = gate(d)
+  assert.deepEqual([out.said, out.told, w.eval('bareAt.size')], ['allow unmanaged', [false, false, false, false], 0])
+})
+
+test('the router keeps to Force direct for a page load whose tab has moved by the redirect', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  const load = w.request({ cookieStoreId: SIX, type: 'main_frame' })
+  assert.equal(says(w.route(load)), 'null')
+  const moved = { ...load, tabId: -1, url: 'https://example.com/next' }
+  assert.deepEqual(both(w, moved), ['null', 'null'])
+  // one that never had a tab is for a thumbnail
+  assert.deepEqual(both(w, w.request({ cookieStoreId: SIX, type: 'main_frame', tabId: -1 })), ['nowhere', 'nowhere'])
+})
+
+test('a reset with a container on Force direct reported meanwhile writes twice, and answers ok when the second fails', LIMIT, async () => {
+  for (const failing of [false, true]) {
+    const w = await session(onForced(), listsOld())
+    await damage(w)
+    const { set } = w.ctx.browser.storage.local
+    let n = 0
+    w.ctx.browser.storage.local.set = async (/** @type {any} */ o) => {
+      if (!o.containers) return set(o)
+      if (++n === 1) {
+        await set(o)
+        report(w, 'identityUpdated', 'New')
+        return undefined
+      }
+      if (failing) throw new Error('storage took nothing')
+      return set(o)
+    }
+    assert.deepStrictEqual(await told(w, { cmd: 'resetAssignments' }), { ok: true })
+    assert.equal(n, 2)
+    assert.deepStrictEqual(sentBy(w), STOPPED)
+    assert.deepStrictEqual(sentBy(await restarted(w, 'New')).slice(0, 2), failing ? ['direct', 'direct'] : ['nowhere', 'nowhere'])
+  }
+})
+
+test('one container on an exit that is reported while a reset is written makes it write once', LIMIT, async () => {
+  const w = await session(HAD, listsOld())
+  await damage(w)
+  const { set } = w.ctx.browser.storage.local
+  let n = 0
+  w.ctx.browser.storage.local.set = async (/** @type {any} */ o) => {
+    if (o.containers && ++n === 1) {
+      await set(o)
+      report(w, 'identityRemoved', 'Old')
+      return undefined
+    }
+    return set(o)
+  }
+  assert.deepStrictEqual(await told(w, { cmd: 'resetAssignments' }), { ok: true })
+  assert.equal(n, 1)
+})
+
+test('a reset that storage does not take leaves the settings as damaged as they were', LIMIT, async () => {
+  const w = await session(onForced(), listsOld())
+  await damage(w)
+  failWrites(w, 1)
+  assert.equal((await told(w, { cmd: 'resetAssignments' })).ok, false)
+  const before = JSON.stringify(w.store)
+  report(w, 'identityUpdated', 'New')
+  await w.advance(20)
+  assert.equal(JSON.stringify(w.store), before)
+})
+
+/** @param {string} [host] the word of the page @param {string} [name] @param {string} [id] */
+const turnOn = (host = 'none', name = 'Old', id = SIX) => ({ cmd: 'forceDirect', cookieStoreId: id, name, host })
+const TAKEN_OVER = { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+const NOT_YET = { ok: false, code: 'starting', error: fmt.STARTING.text }
+const ALONE = { ...HAD, containers: { [OTHER]: ON_EXIT } }
+const RELAYED = { provider: 'mullvad', ...RELAY }
+
+// what can stand for a number: the word for it, and the record the press leaves
+/** @type {[string, string, any, string, string[]][]} */
+const STANDING = [
+  ['nothing', 'none', { ...HAD, containers: { [OTHER]: ON_EXIT } }, 'only', []],
+  ['nothing in a profile with no salt', 'none', { containers: {} }, 'only', []],
+  ['allowed without an exit', 'none', { ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: [], now: 'Old', bare: 'yes', was: [EXIT.host] }) } }, 'yes', [EXIT.host]],
+  ['an exit', ON_EXIT.host, HAD, 'only', [ON_EXIT.host]],
+  ['an exit on a used number', ON_EXIT.host, { ...HAD, kept: { [SIX]: ENDED } }, 'yes', [ON_EXIT.host]],
+  ['a server', RELAY.host, { ...HAD, containers: { [SIX]: RELAYED } }, 'only', [RELAY.host]],
+  ['Tor', TOR.host, { ...HAD, containers: { [SIX]: TOR } }, 'only', [TOR.host]],
+  ['no provider', 'unreadable', { ...HAD, containers: { [SIX]: {} } }, 'only', []],
+  ['text', 'unreadable', { ...HAD, containers: { [SIX]: 'direct' } }, 'only', []],
+  ['the word with an address', 'unreadable', { ...HAD, containers: { [SIX]: { ...FORCED, ip: '203.0.113.5', port: 1080 } } }, 'only', []],
+  ['the word with no record', 'unreadable', { ...HAD, containers: { [SIX]: FORCED } }, 'only', []],
+  ['an exit called none', 'unreadable', { ...HAD, containers: { [SIX]: { ...ON_EXIT, host: 'none' } } }, 'only', ['none']],
+  ['an exit called closed', 'unreadable', { ...HAD, containers: { [SIX]: { ...ON_EXIT, host: 'closed' } } }, 'only', ['closed']],
+  ['a mark alone', 'closed', { ...HAD, containers: { [SIX]: MARK } }, 'yes', []],
+  ['a record alone', 'closed', { ...HAD, containers: { [OTHER]: ON_EXIT }, kept: { [SIX]: ENDED } }, 'yes', []],
+  ['blocked, its exit stored', 'closed', { ...HAD, kept: { [SIX]: by({ ask: ['Old'], now: 'Bank', was: [] }) } }, 'yes', [ON_EXIT.host]],
+  ['blocked, was on Force direct', 'closed', { ...HAD, containers: { [SIX]: FORCED }, kept: { [SIX]: chose('only', 'Bank') } }, 'yes', []],
+  ['Force direct', 'direct', onForced(), 'only', []],
+  ['Force direct on a used number', 'direct', onForced('yes'), 'yes', []]
+]
+// as a page has it from getState
+/** @param {any} w @param {string} [id] @returns {string} */
+const wordOn = (w, id = SIX) => {
+  if (w.eval(`removed.has('${id}')`)) return 'closed'
+  const c = w.eval(`state.containers['${id}']`)
+  return !c ? 'none' : c.provider === 'direct' ? 'direct' : ['', undefined, 'none', 'closed'].includes(c.host) ? 'unreadable' : c.host
+}
+const WORDS = ['closed', 'none', 'direct', 'unreadable', ON_EXIT.host, RELAY.host, TOR.host, '', undefined, null, 5, {}]
+
+// answers, storage and what is held, to see that a refusal changed nothing
+/** @param {any} w */
+const allOf = w => JSON.stringify([w.store, sentBy(w), sentBy(w, OTHER), w.webrtc, w.prediction, w.eval('[[...removed], [...letGo], [...made], [...heldExit.keys()]]')])
+
+test('Force direct is turned on by its press from everything that can stand for a container, in one write with its record', LIMIT, async () => {
+  for (const [what, word, store, direct, was] of STANDING) {
+    const w = await session(store, listsOld())
+    const sets = writes(w)
+    assert.deepStrictEqual(await told(w, turnOn(word)), { ok: true }, what)
+    for (const ms of [0, 1, 3500, 6000]) {
+      await w.advance(ms)
+      assert.deepStrictEqual(sentBy(w), IN_FORCE, what)
+    }
+    assert.equal(sets.length, 1, what)
+    assert.ok(sets[0].includes('kept') && (store.nameSalt || sets[0].includes('nameSalt')), what)
+    const record = by({ ask: [], now: 'Old', was }, w.store.nameSalt)
+    assert.deepStrictEqual([w.store.containers[SIX], w.store.kept[SIX]], [FORCED, { ...record, direct }], what)
+    assert.deepStrictEqual([...await laterStarts(w, 'Old'), ...await laterStarts(w, 'New')], [...STAYS, ...SHUT], what)
+  }
+})
+
+test('the record a press for Force direct leaves never allows as well, and is one that its reader takes', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const w = await session(store, listsOld())
+    await told(w, turnOn(word))
+    const record = w.store.kept[SIX]
+    assert.deepStrictEqual([Object.keys(record).sort(), 'bare' in w.eval(`kept['${SIX}']`)], [['ask', 'direct', 'now', 'was'], false], what)
+    assert.deepStrictEqual({ ...w.ctx.providers.keptRecord(record) }.direct, record.direct, what)
+    const { nameSalt } = w.store
+    assert.deepStrictEqual(['Old', 'New'].map(name => w.ctx.providers.judgeRecord(record, FORCED, hashed(name, nameSalt))), ['stored', 'shut'], what)
+  }
+})
+
+test('until the read after its press nothing leaves a container that had no exit, and one with an exit stays on it', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const w = await session(store, listsOld())
+    const before = meets(w, SIX)
+    const meanwhile = before === 'direct' ? 'nowhere' : before
+    const met = await during(w, SIX, w.message(turnOn(word), SETTINGS))
+    assert.deepStrictEqual(met.filter((x, i) => x !== met[i - 1]), before === 'null' ? ['null'] : [...new Set([before, meanwhile]), 'null'], what)
+    // the read fails, and a later one works
+    const other = await session(store, listsOld())
+    at(other, 'written', () => {
+      other.failReads = 99
+    })
+    assert.deepStrictEqual([await told(other, turnOn(word)), meets(other, SIX)], [{ ok: true }, meanwhile], what)
+    other.failReads = 0
+    await other.advance(60_000)
+    assert.deepStrictEqual([sentBy(other), ...await laterStarts(other, 'Old')], [IN_FORCE, ...STAYS], what)
+  }
+})
+
+test('a press for Force direct says what its page showed there, and any other word changes nothing', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const said of WORDS) {
+      if (said === word) continue
+      const w = await session(store, listsOld())
+      const before = allOf(w)
+      assert.deepStrictEqual(await told(w, { ...turnOn(), host: said }), TAKEN_OVER, `${what}: ${said}`)
+      await w.advance(50)
+      assert.equal(allOf(w), before, `${what}: ${said}`)
+    }
+  }
+})
+
+test('a blocked number is put on Force direct from Settings only, everything else from the popup too', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const w = await session(store, listsOld())
+    const before = allOf(w)
+    const out = { ...await w.message(turnOn(word), POPUP) }
+    if (word === 'closed') assert.deepStrictEqual([out, allOf(w)], [{ ok: false, error: 'refused' }, before], what)
+    else assert.deepStrictEqual([out, sentBy(w)], [{ ok: true }, IN_FORCE], what)
+  }
+  // blocked while the press waits for its turn
+  const list = listsOld()
+  const w = await session(onForced(), list)
+  const release = holdQueue(w)
+  const out = w.message(turnOn('direct'), POPUP)
+  await rename(w, list, 'New')
+  list[SIX] = 'Old'
+  release()
+  assert.deepStrictEqual([{ ...await out }, sentBy(w)], [TAKEN_OVER, STOPPED])
+})
+
+test('a press for Force direct that cannot be taken says why and changes nothing', LIMIT, async () => {
+  const ROW = { ok: false, error: 'bad assignment', code: 'row' }
+  /** @param {string} what @param {any} w @param {any} msg @param {any} says */
+  const refuses = async (what, w, msg, says) => {
+    const before = allOf(w)
+    assert.deepStrictEqual(await told(w, msg), says, what)
+    await w.advance(50)
+    assert.equal(allOf(w), before, what)
+  }
+  const w = await session(HAD, listsOld())
+  for (const id of ['firefox-default', 'firefox-private', 'firefox-container-', 'firefox-container-6 ', 'firefox-container-x', '__proto__', '', 6, null, undefined, [SIX]]) {
+    await refuses(`row ${id}`, w, { ...turnOn(), cookieStoreId: id }, ROW)
+  }
+  await refuses('gone', w, turnOn('none', 'Old', CLOSED), NOT_THERE)
+  for (const name of ['New', 'old', '', undefined, null, 5]) await refuses(`changed ${name}`, w, { ...turnOn(ON_EXIT.host), name }, RENAMED)
+  const { query } = w.ctx.browser.contextualIdentities
+  for (const list of [async () => null, async () => {
+    throw new Error('Contextual identities are currently disabled')
+  }]) {
+    w.ctx.browser.contextualIdentities.query = list
+    await refuses('unsaid', w, turnOn(ON_EXIT.host), NOT_SAID)
+  }
+  // it answers the first look and not the one in the queue
+  for (const [then, says] of /** @type {[any, any][]} */ ([[null, NOT_SAID], [[], NOT_THERE], [[{ cookieStoreId: SIX, name: 'New' }], RENAMED], [[{ cookieStoreId: SIX, name: 5 }], RENAMED]])) {
+    let n = 0
+    w.ctx.browser.contextualIdentities.query = async () => n++ ? then : query()
+    await refuses(`then ${JSON.stringify(then)}`, w, turnOn(ON_EXIT.host), says)
+  }
+  w.ctx.browser.contextualIdentities.query = query
+  await w.set({ containers: 'x' })
+  await w.advance(50)
+  await refuses('damaged', w, turnOn(ON_EXIT.host), REFUSED)
+
+  // found by the press itself
+  const late = await session(HAD, listsOld())
+  late.store.containers = 'x'
+  assert.deepStrictEqual([await told(late, turnOn(ON_EXIT.host)), late.store.containers], [REFUSED, 'x'])
+})
+
+test('Force direct is not turned on before the first read, nor before Firefox has listed its containers once', LIMIT, async () => {
+  const early = world(JSON.parse(JSON.stringify(ALONE)))
+  early.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'Old' }]
+  early.failReads = 1
+  const out = await told(early, turnOn())
+  assert.deepStrictEqual([out, early.store.containers, early.store.kept], [NOT_YET, ALONE.containers, undefined])
+
+  for (const how of ['refuses', 'no list']) {
+    const w = world(JSON.parse(JSON.stringify(ALONE)))
+    const answers = async () => [{ cookieStoreId: SIX, name: 'Old' }]
+    w.ctx.browser.contextualIdentities.query = async () => {
+      if (how === 'no list') return null
+      throw new Error('Contextual identities are currently disabled')
+    }
+    await w.advance(50)
+    w.ctx.browser.contextualIdentities.query = answers
+    assert.deepStrictEqual([await told(w, turnOn()), w.store.containers], [NOT_YET, ALONE.containers], how)
+    // asked again on the tick, until it answers
+    w.fire('alarm', { name: 'tick' })
+    await w.advance(50)
+    let asked = 0
+    w.ctx.browser.contextualIdentities.query = async () => {
+      asked++
+      return answers()
+    }
+    w.fire('alarm', { name: 'tick' })
+    await w.advance(50)
+    assert.equal(asked, 0, how)
+    assert.deepStrictEqual([await told(w, turnOn()), sentBy(w)], [{ ok: true }, IN_FORCE], how)
+  }
+})
+
+test('only the popup and Settings turn Force direct on, and neither does while the settings are damaged', LIMIT, async () => {
+  const tab = { id: 4, cookieStoreId: SIX }
+  const own = 'bulkhead@test'
+  const REFUSES = { ok: false, error: 'refused' }
+  /** @type {[string, any][]} */
+  const others = [
+    ['a page of a site', { id: own, url: 'https://example.com/', tab }],
+    ['a page of a site with no tab', { id: own, url: 'https://example.com/' }],
+    ['no address', { id: own, tab }],
+    ['another extension', { id: 'other@test', url: 'moz-extension://11111111-2222-3333-4444-555555555555/popup.html' }],
+    ['another extension, under an address of ours', { id: 'other@test', url: `${BASE}popup/popup.html` }],
+    ['the blocked page', { id: own, url: `${BASE}blocked/blocked.html?reason=x`, tab }],
+    ['the background page', { id: own, url: `${BASE}_generated_background_page.html` }],
+    ['the popup, spelled another way', { id: own, url: `${BASE}popup//popup.html`, tab }],
+    ['the popup in capitals', { id: own, url: `${BASE}popup/POPUP.html`, tab }],
+    ['the tail', { id: own, url: `${BASE}tail.html`, tab }]
+  ]
+  const w = await session(ALONE, listsOld())
+  const before = allOf(w)
+  for (const [what, sender] of others) {
+    assert.deepStrictEqual({ ...await w.message(turnOn(), sender) }, REFUSES, what)
+    await w.advance(50)
+    assert.equal(allOf(w), before, what)
+  }
+  // known by address, so in a tab they are what they are in the toolbar
+  for (const url of [`${BASE}popup/popup.html?x#y`, `${BASE}popup/popup.html`, `${BASE}options/options.html`]) {
+    const on = await session(ALONE, listsOld())
+    assert.deepStrictEqual([{ ...await on.message(turnOn(), { id: own, url, tab }) }, sentBy(on)], [{ ok: true }, IN_FORCE], url)
+  }
+  await damage(w)
+  // said ahead of anything about the row or its name
+  for (const sender of [SETTINGS, POPUP]) {
+    for (const over of [{}, { name: 'New' }, { cookieStoreId: 'firefox-default' }]) assert.deepStrictEqual({ ...await w.message({ ...turnOn(), ...over }, sender) }, REFUSED)
+  }
+  assert.equal(w.store.containers, 'x')
+})
+
+test('nothing in storage puts a container on Force direct with no press but its exact entry with the record of one', LIMIT, async () => {
+  const entries = [FORCED, { ...FORCED, gone: true }, { provider: 'Direct' }, { provider: ['direct'] }, 'direct', { direct: true }, [FORCED]]
+  const records = [undefined, chose('only', 'New'), { ...chose(), bare: 'yes' }, { ...chose(), direct: true }, { ...chose(), ask: [hashed('Old')] }, { ...chose(), now: null }]
+  for (const entry of entries) {
+    for (const record of records) {
+      const label = JSON.stringify([entry, record])
+      const w = await session({ ...HAD, containers: { [SIX]: entry }, ...(record ? { kept: { [SIX]: record } } : {}) }, listsOld())
+      assert.notDeepStrictEqual(sentBy(w)[0], 'null', label)
+      // and any other command leaves it so
+      for (const msg of [{ cmd: 'probe', cookieStoreId: SIX }, { cmd: 'setStrict', on: false }, { cmd: 'assign', cookieStoreId: SIX, host: 'direct', name: 'Old' }, { cmd: 'setFlag', name: 'forceDirect', on: true }]) {
+        await w.message(msg, SETTINGS)
+        assert.notEqual(sentBy(w)[0], 'null', label)
+      }
+    }
+  }
+})
+
+test('of two pages that press for one container the later is told that another thing is set there now', LIMIT, async () => {
+  // both are drawn and pressed before either is stored
+  const inTurn = async (/** @type {any} */ w, /** @type {any} */ first, /** @type {any} */ second) => {
+    const release = holdQueue(w)
+    const a = w.message(first, POPUP)
+    await w.advance(0)
+    const b = w.message(second, SETTINGS)
+    await w.advance(0)
+    release()
+    return [{ ...await a }, { ...await b }]
+  }
+  const toExit = { cmd: 'assign', cookieStoreId: SIX, host: `custom:${SPARE.id}`, name: 'Old' }
+  const off = (/** @type {string} */ host) => ({ cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'Old', host })
+  let w = await session(ALONE, listsOld())
+  assert.deepStrictEqual([await inTurn(w, turnOn(), turnOn()), sentBy(w)], [[{ ok: true }, TAKEN_OVER], IN_FORCE])
+  w = await session(ALONE, listsOld())
+  assert.deepStrictEqual([await inTurn(w, toExit, turnOn()), fares(w)], [[{ ok: true }, TAKEN_OVER], SPARE.host])
+  // the exit was picked for a number that was new
+  w = await session(ALONE, listsOld())
+  assert.deepStrictEqual([await inTurn(w, turnOn(), toExit), sentBy(w)], [[{ ok: true }, NOT_THERE], IN_FORCE])
+  w = await session(HAD, listsOld())
+  assert.deepStrictEqual([await inTurn(w, toExit, turnOn(ON_EXIT.host)), fares(w)], [[{ ok: true }, TAKEN_OVER], SPARE.host])
+  w = await session(HAD, listsOld())
+  assert.deepStrictEqual([await inTurn(w, turnOn(ON_EXIT.host), off(ON_EXIT.host)), sentBy(w)], [[{ ok: true }, TAKEN_OVER], IN_FORCE])
+  w = await session(HAD, listsOld())
+  assert.deepStrictEqual([await inTurn(w, off(ON_EXIT.host), turnOn(ON_EXIT.host)), fares(w)], [[{ ok: true }, TAKEN_OVER], 'direct'])
+  w = await session(onForced(), listsOld())
+  assert.deepStrictEqual([await inTurn(w, toExit, off('direct')), fares(w)], [[{ ok: true }, TAKEN_OVER], SPARE.host])
+  w = await session(onForced(), listsOld())
+  assert.deepStrictEqual([await inTurn(w, off('direct'), turnOn('direct')), fares(w)], [[{ ok: true }, TAKEN_OVER], 'direct'])
+})
+
+test('Force direct is taken off to no exit only by a page that showed it, or that showed no word', LIMIT, async () => {
+  const off = (/** @type {any} */ host) => ({ cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'Old', host })
+  for (const [said, out, fared] of /** @type {[any, any, string][]} */ ([['direct', { ok: true }, 'direct'], ['', { ok: true }, 'direct'], [undefined, { ok: true }, 'direct'], [ON_EXIT.host, TAKEN_OVER, 'forced']])) {
+    const w = await session(onForced(), listsOld())
+    assert.deepStrictEqual([await told(w, off(said)), fares(w)], [out, fared], String(said))
+  }
+  const w = await session(HAD, listsOld())
+  assert.deepStrictEqual([await told(w, off('direct')), fares(w)], [TAKEN_OVER, EXIT.host])
+})
+
+test('the listener that stays last is moved when Force direct is the first thing assigned', LIMIT, async () => {
+  const w = await session({ containers: {} }, listsOld())
+  await w.advance(1000)
+  const before = w.eval('tailMovedAt')
+  assert.deepStrictEqual(await told(w, turnOn()), { ok: true })
+  assert.deepStrictEqual([before < w.now, w.eval('tailMovedAt')], [true, w.now])
+})
+
+/** @type {[string, (w: any, list: Record<string, string>) => void, any][]} */
+const MEANWHILE = [
+  ['made', (w, list) => {
+    list[SIX] = 'New'
+    report(w, 'identityCreated', 'New')
+  }, NOT_THERE],
+  ['made under the same name', w => report(w, 'identityCreated', 'Old'), NOT_THERE],
+  ['deleted', (w, list) => {
+    delete list[SIX]
+    report(w, 'identityRemoved', 'Old')
+  }, NOT_THERE],
+  ['renamed', (w, list) => {
+    list[SIX] = 'New'
+    report(w, 'identityUpdated', 'New')
+  }, RENAMED],
+  ['renamed, and named back', (w) => {
+    report(w, 'identityUpdated', 'New')
+    report(w, 'identityUpdated', 'Old')
+  }, RENAMED]
+]
+
+test('what Firefox reports while Force direct is being written undoes the press, whatever stood there', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const [event, happens, says] of MEANWHILE) {
+      for (const stored of [false, true]) {
+        const label = `${what}, ${event}, ${stored}`
+        const list = listsOld()
+        const w = await session(store, list)
+        const before = JSON.stringify(w.store.containers[SIX])
+        inWrite(w, stored, () => happens(w, list))
+        assert.deepStrictEqual(await told(w, turnOn(word)), says, label)
+        assert.notEqual(sentBy(w)[0], 'null', label)
+        await w.advance(50)
+        assert.notEqual(sentBy(w)[0], 'null', label)
+        if (event !== 'deleted') assert.equal(JSON.stringify(w.store.containers[SIX]), before, label)
+        for (const next of ['Old', 'New', undefined]) {
+          for (const fared of await laterStarts(w, next)) assert.notEqual(fared, 'forced', `${label} ${next}`)
+        }
+      }
+    }
+  }
+  // one that is there since the start only, with no event
+  for (const [, happens, says] of MEANWHILE) {
+    const list = { ...LISTS }
+    const w = await session(ALONE, list)
+    list[SIX] = 'Old'
+    inWrite(w, true, () => happens(w, list))
+    assert.deepStrictEqual([await told(w, turnOn()), sentBy(w)[0], w.store.containers], [says, 'direct', ALONE.containers])
+  }
+  // a new colour is no other name
+  const w = await session(ALONE, listsOld())
+  inWrite(w, true, () => report(w, 'identityUpdated', 'Old'))
+  assert.deepStrictEqual([await told(w, turnOn()), sentBy(w)], [{ ok: true }, IN_FORCE])
+})
+
+test('an undo that storage does not take leaves the container blocked, and the record of the press goes with the next write', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const [event, happens] of MEANWHILE) {
+      const label = `${what}, ${event}`
+      const list = listsOld()
+      const w = await session(store, list)
+      inWrite(w, true, () => {
+        happens(w, list)
+        failWrites(w, 1)
+      })
+      const out = await told(w, turnOn(word)).catch(() => ({ ok: false }))
+      assert.equal(out.ok, false, label)
+      assert.notEqual(sentBy(w)[0], 'null', label)
+      await w.advance(6000)
+      assert.deepStrictEqual(sentBy(w), STOPPED, label)
+      for (const next of ['Old', 'New', undefined]) {
+        for (const fared of await laterStarts(w, next)) assert.notEqual(fared, 'forced', `${label} ${next}`)
+      }
+    }
+  }
+})
+
+test('what Firefox reports between a press for Force direct and its read blocks the container for good', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const [event, happens] of MEANWHILE) {
+      const label = `${what}, ${event}`
+      const list = listsOld()
+      const w = await session(store, list)
+      at(w, 'written', () => {
+        w.failReads = 99
+      })
+      assert.deepStrictEqual(await told(w, turnOn(word)), { ok: true }, label)
+      happens(w, list)
+      assert.deepStrictEqual(sentBy(w), STOPPED, label)
+      w.failReads = 0
+      await w.advance(60_000)
+      assert.deepStrictEqual([sentBy(w), Boolean((w.store.kept[SIX] || {}).direct)], [STOPPED, false], label)
+      for (const next of ['Old', 'New', undefined]) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+    }
+  }
+})
+
+test('a press for Force direct that storage does not take leaves everything as it was, and the next one is taken', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const w = await session(store, listsOld())
+    const before = allOf(w)
+    const mend = failWrites(w, Infinity)
+    assert.equal(await w.message(turnOn(word), SETTINGS).then(() => 'taken', () => 'threw'), 'threw', what)
+    assert.equal(allOf(w), before, what)
+    mend()
+    await w.advance(6000)
+    assert.equal(allOf(w), before, what)
+    const next = await laterStarts(w, 'Old')
+    if (word !== 'direct') assert.equal(next.includes('forced'), false, what)
+    assert.deepStrictEqual([await told(w, turnOn(word)), sentBy(w)], [{ ok: true }, IN_FORCE], what)
+  }
+})
+
+/** @type {[string, any][]} */
+const PRESSES_ON = [
+  ['an exit', { ...TO_EXIT }], ['Tor', { ...TO_EXIT, host: 'tor:tor' }],
+  ['no exit', { cmd: 'unassign', cookieStoreId: SIX, gone: false, host: 'direct' }], ['Force direct', turnOn('direct')]
+]
+
+test('a press that finds another name in Firefox\'s list ends Force direct, in storage too, whichever name its page showed', LIMIT, async () => {
+  for (const [what, msg] of PRESSES_ON) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      for (const shown of ['Old', 'New']) {
+        for (const failing of [false, true]) {
+          const label = `${what}, ${direct}, ${shown}, ${failing}`
+          const list = listsOld()
+          const w = await session(onForced(direct), list)
+          assert.deepStrictEqual(sentBy(w), IN_FORCE, label)
+          list[SIX] = 'New'
+          const mend = failing ? failWrites(w, Infinity) : () => {}
+          const out = await told(w, { ...msg, name: shown }).catch(() => ({ ok: false, code: 'threw' }))
+          const taken = shown === 'New' && msg.cmd === 'assign'
+          const says = !taken ? shown === 'New' && msg.cmd === 'forceDirect' ? MADE : RENAMED : failing ? { ok: false, code: 'threw' } : { ok: true }
+          assert.deepStrictEqual(out, says, label)
+          if (!taken || failing) {
+            assert.deepStrictEqual(sentBy(w), STOPPED, label)
+            // Firefox still has the new name at the next start, and nothing was stored
+            if (failing) assert.deepStrictEqual(await laterStarts(w, 'New'), SHUT, label)
+            mend()
+            await w.advance(6000)
+            assert.deepStrictEqual([sentBy(w), Boolean(w.store.kept[SIX].direct), w.store.containers[SIX]], [STOPPED, false, FORCED], label)
+            for (const next of ['New', 'Old']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+          } else assert.notEqual(sentBy(w)[0], 'null', label)
+        }
+      }
+    }
+  }
+})
+
+test('the first look at Firefox\'s list ends Force direct where it has another name than the start had', LIMIT, async () => {
+  const w = world(JSON.parse(JSON.stringify(onForced())))
+  let n = 0
+  w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: n++ ? 'New' : 'Old' }]
+  await w.advance(50)
+  assert.deepStrictEqual([sentBy(w), Boolean(w.store.kept[SIX].direct)], [STOPPED, false])
+  assert.deepStrictEqual(await laterStarts(w, 'Old'), SHUT)
+})
+
+test('a container with an exit whose number went to another one unseen is not put on Force direct under the new name', LIMIT, async () => {
+  for (const kept of [undefined, { [SIX]: ENDED }]) {
+    for (const shown of ['an event', 'a new colour of the new one', 'nothing']) {
+      const label = `${shown} ${JSON.stringify(kept)}`
+      const list = listsOld()
+      const w = await session({ ...HAD, ...(kept ? { kept } : {}) }, list)
+      list[SIX] = 'New'
+      if (shown === 'an event') report(w, 'identityCreated', 'New')
+      if (shown === 'a new colour of the new one') report(w, 'identityUpdated', 'New')
+      await w.advance(50)
+      const before = w.store.containers[SIX]
+      const word = shown === 'an event' ? 'closed' : ON_EXIT.host
+      assert.deepStrictEqual([await told(w, turnOn(word, 'New')), w.store.containers[SIX]], [MADE, before], label)
+      assert.notEqual(sentBy(w)[0], 'null', label)
+      // a reload of Bulkhead sees whatever is listed then, unless the creation was stored
+      const reload = await restarted(w, 'New', false)
+      const again = await told(reload, turnOn(fares(reload) === 'nowhere' ? 'closed' : ON_EXIT.host, 'New'))
+      assert.deepStrictEqual(again, shown === 'an event' ? MADE : { ok: true }, label)
+      const next = await restarted(w, 'New')
+      assert.deepStrictEqual(await told(next, turnOn(fares(next) === 'nowhere' ? 'closed' : ON_EXIT.host, 'New')), { ok: true }, label)
+      assert.deepStrictEqual([sentBy(next), ...await laterStarts(next, 'New'), ...await laterStarts(next, 'Old')], [IN_FORCE, ...STAYS, ...SHUT], label)
+    }
+  }
+})
+
+test('a container that never had an exit is put on Force direct under its new name, and one that had one waits for a restart', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session(ALONE, list)
+  await rename(w, list, 'New')
+  assert.deepStrictEqual([await told(w, turnOn('none', 'New')), sentBy(w)], [{ ok: true }, IN_FORCE])
+  // and again after the block of a rename
+  await rename(w, list, 'Newer')
+  assert.deepStrictEqual([sentBy(w), await told(w, turnOn('closed', 'Newer')), sentBy(w)], [STOPPED, { ok: true }, IN_FORCE])
+
+  for (const taken of ['on it', 'taken off', 'reset']) {
+    const named_ = listsOld()
+    const had = await session(HAD, named_)
+    if (taken === 'taken off') await told(had, { cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'Old' })
+    if (taken === 'reset') {
+      await damage(had)
+      await told(had, { cmd: 'resetAssignments' })
+    }
+    await rename(had, named_, 'New')
+    const word = taken === 'on it' ? ON_EXIT.host : 'none'
+    const before = allOf(had)
+    assert.deepStrictEqual([await told(had, turnOn(word, 'New')), allOf(had)], [MADE, before], taken)
+    // back under the name it had, it is the one it was
+    await rename(had, named_, 'Old')
+    assert.deepStrictEqual([await told(had, turnOn(word)), sentBy(had)], [{ ok: true }, IN_FORCE], taken)
+  }
+  // one that is only held for a blocked number counts the same
+  const held = listsOld()
+  const shut = await session({ ...HAD, kept: { [SIX]: by({ ask: ['Old'], now: 'Bank', was: [] }) } }, held)
+  await rename(shut, held, 'New')
+  assert.deepStrictEqual([await told(shut, turnOn('closed', 'New')), sentBy(shut)], [MADE, STOPPED])
+  // the exit goes with the press that is taken, since its tabs are direct by it
+  const after = listsOld()
+  const x = await session(HAD, after)
+  await told(x, turnOn(ON_EXIT.host))
+  await rename(x, after, 'New')
+  assert.deepStrictEqual([await told(x, turnOn('closed', 'New')), sentBy(x)], [{ ok: true }, IN_FORCE])
+})
+
+test('a number given out twice since Bulkhead started is not put on Force direct before Firefox restarts', LIMIT, async () => {
+  /** @type {[string, string, any, (w: any, list: Record<string, string>) => Promise<void>][]} */
+  const twice = [
+    ['nothing, deleted and made', 'none', ALONE, async (w, list) => {
+      await drop(w, list, SIX, 'Old')
+      await make(w, list, SIX, 'Old')
+    }],
+    ['nothing, made again', 'none', ALONE, (w, list) => make(w, list, SIX, 'Old')],
+    ['an exit, made again', 'closed', HAD, (w, list) => make(w, list, SIX, 'Old')],
+    ['an exit, deleted and made', 'closed', HAD, async (w, list) => {
+      await drop(w, list, SIX, 'Old')
+      await make(w, list, SIX, 'Old')
+    }],
+    ['Force direct, made again', 'closed', onForced(), (w, list) => make(w, list, SIX, 'Old')]
+  ]
+  for (const [what, word, store, happens] of twice) {
+    const list = listsOld()
+    const w = await session(store, list)
+    await happens(w, list)
+    const before = allOf(w)
+    assert.deepStrictEqual([await told(w, turnOn(word)), allOf(w)], [MADE, before], what)
+    // the note of it is stored where the number had something
+    const reload = await restarted(w, 'Old', false)
+    assert.deepStrictEqual(await told(reload, turnOn(word)), word === 'closed' ? MADE : { ok: true }, what)
+    const next = await restarted(w, 'Old')
+    assert.deepStrictEqual([await told(next, turnOn(word)), sentBy(next), ...await laterStarts(next, 'Old')], [{ ok: true }, IN_FORCE, ...STAYS], what)
+  }
+  // one made for the first time is new
+  const list = { ...LISTS }
+  const w = await session(ALONE, list)
+  await make(w, list, SIX, 'New')
+  assert.deepStrictEqual([await told(w, turnOn('none', 'New')), sentBy(w)], [{ ok: true }, IN_FORCE])
+})
+
+test('what Firefox reports before it has listed its containers counts for the press as well', LIMIT, async () => {
+  for (const event of ['identityCreated', 'identityRemoved']) {
+    const w = world(JSON.parse(JSON.stringify(ALONE)))
+    /** @type {((list: any[]) => void)[]} */
+    const waiting = []
+    w.ctx.browser.contextualIdentities.query = () => new Promise(resolve => waiting.push(resolve))
+    await w.advance(1100)
+    report(w, event, 'New')
+    // asked before the report, so it still has the one before
+    for (const answer of waiting) answer([{ cookieStoreId: SIX, name: 'Old' }])
+    await w.advance(50)
+    w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'Old' }]
+    assert.deepStrictEqual([await told(w, turnOn()), w.store.containers], [MADE, ALONE.containers], event)
+  }
+})
+
+test('a container listed since the start only counts as new where nothing stands for its number', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const list = { ...LISTS }
+    const w = await session(store, list)
+    // no event says so
+    list[SIX] = 'Old'
+    const fresh = word === 'none' && !store.kept
+    assert.deepStrictEqual(await told(w, turnOn(wordOn(w))), fresh ? { ok: true } : MADE, what)
+    assert.deepStrictEqual(sentBy(w)[0] === 'null', fresh, what)
+  }
+})
+
+test('a container that was on an exit and is chosen for Force direct after a restart counts what it had before', LIMIT, async () => {
+  for (const [had, word, on] of /** @type {[any, string, string][]} */ ([[ON_EXIT, ON_EXIT.host, 'exit'], [TOR, TOR.host, 'tor']])) {
+    const list = listsOld()
+    const w = await session({ ...HAD, containers: { [SIX]: had } }, list)
+    await make(w, list)
+    assert.equal(w.eval(`removedOn.get('${SIX}')`), on)
+    assert.deepStrictEqual(await told(w, turnOn('closed', 'New')), MADE)
+    const next = await restarted(w, 'New')
+    assert.deepStrictEqual([await told(next, turnOn('closed', 'New')), sentBy(next), next.store.kept[SIX].was], [{ ok: true }, IN_FORCE, [word]])
+    list[SIX] = 'New'
+    report(next, 'identityRemoved', 'New')
+    await next.advance(50)
+    assert.deepStrictEqual(sentBy(next), STOPPED)
+  }
+})
+
+test('pressing again for Force direct leaves it in force when the read after it fails, and a way off it is then in force at once', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    const w = await session(onForced(direct), listsOld())
+    at(w, 'written', () => {
+      w.failReads = 99
+    })
+    assert.deepStrictEqual([await told(w, turnOn('direct')), sentBy(w)], [{ ok: true }, IN_FORCE])
+    w.failReads = 0
+    await w.advance(60_000)
+    assert.deepStrictEqual([sentBy(w), w.store.kept[SIX].direct], [IN_FORCE, direct])
+    // the record of a choice alone goes with it
+    assert.deepStrictEqual([await told(w, { cmd: 'unassign', cookieStoreId: SIX, gone: false, name: 'Old', host: 'direct' }), fares(w), SIX in w.store.kept], [{ ok: true }, 'direct', direct === 'yes'])
+  }
+})
+
+test('a container put on Force direct is still on it once damaged assignments are saved, and off it once they are reset', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const cmd of ['saveAssignments', 'resetAssignments']) {
+      const w = await session(store, listsOld())
+      await told(w, turnOn(word))
+      await damage(w)
+      assert.deepStrictEqual(sentBy(w), IN_FORCE, what)
+      assert.deepStrictEqual(await told(w, { cmd }), { ok: true }, what)
+      await w.advance(50)
+      const saved = cmd === 'saveAssignments'
+      assert.deepStrictEqual([sentBy(w)[0], ...await laterStarts(w, 'Old')], saved ? ['null', ...STAYS] : ['direct', 'direct', 'direct', 'direct'], `${what} ${cmd}`)
+    }
+  }
+})
+
+test('Firefox is asked again for its containers where the read that follows its answer fails', LIMIT, async () => {
+  const { w, ff } = await listless({ containers: { [SIX]: FORCED }, kept: { [SIX]: chose() } }, 'refuses')
+  ff.list = { [SIX]: 'Old' }
+  w.failReads = 1
+  await w.advance(3000)
+  assert.deepStrictEqual([w.failReads, sentBy(w)], [0, STOPPED])
+  w.fire('alarm', { name: 'tick' })
+  await w.advance(50)
+  assert.deepStrictEqual(sentBy(w), IN_FORCE)
+})
+
+test('no name is kept in storage by a press for Force direct, and none of a deleted container in memory', LIMIT, async () => {
+  const list = { ...LISTS, [SIX]: 'Zq hunter2' }
+  const w = await session({ containers: {} }, list)
+  await told(w, turnOn('none', 'Zq hunter2'))
+  assert.deepStrictEqual(sentBy(w), IN_FORCE)
+  assert.doesNotMatch(JSON.stringify(w.store), /Zq|hunter2/i)
+  await drop(w, list, SIX, 'Zq hunter2')
+  assert.doesNotMatch(w.eval('JSON.stringify([...seenAs])') + JSON.stringify(w.store), /Zq/)
+})
+
+test('through any order of presses, reports, faults, reloads and starts, Force direct is in force only for the container it was last pressed for', { timeout: 120_000 }, async () => {
+  let inForce = 0
+  let seen = 0
+  /** @type {Record<string, number>} */
+  const said = {}
+  for (let seed = 1; seed <= 80; seed++) {
+    let x = seed * 2654435761 >>> 0
+    const next = (/** @type {number} */ n) => {
+      x = Math.imul(x ^ x >>> 15, 2246822519) + 0x9e3779b9 >>> 0
+      return (x >>> 8) % n
+    }
+    const NAMES = ['Work', 'Bank']
+    const list = { ...LISTS, [SIX]: 'Work' }
+    let w = await session({ ...HAD, containers: seed % 3 ? { [OTHER]: ON_EXIT } : HAD.containers }, list)
+    // whose press still counts, by all Bulkhead was told
+    /** @type {string | undefined} */
+    let owner
+    /** @type {string[]} */
+    const done = []
+    /** @param {string} step */
+    const holdsUp = (step) => {
+      done.push(step)
+      seen++
+      const at = `seed ${seed}: ${done.join(', ')}`
+      const [routed, last, passed] = sentBy(w)
+      if (routed !== 'null' && last !== 'null') {
+        assert.ok(!passed || routed !== 'nowhere', at)
+        return
+      }
+      inForce++
+      assert.deepStrictEqual([owner !== undefined, owner], [true, list[SIX]], at)
+    }
+    const start = async (/** @type {boolean} */ byFirefox) => {
+      w = await session(w.store, list, byFirefox)
+      if (list[SIX] !== undefined && list[SIX] !== owner) owner = undefined
+      holdsUp(byFirefox ? 'Firefox starts' : 'Bulkhead starts')
+    }
+    const event = () => {
+      const what = next(4)
+      const name = NAMES[next(2)]
+      const here = list[SIX]
+      if (here === undefined || what === 0) {
+        list[SIX] = name
+        report(w, 'identityCreated', name)
+        owner = undefined
+      } else if (what === 1) {
+        delete list[SIX]
+        report(w, 'identityRemoved', here)
+        owner = undefined
+      } else {
+        list[SIX] = name
+        report(w, 'identityUpdated', name)
+        if (name !== here) owner = undefined
+      }
+      return `${what} ${name}`
+    }
+    for (let i = 0; i < 18; i++) {
+      const here = list[SIX]
+      if (i === 8) await start(false)
+      if (i === 16) await start(true)
+      switch (next(11)) {
+        case 0: case 1: case 2: case 3: {
+          if (here === undefined) break
+          const words = [wordOn(w), 'none', 'closed', 'direct']
+          const word = words[next(3) ? 0 : next(4)]
+          // half of them meet a fault or a report on their way
+          const how = next(6)
+          let meanwhile = ''
+          let changed = false
+          const { local } = w.ctx.browser.storage
+          const { set } = local
+          if (how === 0) inWrite(w, next(2) === 1, () => {
+            const was = list[SIX]
+            meanwhile = event()
+            changed = meanwhile[0] < '2' || list[SIX] !== was
+          })
+          if (how === 1) at(w, 'written', () => {
+            w.failReads = 1 + next(3)
+          })
+          const mend = how === 2 ? failWrites(w, 1) : () => {}
+          const before = owner
+          const out = await told(w, turnOn(word, next(8) ? here : NAMES[next(2)])).catch(() => ({ ok: false, code: 'threw' }))
+          said[out.ok ? 'ok' : out.code] = (said[out.ok ? 'ok' : out.code] || 0) + 1
+          // one that met no write does not wait for a later one
+          if (how < 2) local.set = set
+          assert.ok(!(out.ok && changed), `seed ${seed}: taken over ${meanwhile}`)
+          if (out.ok) owner = here
+          else assert.equal(owner, changed ? undefined : before)
+          holdsUp(`pressed for ${here} ${word} ${how} ${meanwhile} ${out.ok || out.code}`)
+          await w.advance(6000)
+          mend()
+          holdsUp('later')
+          break
+        }
+        case 4: {
+          if (here === undefined) break
+          const out = await told(w, { ...TO_EXIT, name: here, host: next(2) ? 'tor:tor' : TO_EXIT.host }).catch(() => ({ ok: false }))
+          if (out.ok) owner = undefined
+          holdsUp(`an exit for ${here}`)
+          break
+        }
+        case 5: {
+          if (here === undefined) break
+          const out = await told(w, { ...takeOffNew, name: here }).catch(() => ({ ok: false }))
+          if (out.ok) owner = undefined
+          holdsUp(`no exit for ${here}`)
+          break
+        }
+        case 6: case 7:
+          holdsUp(event())
+          await w.advance(50)
+          holdsUp('later')
+          break
+        case 8:
+          // with Bulkhead off
+          if (next(3)) list[SIX] = NAMES[next(2)]
+          else delete list[SIX]
+          await start(next(2) === 1)
+          break
+        case 9:
+          w.failReads = 1 + next(4)
+          if (next(2)) await w.advance(60_000)
+          holdsUp('reads fail')
+          break
+        default:
+          await start(next(2) === 1)
+      }
+    }
+  }
+  assert.ok(inForce > seen / 10, `${inForce} of ${seen}`)
+  for (const code of ['ok', 'exit', 'changed', 'gone', 'made', 'threw']) assert.ok(said[code] > 0, `${code} ${JSON.stringify(said)}`)
+})
+
+// what a page may find in a snapshot, and nothing else
+const SNAPSHOT_KEYS = ['allowLocal', 'blockLog', 'circuits', 'closed', 'containers', 'cookieNoteOff', 'customExits', 'damaged', 'damagedSince', 'dohActive', 'favorites', 'heldDirect', 'hydrateError', 'locks', 'made', 'names', 'prefsAck', 'prefsAckOld', 'privateAllowed', 'ready', 'recents', 'recheckAll', 'relays', 'removed', 'renamed', 'rerouted', 'reroutedTabs', 'strict', 'tab', 'torAboutFolded', 'torEnabled', 'torNoticeDone', 'torPerSite', 'torPorts', 'unlisted', 'unsaved', 'version', 'was', 'wasReset', 'webrtcUnmet']
+const PAGE_KEYS = ['containers', 'damaged', 'damagedSince', 'hydrateError', 'locks', 'ready', 'relays', 'removed', 'reroutedTabs', 'torPerSite', 'torPorts', 'tunnelSuspect', 'wasReset']
+const ON_DIRECT = { ...FORCED_CONFIG, host: 'direct', gate: { open: true, reason: 'forced-direct' } }
+/** @param {string} id @param {number} [tabId] */
+const blockedIn = (id, tabId = 4) => ({ id: 'bulkhead@test', url: `${BASE}blocked/blocked.html?container=${id}`, tab: { id: tabId, cookieStoreId: id } })
+/** @param {any} w @param {string} id @param {number} [tabId] */
+const snapshots = async (w, id, tabId = 4) => {
+  const all = [await w.message({ cmd: 'getState' }, SETTINGS), await w.message({ cmd: 'getState', tabId }, POPUP), await w.message({ cmd: 'getState', tabId }, blockedIn(id, tabId))]
+  return JSON.parse(JSON.stringify(all))
+}
+/** @param {any} w @param {string} id */
+const tabIn = (w, id) => {
+  w.tabs = [{ id: 4, cookieStoreId: id, url: 'https://example.com/' }]
+}
+
+test('the pages are told how a row stands in every state it can be in, by the keys agreed on and no other', LIMIT, async () => {
+  /** @type {[string, string, () => Promise<any>, { entry?: any[], direct?: boolean, taken?: boolean, closed?: boolean, held?: boolean, made?: boolean, unready?: boolean }][]} */
+  const STATES = [
+    ['no exit', SIX, () => session(ALONE, listsOld()), {}],
+    ['allowed without an exit', SIX, () => session({ ...HAD, containers: { [SIX]: MARK }, kept: { [SIX]: by({ ask: [], now: 'Old', bare: 'yes', was: [EXIT.host] }) } }, listsOld()), {}],
+    ['an exit', SIX, () => session(HAD, listsOld()), { entry: ['custom', ON_EXIT.host, true, 'unchecked'] }],
+    ['Force direct', SIX, () => session(onForced(), listsOld()), { direct: true }],
+    ['Force direct, taken', SIX, async () => {
+      const w = await session(onForced(), listsOld())
+      tabIn(w, SIX)
+      w.eval(`noteReroute({ tabId: 4, type: 'main_frame', cookieStoreId: '${SIX}', proxyInfo: { type: 'socks', host: '192.0.2.1', port: 1080 } })`)
+      return w
+    }, { direct: true, taken: true }],
+    ['was on Force direct, renamed', SIX, async () => {
+      const list = listsOld()
+      const w = await session(onForced(), list)
+      await rename(w, list, 'New')
+      return w
+    }, { closed: true, held: true }],
+    ['was on Force direct, a new one on the number', SIX, async () => {
+      const list = listsOld()
+      const w = await session(onForced(), list)
+      await make(w, list)
+      return w
+    }, { closed: true, held: true, made: true }],
+    ['was on Force direct, deleted and a new one on the number', SIX, async () => {
+      const list = listsOld()
+      const w = await session(onForced(), list)
+      await drop(w, list, SIX, 'Old')
+      await make(w, list)
+      return w
+    }, { closed: true, held: true, made: true }],
+    ['was on Force direct, another name at a start', SIX, () => session(onForced(), { ...LISTS, [SIX]: 'New' }), { closed: true, held: true }],
+    ['was on Force direct, not listed at a start', SIX, () => session(onForced(), { ...LISTS }), { closed: true, held: true }],
+    ['was on an exit, a new one on the number', SIX, async () => (await reusedIn()).w, { closed: true, made: true }],
+    ['was on an exit after Force direct', SIX, async () => {
+      const list = listsOld()
+      const w = await session(onForced(), list)
+      await told(w, TO_EXIT)
+      await make(w, list)
+      return w
+    }, { closed: true, made: true }],
+    ['a mark alone', SIX, () => session({ ...HAD, containers: { [SIX]: MARK } }, listsOld()), { closed: true }],
+    ['an entry that cannot be read', SIX, () => session({ ...HAD, containers: { [SIX]: 'direct' } }, listsOld()), { entry: ['', '', false, 'no-proxy'] }],
+    ['Force direct with no record', SIX, () => session({ ...HAD, containers: { [SIX]: FORCED } }, listsOld()), { entry: ['', '', false, 'no-proxy'] }],
+    ['damaged at a start', SIX, () => session({ containers: 'x' }, listsOld()), { unready: true }]
+  ]
+  for (const [what, id, make, is] of STATES) {
+    const w = await make()
+    tabIn(w, id)
+    const [settings, popup, page] = await snapshots(w, id)
+    assert.deepStrictEqual(Object.keys(settings).sort(), SNAPSHOT_KEYS.filter(k => k !== 'tab'), what)
+    assert.deepStrictEqual(Object.keys(popup).sort(), SNAPSHOT_KEYS.filter(k => k !== 'tab' || 'tab' in popup), what)
+    assert.deepStrictEqual(Object.keys(page).sort(), is.held ? [...PAGE_KEYS, 'heldDirect'].sort() : PAGE_KEYS, what)
+    assert.deepStrictEqual([settings.closed.includes(id), popup.closed, page.removed, popup.removed], [is.closed === true, [], is.closed === true, is.closed === true], what)
+    assert.deepStrictEqual([settings.heldDirect, popup.heldDirect, page.heldDirect], is.held ? [[id], [id], [id]] : [[], [], undefined], what)
+    assert.deepStrictEqual([settings.made, popup.made], is.made ? [[id], [id]] : [[], []], what)
+    assert.equal(settings.ready, is.unready !== true, what)
+    for (const st of [settings, popup, page]) {
+      const c = st.containers[id]
+      if (is.direct) assert.deepStrictEqual(c, ON_DIRECT, what)
+      else if (is.entry) {
+        const [provider, host, open, reason] = is.entry
+        assert.deepStrictEqual([c.provider, c.host, c.gate], [provider, host, { open, reason }], what)
+      } else assert.equal(c, undefined, what)
+      assert.deepStrictEqual(Object.keys(st.reroutedTabs), is.taken ? ['4'] : [], what)
+    }
+    assert.deepStrictEqual([settings.rerouted, popup.rerouted].map(r => Object.keys(r)), is.taken ? [[id], [id]] : [[], []], what)
+  }
+})
+
+test('no other row says that it was on Force direct, and the popup and the blocked page hear of their own tab\'s alone', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session({ ...onForced(), containers: { [SIX]: FORCED, [OTHER]: FORCED }, kept: { [SIX]: chose(), [OTHER]: chose('only', 'Bank') } }, list)
+  w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }, { id: 5, cookieStoreId: OTHER, url: 'https://example.org/' }, { id: 6, cookieStoreId: ID, url: 'https://example.net/' }]
+  assert.deepEqual((await w.message({ cmd: 'getState' }, SETTINGS)).heldDirect, [OTHER])
+  await rename(w, list, 'New')
+  assert.deepEqual([...(await w.message({ cmd: 'getState' }, SETTINGS)).heldDirect].sort(), [OTHER, SIX])
+  for (const [tabId, id, held] of /** @type {[number, string, string[]][]} */ ([[4, SIX, [SIX]], [5, OTHER, [OTHER]], [6, ID, []]])) {
+    const [, popup, page] = await snapshots(w, id, tabId)
+    assert.deepEqual([popup.heldDirect, page.heldDirect || []], [held, held], id)
+    const said = JSON.stringify(page)
+    for (const other of [SIX, OTHER, ID]) if (other !== id) assert.ok(!said.includes(other), `${id} hears of ${other}`)
+    for (const secret of ['Old', 'New', 'Bank', 'Work', SALT, w.store.kept[SIX].now, w.store.kept[OTHER].now, EXIT.host]) assert.ok(!said.includes(secret), `${id} hears ${secret}`)
+  }
+  // chosen again, and the word is gone with the block
+  assert.deepStrictEqual(await told(w, turnOn('closed', 'New')), { ok: true })
+  assert.deepEqual((await w.message({ cmd: 'getState' }, SETTINGS)).heldDirect, [OTHER])
+})
+
+const GREY = '#5b6674'
+const RED = '#c50042'
+const DIRECT_TITLE = 'Not protected: direct, no proxy is used here'
+const BARE_TITLE = 'Not protected: no exit set here'
+/** @param {any} w @param {number} [tab] */
+const badgeOf = (w, tab = 4) => {
+  const { text, color, title } = w.badges[tab] || {}
+  return [text, text ? color : '', title]
+}
+
+test('the badge of a tab on Force direct is a grey arrow, also when nothing has an exit, and red only while another row is blocked', LIMIT, async () => {
+  const alone = { containers: { [SIX]: FORCED }, customExits: [EXIT, SPARE], nameSalt: SALT, kept: { [SIX]: chose() } }
+  const tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }, { id: 5, cookieStoreId: ID, url: 'https://example.org/' }]
+  const w = await session(alone, listsOld())
+  w.tabs = tabs
+  await w.eval('updateAllBadges()')
+  await w.advance(1)
+  // the tab with no exit says nothing while no row has one
+  assert.deepEqual([badgeOf(w), badgeOf(w, 5)], [['\u2192', GREY, DIRECT_TITLE], ['', '', 'Bulkhead']])
+  w.badges = {}
+  w.listeners.tabUpdated[0](4, {}, { ...tabs[0] })
+  await w.advance(1)
+  assert.deepEqual(badgeOf(w), ['\u2192', GREY, DIRECT_TITLE])
+
+  const x = await session(onForced(), listsOld())
+  x.tabs = tabs
+  await x.eval('updateAllBadges()')
+  await x.advance(1)
+  assert.deepEqual([badgeOf(x), badgeOf(x, 5)], [['\u2192', GREY, DIRECT_TITLE], ['\u00b7', GREY, BARE_TITLE]])
+  x.eval(`markHealth('${OTHER}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  await x.advance(1)
+  assert.deepEqual([badgeOf(x), badgeOf(x, 5)], [['\u2192', RED, `${DIRECT_TITLE} \u00b7 blocked elsewhere: Work`], ['\u00b7', RED, `${BARE_TITLE} \u00b7 blocked elsewhere: Work`]].map(b => [b[0], b[1], b[2].replace('Work', x.eval(`names.get('${OTHER}')`))]))
+
+  // taken by another proxy it is blocked, and the others say so
+  const y = await session(alone, listsOld())
+  y.tabs = tabs
+  y.eval(`noteReroute({ tabId: 4, type: 'main_frame', cookieStoreId: '${SIX}', proxyInfo: { type: 'socks', host: '192.0.2.1', port: 1080 } })`)
+  await y.advance(1)
+  assert.deepEqual(badgeOf(y), ['!', RED, 'Blocked: another proxy (192.0.2.1:1080) tried to take this tab\'s traffic'])
+  assert.match(badgeOf(y, 5)[2], /blocked elsewhere: /)
+
+  // off again, and drawn at once
+  const z = await session(alone, listsOld())
+  z.tabs = tabs
+  await z.eval('updateAllBadges()')
+  await told(z, { cmd: 'unassign', cookieStoreId: SIX, name: 'Old', gone: false, host: 'direct' })
+  await z.advance(1)
+  assert.deepEqual(badgeOf(z), ['', '', 'Bulkhead'])
+  assert.deepStrictEqual(await told(z, turnOn()), { ok: true })
+  await z.advance(1)
+  assert.deepEqual(badgeOf(z), ['\u2192', GREY, DIRECT_TITLE])
+})
+
+test('for two days nothing is asked, fetched or announced for a container on Force direct, whatever its pages run into', LIMIT, async () => {
+  const w = await session({ containers: { [SIX]: FORCED }, nameSalt: SALT, kept: { [SIX]: chose() }, relayCache: listAged(72) }, listsOld())
+  /** @type {string[]} */
+  const notified = []
+  w.ctx.browser.notifications.create = (/** @type {string} */ id) => notified.push(id)
+  await w.message({ cmd: 'settingsOpened' }, SETTINGS)
+  const before = JSON.stringify(w.store)
+  for (let t = 0; t < 49 * HOUR; t += SLOW) {
+    for (const error of ['NS_ERROR_PROXY_CONNECTION_REFUSED', 'NS_ERROR_NET_RESET', 'NS_ERROR_CONNECTION_REFUSED']) {
+      w.fire('error', { ...w.request({ cookieStoreId: SIX }), proxyInfo: null, error })
+    }
+    w.fire('alarm', { name: 'slow' })
+    w.fire('alarm', { name: 'tick' })
+    await w.advance(SLOW)
+  }
+  await w.message({ cmd: 'probe', cookieStoreId: SIX }, SETTINGS)
+  await w.message({ cmd: 'probeAll' }, SETTINGS)
+  await w.advance(60_000)
+  assert.deepEqual([w.fetches, notified], [[], []])
+  assert.deepEqual([w.eval('nextProbeAt.size'), w.eval('lastErrorProbe.size'), w.eval('lastAsked.size'), w.eval('pageFails.size')], [0, 0, 0, 0])
+  assert.deepEqual([fares(w), JSON.stringify(w.store)], ['forced', before])
+  assert.deepStrictEqual((await snapshots(w, SIX))[0].containers, { [SIX]: ON_DIRECT })
+})
+
+test('"Re-check all" counts no container on Force direct', LIMIT, async () => {
+  const list = listsOld()
+  const w = await session({ ...onForced(), containers: { [SIX]: FORCED, [OTHER]: { ...ON_EXIT, check: 'ipify' } }, customExits: [{ ...EXIT, check: 'ipify' }, SPARE] }, list)
+  await w.advance(1000)
+  const asked = w.fetches.length
+  const all = w.message({ cmd: 'probeAll' }, SETTINGS)
+  assert.deepEqual({ ...(await w.message({ cmd: 'getState' }, SETTINGS)).recheckAll }, { i: 1, n: 1, id: OTHER })
+  await w.advance(1000)
+  await all
+  assert.equal(w.fetches.length, asked + 1)
+  const alone = await session({ containers: { [SIX]: FORCED }, nameSalt: SALT, kept: { [SIX]: chose() } }, listsOld())
+  alone.message({ cmd: 'probeAll' }, SETTINGS)
+  assert.equal(alone.eval('recheckJob.n'), 0)
+})
+
+test('a blocked number whose exit is still in memory reads as blocked, for the gate, the pages and the badge', LIMIT, async () => {
+  const { gateOf } = require('../../src/decide.js')
+  for (const entry of [ON_EXIT, { ...RELAYED, check: 'mullvad', health: 'up' }, { ...TOR, health: 'unchecked' }, FORCED_CONFIG]) {
+    const state = { ready: true, strict: true, self: '', issued: new Map(), locks: { webrtc: true, prefetch: true }, containers: { [SIX]: { health: 'unchecked', ...entry } }, removed: new Set() }
+    const before = gateOf(/** @type {any} */ (state), SIX)
+    state.removed.add(SIX)
+    assert.deepEqual([before.open, gateOf(/** @type {any} */ (state), SIX)], [true, { open: false, reason: 'no-proxy' }], entry.provider)
+  }
+  for (const store of [HAD, onForced()]) {
+    const w = await session(store, listsOld())
+    w.tabs = [{ id: 4, cookieStoreId: SIX, url: 'https://example.com/' }]
+    // between a report and the turn that takes its entry out
+    w.eval(`removed.add('${SIX}')`)
+    const [settings, popup, page] = await snapshots(w, SIX)
+    for (const st of [settings, popup, page]) assert.deepEqual(st.containers[SIX].gate, { open: false, reason: 'no-proxy' })
+    await w.eval('updateAllBadges()')
+    await w.advance(1)
+    assert.deepEqual(badgeOf(w).slice(0, 2), ['!', RED])
+    assert.equal(meets(w, SIX), 'nowhere')
+  }
+})
+
+test('the line under the WebRTC switch does not count Force direct as an exit', LIMIT, async () => {
+  const assigned = async (/** @type {any} */ store) => (await (await session(store, listsOld())).message({ cmd: 'getHardening' }, SETTINGS)).webRTC.assigned
+  assert.deepEqual([
+    await assigned({ containers: { [SIX]: FORCED }, nameSalt: SALT, kept: { [SIX]: chose() } }),
+    await assigned(onForced()),
+    await assigned(HAD),
+    await assigned({ ...HAD, containers: { [SIX]: {} } }),
+    await assigned({ containers: {} })
+  ], [false, true, true, true, false])
+})
+
+test('an error clears what was noted of its request on Force direct too, and one on an entry nothing can use is looked into', LIMIT, async () => {
+  const w = await session({ ...onForced(), containers: { [SIX]: FORCED, [OTHER]: {} } }, listsOld())
+  const d = w.request({ cookieStoreId: SIX, type: 'image' })
+  const via = w.via(w.route(d))
+  const noted = () => w.eval(`[routedAt, bareAt, tabbed].filter(m => m.has('${d.requestId}')).length`)
+  assert.ok(noted() > 0)
+  w.fire('error', { ...d, proxyInfo: via, error: 'NS_ERROR_NET_RESET' })
+  assert.equal(noted(), 0)
+  assert.equal(w.eval('lastErrorProbe.size'), 0)
+  w.fire('error', { ...w.request({ cookieStoreId: OTHER }), proxyInfo: null, error: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+  assert.deepEqual(w.eval('[...lastErrorProbe.keys()]').join(), OTHER)
+})
+
+test('"Re-check all" clears an exit with no check whose pages failed', LIMIT, async () => {
+  const w = await session(HAD, listsOld())
+  w.eval(`markHealth('${OTHER}', 'pagesfail', 'NS_ERROR_NET_RESET')`)
+  const all = w.message({ cmd: 'probeAll' }, SETTINGS)
+  assert.equal(w.eval('recheckJob.n'), 1)
+  await all
+  assert.equal(w.eval(`state.containers['${OTHER}'].health`), 'unchecked')
+})
+
+// then() runs while the nth look at Firefox's list is out, which has the list from before
+/** @param {any} w @param {number} n @param {() => void} then */
+const inLook = (w, n, then) => {
+  const ids = w.ctx.browser.contextualIdentities
+  const { query } = ids
+  let asked = 0
+  ids.query = async () => {
+    const list = await query()
+    if (++asked === n) {
+      ids.query = query
+      then()
+    }
+    return list
+  }
+}
+
+test('what Firefox reports while a press for Force direct looks at its list again refuses the press, though that list is older', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    for (const [event, happens, says] of MEANWHILE) {
+      const label = `${what}, ${event}`
+      const list = listsOld()
+      const w = await session(store, list)
+      inLook(w, 2, () => happens(w, list))
+      assert.deepStrictEqual(await told(w, turnOn(word)), says, label)
+      assert.notEqual(sentBy(w)[0], 'null', label)
+      await w.advance(6000)
+      assert.notEqual(sentBy(w)[0], 'null', label)
+      for (const next of ['Old', 'New', undefined]) {
+        for (const fared of await laterStarts(w, next)) assert.notEqual(fared, 'forced', `${label} ${next}`)
+      }
+    }
+    // a new colour is no other name
+    const w = await session(store, listsOld())
+    inLook(w, 2, () => report(w, 'identityUpdated', 'Old'))
+    const out = await told(w, turnOn(word))
+    assert.deepStrictEqual([out, sentBy(w)], [{ ok: true }, IN_FORCE], what)
+  }
+})
+
+test('a press whose second look finds another name ends Force direct, in storage too, with the old name on its page', LIMIT, async () => {
+  for (const [what, msg] of PRESSES_ON) {
+    for (const direct of /** @type {const} */ (['only', 'yes'])) {
+      const label = `${what}, ${direct}`
+      const list = listsOld()
+      const w = await session(onForced(direct), list)
+      inLook(w, 1, () => {
+        list[SIX] = 'New'
+      })
+      assert.deepStrictEqual([await told(w, { ...msg, name: 'Old' }), sentBy(w)], [RENAMED, STOPPED], label)
+      await w.advance(6000)
+      assert.deepStrictEqual([sentBy(w), Boolean(w.store.kept[SIX].direct), w.store.containers[SIX]], [STOPPED, false, FORCED], label)
+      for (const next of ['New', 'Old']) assert.deepStrictEqual(await laterStarts(w, next), SHUT, `${label} ${next}`)
+    }
+  }
+})
+
+test('"Allow without an exit" that finds another name ends a choice of Force direct kept for the number', LIMIT, async () => {
+  for (const direct of /** @type {const} */ (['only', 'yes'])) {
+    for (const pressed of [false, true]) {
+      const list = { ...LISTS }
+      const w = await session(onForced(direct), list)
+      assert.deepStrictEqual([sentBy(w), w.store.kept[SIX].direct], [STOPPED, direct])
+      Object.assign(list, { [SIX]: 'New' })
+      if (pressed) assert.deepStrictEqual(await told(w, { ...ALLOWED, name: 'Old' }), RENAMED)
+      await w.advance(50)
+      assert.deepStrictEqual([sentBy(w), await laterStarts(w, 'Old')], [STOPPED, pressed ? SHUT : STAYS], `${direct} ${pressed}`)
+    }
+  }
+})
+
+test('a refused press for Force direct does not make the container the one that is known on its number', LIMIT, async () => {
+  const w = await session(ALONE, listsOld())
+  inWrite(w, true, () => report(w, 'identityCreated', 'Old'))
+  assert.deepStrictEqual([await told(w, turnOn()), await told(w, turnOn()), sentBy(w)[0]], [NOT_THERE, MADE, 'direct'])
+})
+
+test('a container is known again at a start by the name Firefox has, whatever of it the pages show', LIMIT, async () => {
+  for (const name of ['Wo\u202Erk', '\u05E2\u05D1', 'a\u0007b', ' Old ', 'x'.repeat(300)]) {
+    const w = await session(ALONE, { ...LISTS, [SIX]: name })
+    assert.deepStrictEqual([await told(w, turnOn('none', fmt.shown(name))), sentBy(w)], [{ ok: true }, IN_FORCE], name)
+    assert.equal(w.store.kept[SIX].now, hashed(name, w.store.nameSalt), name)
+    assert.deepStrictEqual(await laterStarts(w, name), STAYS, name)
+    if (fmt.shown(name) !== name) assert.deepStrictEqual(await laterStarts(w, fmt.shown(name)), SHUT, name)
   }
 })

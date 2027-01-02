@@ -133,6 +133,7 @@
     'container-gone': 'Container deleted',
     'container-held': 'No exit chosen',
     'container-freed': 'No exit set',
+    'container-direct': 'Force direct is on',
     'unattributed': 'No container given',
     'speculative': 'Speculative connection',
     'preview': 'Link preview',
@@ -153,7 +154,7 @@
     return REASON_LABEL[reason] || reason
   }
 
-  const PAGE_STATES = new Set(['no-exit-since-reset', 'container-gone', 'container-held', 'container-freed'])
+  const PAGE_STATES = new Set(['no-exit-since-reset', 'container-gone', 'container-held', 'container-freed', 'container-direct'])
 
   // anyone can write the page's address, and the reason comes from it
   /** @param {unknown} reason @returns {boolean} */
@@ -174,7 +175,9 @@
     circuit: 'Could not start a new circuit. Try again.',
     remove: 'Could not remove this exit. Try again.',
     allow: 'Could not allow this container without an exit.',
-    setting: 'Could not change this setting.'
+    setting: 'Could not change this setting.',
+    direct: 'Could not turn on Force direct. Try again.',
+    undirect: 'Could not turn off Force direct. Try again.'
   }
   const NO_CONTAINER = 'This container no longer exists, so it cannot be given an exit.'
   const FULL = 'Bulkhead already keeps 1,000 deleted containers blocked and has no room for another. This exit stays set, and tabs still open in the container keep using it.'
@@ -195,7 +198,7 @@
   }
 
   /**
-   * @param {'assign' | 'circuit' | 'remove' | 'setting' | 'allow'} what
+   * @param {'assign' | 'circuit' | 'remove' | 'setting' | 'allow' | 'direct' | 'undirect'} what
    * @param {unknown} out
    * @param {boolean} [inTab]
    * @returns {string}
@@ -203,6 +206,10 @@
   function failed (what, out, inTab) {
     const code = out && typeof out === 'object' ? /** @type {{ code?: unknown }} */ (out).code : undefined
     if (what === 'assign' && code === 'gone') return inTab ? `${NO_CONTAINER} Close this tab.` : NO_CONTAINER
+    if ((what === 'direct' || what === 'undirect') && code === 'gone') return `This container no longer exists.${inTab ? ' Close this tab.' : ''}`
+    if (what === 'direct' && code === 'row') return DIRECT.refusal
+    // it stands for a renamed container too
+    if (what === 'direct' && code === 'made') return DIRECT.restart
     return refusal(out, FAILED[what])
   }
 
@@ -325,6 +332,10 @@
     const name = exitName(c)
     const why = c.gate.reason
 
+    if (onDirect(c)) {
+      const st = flowing('direct', DIRECT.pill, '', DIRECT.badge)
+      return { ...st, badge: { ...st.badge, text: '→' } }
+    }
     if (c.provider === 'tor') {
       if (why === 'unchecked') {
         const port = looked(c, x)
@@ -454,11 +465,79 @@
     return { ...st, look: 'down', pill: REROUTED_PILL, reason: 'rerouted', badge: { text: '!', title: `Blocked: ${rerouteText(x.takeover.via)}` } }
   }
 
-  const ORDINARY = 'your ordinary connection, which is the Mullvad app\'s server while the app is connected'
+  const STRAIGHT = 'your ordinary connection (the Mullvad app if it is connected, your internet provider if no VPN is)'
+  // where traffic goes with no exit
+  const ORDINARY = `a proxy if Firefox or another extension sets one, and otherwise ${STRAIGHT}`
+
+  const DIRECT = {
+    name: 'Force direct',
+    tabName: 'No exit',
+    pill: 'Not protected: direct',
+    badge: 'Not protected: direct, no proxy is used here',
+    cell: 'no proxy',
+    tab: 'not protected',
+    tabOn: 'in use',
+    ways: 'Without an exit',
+    follow: 'Follow Firefox',
+    followText: 'Uses any proxy set in Firefox or by another extension.',
+    text: 'Skips any proxy set in Firefox or by another extension.',
+    foot: 'With no proxy, sites can see the Mullvad app\'s address if the app is connected, or your internet provider\'s if no VPN is.',
+    /** @param {string} name */
+    follows: name => `${plain(name).length > 18 ? 'This container' : name} follows Firefox now.`,
+    what: 'Skips any proxy that is set.',
+    on: 'Turn on Force direct',
+    tooTaken: 'To use that proxy here, turn off Force direct.',
+    rows: [
+      ['Route', 'Your ordinary connection', 'The Mullvad app if it is connected, your internet provider if no VPN is.'],
+      ['Proxy', 'None', 'Neither from Firefox\'s settings nor from another extension.']
+    ],
+    taken: 'Set to use no proxy',
+    choose: 'Choose exit',
+    off: 'Turn off Force direct',
+    offTip: `With Force direct off, the container uses ${ORDINARY}.`,
+    made: 'Firefox has given out this container\'s number more than once, so Force direct cannot be turned off until Firefox restarts.',
+    refusal: 'Nothing was changed. Force direct is not available here.',
+    restart: 'Nothing was changed. Restart Firefox, then turn on Force direct. This container was renamed, or Firefox has given out its number more than once.',
+    help: 'What Force direct does',
+    facts: [
+      'Follow Firefox uses any proxy set in Firefox or by another extension. Force direct skips it.',
+      'Useful when Firefox\'s proxy leads nowhere on purpose, to stop whatever has no exit.'
+    ],
+    /** @param {string} name */
+    saidNone: name => `${name}: not protected. No exit is set.`,
+    /** @param {string} name */
+    saidOn: name => `${name}: not protected, direct. Force direct is on and no proxy is used.`,
+    /** @param {string} name @param {string} exit */
+    saidOff: (name, exit) => `${name}: Force direct is off. ${exit ? `Exit set: ${exit}.` : 'Not protected, no exit is set.'}`
+  }
+
+  /** @param {{ provider?: unknown } | undefined} c @returns {boolean} */
+  const onDirect = c => c !== undefined && c.provider === 'direct'
+
+  /** @param {string} name @returns {string} */
+  const briefly = name => plain(name).length > 18 ? 'this container' : name
+
+  /** @param {string} id @param {{ made: string[], unlisted: string[] }} snap @returns {boolean} */
+  function mayDirect (id, snap) {
+    return /^firefox-container-\d+$/.test(id) && !snap.made.includes(id) && !snap.unlisted.includes(id)
+  }
+
+  // the background takes a press for Force direct only with the word for what is there
+  /** @param {{ host?: unknown } | undefined} c @param {boolean} closed @returns {string} */
+  function wordFor (c, closed) {
+    if (closed) return 'closed'
+    if (!c) return 'none'
+    return typeof c.host === 'string' && c.host ? c.host : 'unreadable'
+  }
+
+  /** @param {string} word @param {boolean | undefined} ticked "Do not show again" @returns {boolean} */
+  function asksDirect (word, ticked) {
+    return word !== 'none' && ticked !== true
+  }
 
   /** @param {ContainerConfig} c @returns {string} */
   function onWords (c) {
-    return c.provider === 'tor' ? 'Tor' : c.provider === 'custom' ? exitName(c) : 'Mullvad'
+    return onDirect(c) ? DIRECT.name : c.provider === 'tor' ? 'Tor' : c.provider === 'custom' ? exitName(c) : 'Mullvad'
   }
 
   const REMOVE = 'Remove exit'
@@ -482,6 +561,17 @@
    */
   function cookieWords (name, c, target) {
     const where = onWords(c)
+    if (target === DIRECT.name) {
+      const text = ' On Force direct it uses your ordinary connection. It keeps its cookies unless your browser clears them, so a site you opened there may recognise the same session.'
+      if (!c.host) return { group: `${DIRECT.on} for ${name}?`, lead: `${name} has an exit that Bulkhead cannot read.`, text, go: DIRECT.on, stay: HELD.keep }
+      return {
+        group: `Move ${name} off ${where}?`,
+        lead: `${name} is on ${where} now.`,
+        text,
+        go: `Move ${briefly(name)} to ${DIRECT.name}`,
+        stay: `Stay on ${where}`
+      }
+    }
     return {
       group: `Move ${name} off ${where}?`,
       lead: `${name} is on ${where} now.`,
@@ -491,9 +581,16 @@
     }
   }
 
-  /** @param {ContainerConfig | undefined} c @returns {string} */
-  function nowWords (c) {
-    if (!c) return 'now: not set'
+  // a number Bulkhead keeps closed follows nothing until the user has chosen
+  /** @param {string} id @param {{ closed: string[], unlisted: string[] }} snap @returns {string} */
+  function noExitName (id, snap) {
+    return snap.closed.includes(id) || snap.unlisted.includes(id) ? 'Not set' : DIRECT.follow
+  }
+
+  /** @param {ContainerConfig | undefined} c @param {string} [none] what noExitName says @returns {string} */
+  function nowWords (c, none) {
+    if (!c) return `now: ${none && none !== 'Not set' ? none : 'not set'}`
+    if (onDirect(c)) return `now: ${DIRECT.name}`
     if (c.provider === 'tor') return `now: Tor, port ${c.port}`
     if (c.provider === 'custom') return `now: ${exitName(c)}`
     if (c.provider !== 'mullvad') return 'now: unknown'
@@ -630,7 +727,8 @@
     { pill: 'Sent to Tor', look: 'neutral tor', tor: true, text: 'Traffic is sent to the port where something answers like Tor. That Tor is checked on this computer only, so nothing outside it is asked. "Sent to port" and a number means Bulkhead has not asked that port, or could not.' },
     { pill: 'On Tor', look: 'neutral tor seen', tor: true, text: 'The check you chose for that Tor has passed. Until it does, the container reads "Blocked: checking". Tor picks the exit and changes it by itself.' },
     { pill: 'Blocked', look: 'down', text: 'Bulkhead sends nothing from this container. The words after it say why.' },
-    { pill: 'Not protected', look: 'off', text: `No exit is set. Traffic uses ${ORDINARY}.` }
+    { pill: 'Not protected', look: 'off', text: `No exit is set. Traffic uses ${ORDINARY}.` },
+    { pill: DIRECT.pill, look: 'direct', text: 'Force direct is on. Traffic skips any proxy set in Firefox or by another extension and uses your ordinary connection.' }
   ]
 
   const ALL_MULLVAD_DOWN = 'None of your Mullvad servers is answering. Usually that means the Mullvad app is not connected.'
@@ -754,8 +852,8 @@
       ],
       does: 'What Reset assignments does',
       rows: [
-        ['Clears', 'The exit of every container, of No container and of Private windows. This cannot be undone.'],
-        ['After that', `They all use ${ORDINARY}, until you choose an exit again.`],
+        ['Clears', 'The exit of every container, of No container and of Private windows, and Force direct where it is on. This cannot be undone.'],
+        ['After that', `Until you choose an exit again, they all use ${ORDINARY}.`],
         ['Keeps', 'Your containers and their cookies, custom exits, Tor ports and every other setting.'],
         ['Blocked pages', 'Stay blocked until their container has an exit, or until you press Load without an exit on the page.']
       ],
@@ -770,7 +868,7 @@
       does: 'What you can do',
       rows: [
         ['Save the list again', 'Saves the list Bulkhead still has in memory. Every container keeps its exit.'],
-        ['Reset assignments', 'Clears the exit of every container, of No container and of Private windows. This cannot be undone. Custom exits, Tor ports and every other setting stay.']
+        ['Reset assignments', 'Clears the exit of every container, of No container and of Private windows, and Force direct where it is on. This cannot be undone. Custom exits, Tor ports and every other setting stay.']
       ],
       keep: 'Keep the exits'
     },
@@ -793,7 +891,7 @@
     copied: 'Copied',
     copyTip: 'Copies the versions of Bulkhead and Firefox and what kind of value was found, not the value itself.',
     ask: 'Reset all exit assignments?',
-    askText: ` Every container then uses ${ORDINARY}, until you choose an exit for it. This cannot be undone.`,
+    askText: ` Until you choose an exit for it, every container then uses ${ORDINARY}. This cannot be undone.`,
     wasReset: `**Assignments were reset.** A container without an exit uses ${ORDINARY}. Choose exits below.`,
     wasSaved: '**Assignments were saved again.** Every container kept its exit.',
     lookOver: ' Bulkhead cannot tell whether your other settings were changed too, so look over your custom exits and Tor ports before you use them.',
@@ -834,7 +932,7 @@
   // only reports the recovery, unless its screen has since moved on.
   /**
    * @param {string} reason what the gate opened the page with
-   * @param {{ ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }} st
+   * @param {{ ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { provider?: unknown, gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }} st
    * @param {string} id
    * @param {boolean} wasManaged the page has already seen a server set here
    * @param {number} [tabId] the page's own tab: a takeover is per tab
@@ -866,6 +964,12 @@
     const key = String(tabId)
     const held = tabId !== undefined && Object.hasOwn(tabs, key) && tabs[key].id === id
     if (open && held) return { next: 'wait', show: 'rerouted' }
+    // a page that waited for an exit was not asked to load without one
+    if (open && onDirect(c)) {
+      if (reason === 'not-ready' && !wasManaged && st.wasReset !== true) return { next: 'go', show: '' }
+      if (reason === 'rerouted' && !wasManaged) return { next: 'back', show: '' }
+      return { next: 'stop', show: 'container-direct' }
+    }
     // a page whose screen has moved on to a failed check promised, like a
     // waiting page, to load once one passes
     const waiting = WAITING.has(reason) || (moved === true && shown !== 'rerouted')
@@ -914,6 +1018,13 @@
     return detail > 1 || (detail > 0 && now - openedAt < BOUNCE_MS)
   }
 
+  // for a press that takes protection away: a control that is marked wrongly
+  // or does not say since when it is there does nothing
+  /** @param {{ trusted: boolean, kind: unknown, detail: number, at: unknown, now: number }} p @returns {boolean} */
+  function mayPress (p) {
+    return p.trusted === true && p.kind === 'takes' && typeof p.at === 'number' && Number.isFinite(p.at) && !bounced(p.detail, p.at, p.now)
+  }
+
   const STARTING = {
     pill: 'Blocked: starting',
     text: 'Starting up. Traffic stays blocked until settings load.',
@@ -934,13 +1045,15 @@
     badge: 'Blocked: no exit chosen. Choose one in Settings.',
     line: 'Bulkhead cannot tell this container from an earlier one that had an exit. It stays blocked until you choose.',
     popup: 'Bulkhead cannot tell this container from an earlier one that had an exit, so it is blocked until you choose in Settings.',
-    restart: 'To allow it without an exit, restart Firefox first.',
+    popupDirect: 'Bulkhead cannot tell this container from an earlier one that was on Force direct, so it is blocked until you choose in Settings.',
+    restart: 'To allow it without an exit or choose Force direct, restart Firefox first.',
     allow: 'Allow without an exit',
     keep: 'Keep blocked'
   }
 
-  /** @param {string[]} was labels of the exits the number had @returns {string} */
-  function heldWords (was) {
+  /** @param {string[]} was labels of the exits the number had @param {boolean} [direct] it was on Force direct @returns {string} */
+  function heldWords (was, direct) {
+    if (direct) return `Bulkhead cannot tell this container from ${was.length ? `earlier ones that used ${nameList(was.map(shown))} or were` : 'an earlier one that was'} on Force direct. It stays blocked until you choose.`
     if (!was.length) return HELD.line
     return `Bulkhead cannot tell this container from ${was.length > 1 ? 'earlier ones' : 'an earlier one'} that used ${nameList(was.map(shown))}. It stays blocked until you choose.`
   }
@@ -958,6 +1071,18 @@
       name: `Allow ${name} without an exit`,
       text: `Without an exit, ${name} uses ${ORDINARY}. So does any tab restored from the earlier container, and a site you opened there may recognise the same session if its cookies are still there.`,
       go: HELD.allow,
+      stay: HELD.keep
+    }
+  }
+
+  // the question of allowWords, for the other way out of a blocked number
+  /** @param {string} name @returns {{ group: string, lead: string, text: string, go: string, stay: string }} */
+  function directAllowWords (name) {
+    return {
+      group: `${DIRECT.on} for ${name}?`,
+      lead: '',
+      text: `On Force direct, ${name} uses ${STRAIGHT}. So does any tab restored from the earlier container, and a site you opened there may recognise the same session if its cookies are still there.`,
+      go: DIRECT.on,
       stay: HELD.keep
     }
   }
@@ -992,14 +1117,14 @@
   /** @param {string} id @param {boolean} [gone] @returns {string} */
   function noExitWords (id, gone) {
     if (gone) return `${NO_CONTAINER} Close this tab.`
-    const many = (/** @type {string} */ who) => `${who} have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`
+    const many = (/** @type {string} */ who) => `${who} have no exit. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit fails.`
     if (id === 'firefox-private') return many('Private windows')
     if (!id.startsWith('firefox-container-')) return many('Tabs outside any container')
-    return `This container has no exit, meaning no server of its own to go out through. It uses ${ORDINARY}. Once it has an exit, Bulkhead blocks it if that exit stops working.`
+    return `This container has no exit. It uses ${ORDINARY}. Once it has an exit, Bulkhead blocks it if that exit fails.`
   }
 
   /**
-   * @param {{ torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean }} o
+   * @param {{ torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean, direct?: boolean }} o
    * @returns {{ id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]}
    */
   function providerRows (o) {
@@ -1015,6 +1140,7 @@
       rows.push({ id: 'tor', name: 'Tor', what: 'A Tor that is already running on this computer.', state: o.torMissing ? 'Not found on this computer right now.' : '', level: o.torMissing ? 'warn' : '' })
     }
     rows.push({ id: 'custom', name: 'Custom', what: 'Your own SOCKS5 server, such as an SSH tunnel or a VPS.', state: '', level: '' })
+    if (o.direct === true) rows.push({ id: 'direct', name: DIRECT.name, what: DIRECT.what, state: '', level: '' })
     return rows
   }
 
@@ -1032,6 +1158,7 @@
     if (early === 'gone') return `${who}. ${GONE.pill}. ${NO_FALLBACK}`
     if (early === 'held') return `${who}. ${HELD.pill}. ${NO_FALLBACK}`
     if (early) return 'Bulkhead is starting up. All traffic is blocked until it finishes.'
+    if (st.look === 'direct') return DIRECT.saidOn(who)
     if (!c) return `${who}: not protected. No exit is set.`
     if (st.reason === 'rerouted') return `${who}: blocked, another proxy tried to take this tab's traffic.`
     if (st.reason) return `${who}. ${st.pill}. ${NO_FALLBACK}`
@@ -1096,16 +1223,20 @@
     'tor-prefetch': 'Switch off whatever keeps prefetching on in Firefox, most likely another extension. This page then loads by itself. With prefetching on, Firefox can look up the name of a link outside Tor, so Bulkhead blocks this container until prefetching is off again.',
     'container-gone': 'Close this tab. This container was deleted, so Bulkhead blocks the tabs that are still open in it.',
     'container-held': 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that had an exit, so it is blocked until you choose.',
-    'container-freed': 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.',
+    'container-freed': 'This container is now allowed without an exit. Press Load without an exit to open the page.',
+    'container-direct': 'This container is now on Force direct. Press Load without an exit to open the page over your ordinary connection.',
     'error': 'Press Re-check and retry. Something went wrong inside Bulkhead, so it blocked the request rather than let it through. If it keeps happening, "Recently blocked" in Settings has the details worth reporting.'
   })
+  const HELD_DIRECT = 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that was on Force direct, so it is blocked until you choose.'
+  const DIRECT_REROUTED = 'Turn off the other proxy for this container, then press Try again. Another proxy, most likely another extension, took this request, and Force direct allows none, so Bulkhead stopped it. To use that proxy here, turn off Force direct.'
   const UNRECORDED = 'Press Re-check and retry. Bulkhead blocked this request but did not record why.'
   const AFTER_RESET = `Choose an exit for this container in Settings. The page loads by itself once that exit works. The assignments were reset, so without an exit it would use ${ORDINARY}.`
   const AFTER_RESET_BARE = 'Press Load without an exit to try again. This request had no container, so there is no exit to choose for it.'
   // for a blocked page with no address to load
   /** @type {Record<string, string>} */
   const NO_TARGET = {
-    'container-freed': 'This container is now allowed without an exit. Open the page again to load it over your ordinary connection.',
+    'container-freed': 'This container is now allowed without an exit. Open the page again to load it.',
+    'container-direct': 'This container is now on Force direct. Open the page again to load it over your ordinary connection.',
     'no-exit-since-reset': 'Open the page again. This request had no container, so there is no exit to choose for it.'
   }
   // a page opened on one of these loads by itself, so its box is no alarm
@@ -1151,17 +1282,19 @@
   /**
    * @param {string} reason
    * @param {ContainerView | undefined} c
-   * @param {{ container: boolean, port?: TorPortView, via?: string, target?: boolean }} x
+   * @param {{ container: boolean, port?: TorPortView, via?: string, target?: boolean, heldDirect?: boolean }} x
    * @returns {{ label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }}
    */
   function blockedWords (reason, c, x) {
     const reset = reason === 'no-exit-since-reset'
     const damaged = reason === 'assignments-damaged'
     const gone = reason === 'container-gone'
-    const freed = reason === 'container-freed'
+    const freed = reason === 'container-freed' || reason === 'container-direct'
     const retry = reset || damaged || gone || freed || reason === 'container-held' ? '' : TRY_AGAIN.has(reason) ? 'Try again' : 'Re-check and retry'
     const own = exitAdvice(reason, c, x.port)
     let advice = own === undefined ? EXPLAIN[reason] || UNRECORDED : own || `Press ${retry}.`
+    if (reason === 'rerouted' && onDirect(c)) advice = DIRECT_REROUTED
+    if (reason === 'container-held' && x.heldDirect) advice = HELD_DIRECT
     if (reset) advice = x.container ? AFTER_RESET : AFTER_RESET_BARE
     if (x.target === false && (freed || (reset && !x.container))) advice = NO_TARGET[reason]
     if (reason === 'rerouted' && x.via !== undefined) advice += ` The other route: ${x.via || 'no proxy at all'}.`
@@ -1173,19 +1306,20 @@
   /**
    * @param {ContainerView | undefined} c
    * @param {TorPortView | undefined} port
-   * @param {{ container: boolean, ready: boolean, damaged: string }} x
+   * @param {{ container: boolean, ready: boolean, damaged: string, none?: string }} x
    * @returns {{ provider: string, lead: string, text: string }}
    */
   function blockedExit (c, port, x) {
     const bare = (/** @type {string} */ text) => ({ provider: '', lead: '', text })
     if (!x.ready) return bare(x.damaged ? DAMAGE.exit : '—')
     if (!x.container) return bare('—')
-    if (!c) return bare('Not set')
+    if (!c) return bare(x.none || 'Not set')
     if (c.provider === 'mullvad') return { provider: 'mullvad', lead: 'Mullvad: ', text: exitName(c) }
     if (c.provider === 'tor') {
       const label = port && `tor:${port.id}` === c.host && port.port === c.port ? torLabel(port) : ''
       return { provider: 'tor', lead: '', text: `${exitName(c)}${label ? ` (your label: ${label})` : ''}` }
     }
+    if (onDirect(c)) return bare(DIRECT.name)
     if (c.provider !== 'custom') return bare(DAMAGE.exit)
     const { name, at } = customParts(c)
     return { provider: 'custom', lead: 'Custom: ', text: name ? `${name}, ${at}` : at }
@@ -1296,7 +1430,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { DIRECT, noExitName, directAllowWords, onDirect, briefly, mayDirect, wordFor, asksDirect, mayPress, plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

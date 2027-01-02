@@ -2017,3 +2017,452 @@ test('the router refuses a preconnect it cannot place', () => {
     assert.equal(refuses(st({ strict, containers: {} }), spec({ tabId: 3 })), false)
   }
 })
+
+const { forcedDirect, hasExit, gateOf } = require('../../src/decide.js')
+
+// as the reader makes it, written out
+const DIRECT = { provider: 'direct', ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' }
+const UNREADABLE = { ...DIRECT, provider: '' }
+const X = 'firefox-container-7'
+const Y = 'firefox-container-1'
+const Z = 'firefox-container-3'
+const TOR_ID = 'firefox-container-5'
+const FORCED = { verdict: 'allow', reason: 'forced-direct' }
+const PORT = 'http://127.0.0.1:8080/callback'
+const block = (/** @type {string} */ why) => ({ verdict: 'block', reason: why })
+const onDirect = (over = {}) => st({ containers: { [X]: DIRECT }, issued: new Map(), ...over })
+const held = () => ({ removed: new Set([X]), removedOn: new Map([[X, 'direct']]), heldExit: new Map([[X, DIRECT]]) })
+const five = () => ({
+  'nothing': { containers: {} },
+  'Force direct only': { containers: { [X]: DIRECT } },
+  'exit only': { containers: { [Y]: UP } },
+  'both': { containers: { [Y]: UP, [X]: DIRECT } },
+  'X blocked': { containers: {}, ...held() }
+})
+
+test('Force direct is in force only for the exact config, on a container number that is not blocked, once settings are read', () => {
+  assert.equal(forcedDirect(onDirect(), X), true)
+  assert.equal(forcedDirect(onDirect({ containers: { [X]: { ...DIRECT, check: undefined, own: undefined, health: 'unknown' } } }), X), true)
+  for (const over of [{ ip: '10.0.0.1' }, { ip: undefined }, { ip: null }, { port: 1080 }, { port: '0' }, { port: undefined }, { host: 'direct' }, { host: undefined }, { provider: '' }, { provider: 'Direct' }, { provider: ['direct'] }, { provider: undefined }, { provider: 'custom' }]) {
+    assert.equal(forcedDirect(onDirect({ containers: { [X]: { ...DIRECT, ...over } } }), X), false, JSON.stringify(over))
+  }
+  for (const c of [undefined, null, 'direct', true, [], {}, { provider: 'direct' }, UNREADABLE, UP, TOR_LOCAL]) {
+    assert.equal(forcedDirect(onDirect({ containers: { [X]: c } }), X), false, JSON.stringify(c))
+  }
+  for (const id of ['firefox-default', 'firefox-private', 'firefox-container-', 'firefox-container-7x', 'xfirefox-container-7', '__proto__', '']) {
+    assert.equal(forcedDirect(onDirect({ containers: Object.fromEntries([[id, DIRECT]]) }), id), false, id)
+  }
+  for (const id of [undefined, null, 7, [X], Z]) assert.equal(forcedDirect(onDirect(), id), false, String(id))
+  assert.equal(forcedDirect(onDirect({ containers: Object.create({ [X]: DIRECT }) }), X), false)
+  for (const ready of [false, undefined, 1, 'yes']) assert.equal(forcedDirect(onDirect({ ready }), X), false, String(ready))
+  assert.equal(forcedDirect(onDirect({ removed: new Set([X]) }), X), false)
+  assert.equal(forcedDirect(onDirect({ removed: new Set([Y]) }), X), true)
+})
+
+test('a Force direct container passes only with no proxy on the request, on the router\'s note for it or on none at all', () => {
+  const routes = [null, undefined, { type: 'direct', host: '', port: -1, proxyDNS: false, connectionIsolationKey: null }, FOREIGN, ROUTE, routeOf(UP, X), { type: 'http', host: '127.0.0.1', port: 8118 }, {}]
+  const notes = [
+    [{}, 'none'],
+    [{ routed: false, unrouted: false, forced: false, maybeForced: false }, 'none'],
+    [{ unrouted: true, forced: true }, 'direct'],
+    [{ unrouted: true }, 'other'],
+    [{ unrouted: true, maybeForced: true }, 'other'],
+    [{ unrouted: true, forced: 'yes' }, 'other'],
+    [{ routed: true, routedAt: 5, timeStamp: 9 }, 'other'],
+    [{ routed: true, routedAt: 9, timeStamp: 5 }, 'other'],
+    [{ routed: true, unrouted: true, forced: true }, 'other']
+  ]
+  let passed = 0
+  for (const [name, over] of Object.entries(five())) {
+    const on = Object.hasOwn(over.containers, X)
+    for (const strict of [true, false]) {
+      for (const allowLocal of [true, false]) {
+        const s = st({ strict, allowLocal, issued: new Map(), ...over })
+        for (const type of ['main_frame', 'sub_frame', 'xmlhttprequest', 'websocket', 'beacon', 'other']) {
+          for (const proxyInfo of routes) {
+            for (const [note, kind] of notes) {
+              const out = decide(s, rq({ cookieStoreId: X, tabId: 4, type, proxyInfo, ...note }))
+              const at = JSON.stringify([name, strict, allowLocal, type, proxyInfo, note])
+              if (on) {
+                assert.deepEqual(out, kind === 'other' ? block('not-ready') : proxyInfo == null ? FORCED : block('rerouted'), at)
+                if (out.verdict === 'allow') passed++
+              } else {
+                assert.notEqual(out.reason, 'forced-direct', at)
+                if (name === 'X blocked') assert.deepEqual(out, block('no-proxy'), at)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(passed, 2 * 2 * 2 * 6 * 2 * 3)
+  // sent nowhere by the router, which is no fault of an exit
+  for (const type of ['main_frame', 'websocket']) assert.deepEqual(decide(onDirect(), rq({ cookieStoreId: X, type, proxyInfo: NOWHERE, unrouted: true })), block('not-ready'))
+  assert.deepEqual(decide(onDirect({ removed: new Set([X]) }), rq({ cookieStoreId: X, proxyInfo: NOWHERE, unrouted: true })), block('no-proxy'))
+  // whatever the exit of another container is doing
+  for (const c of [DOWN, UNKNOWN, TOR_LOCAL, UNREADABLE, null]) {
+    assert.deepEqual(decide(onDirect({ containers: { [Y]: c, [X]: DIRECT }, locks: undefined }), rq({ cookieStoreId: X, proxyInfo: null, unrouted: true, forced: true })), FORCED)
+  }
+})
+
+test('a preconnect never passes for a Force direct container, Strict on or off', () => {
+  for (const strict of [true, false]) {
+    for (const proxyInfo of [null, undefined, FOREIGN, NOWHERE, { type: 'direct' }]) {
+      for (const note of [{}, { unrouted: true, forced: true }, { unrouted: true }, { routed: true }]) {
+        assert.deepEqual(decide(onDirect({ strict }), rq({ cookieStoreId: X, type: 'speculative', proxyInfo, ...note })), block('speculative'), JSON.stringify([strict, proxyInfo, note]))
+      }
+    }
+    for (const tabId of [-1, 4]) {
+      for (const f of [refusesPreconnect, refusesRoute]) assert.equal(f(onDirect({ strict }), { type: 'speculative', tabId, cookieStoreId: X }), true)
+    }
+  }
+})
+
+test('every refusal ahead of Force direct still comes first', () => {
+  const pass = { cookieStoreId: X, proxyInfo: null, unrouted: true, forced: true }
+  assert.deepEqual(decide(onDirect(), rq(pass)), FORCED)
+  assert.deepEqual(decide(onDirect({ ready: false }), rq(pass)), block('not-ready'))
+  assert.deepEqual(decide(onDirect({ ready: false, damaged: 'an array' }), rq(pass)), block('assignments-damaged'))
+  // a thumbnail with its number, also with no exit anywhere
+  const thumbnail = { ...pass, tabId: -1, documentUrl: undefined }
+  assert.deepEqual(decide(onDirect(), rq(thumbnail)), block('thumbnail'))
+  assert.equal(refusesThumbnail(onDirect(), rq(thumbnail)), true)
+  assert.equal(refusesRoute(onDirect(), rq(thumbnail)), true)
+  assert.equal(refusesThumbnail(onDirect(), rq({ ...thumbnail, cookieStoreId: Z })), false)
+  assert.deepEqual(decide(onDirect(), rq({ ...thumbnail, documentUrl: WEB })), FORCED)
+  // a check's token on its request, for it or for anyone
+  for (const id of [X, Y]) {
+    const s = onDirect({ issued: issued(MULLVAD_CHECK, { id }) })
+    for (const from of [{}, OURS]) {
+      for (const proxyInfo of [null, ROUTE, FOREIGN, routeOf(UP, X), { type: 'direct' }]) assert.deepEqual(decide(s, rq({ ...pass, ...from, url: PROBE, type: 'xmlhttprequest', proxyInfo })), block('rerouted'))
+    }
+    assert.deepEqual(decide(s, rq({ ...pass, ...OURS, url: MULLVAD_CHECK, type: 'xmlhttprequest' })), block('rerouted'))
+  }
+  const local = { ...pass, url: PORT }
+  assert.deepEqual(decide(onDirect({ allowLocal: true }), rq(local)), { verdict: 'allow', reason: 'loopback' })
+  assert.deepEqual(decide(onDirect({ allowLocal: true }), rq({ ...local, proxyInfo: FOREIGN })), block('rerouted'))
+  assert.deepEqual(decide(onDirect(), rq(local)), FORCED)
+})
+
+test('a request sent out for Force direct is stopped once its container is off it', () => {
+  const FAMILY = [[{ unrouted: true, forced: true }, 'known'], [{ unrouted: true, maybeForced: true }, 'dropped']]
+  for (const strict of [true, false]) {
+    for (const containers of [{}, { [Y]: UP }]) {
+      const s = st({ strict, issued: new Map(), containers })
+      for (const cookieStoreId of [X, undefined]) {
+        for (const type of ['main_frame', 'xmlhttprequest', 'websocket', 'beacon']) {
+          for (const [note, kind] of FAMILY) {
+            const ask = (/** @type {object} */ over) => decide(s, rq({ cookieStoreId, type, tabId: 4, ...note, ...over }))
+            const open = cookieStoreId ? { verdict: 'allow', reason: 'unmanaged' } : { verdict: strict ? 'block' : 'allow', reason: 'unattributed' }
+            for (const proxyInfo of [null, undefined]) assert.deepEqual(ask({ proxyInfo }), block('not-ready'), `${kind} ${type}`)
+            // on a proxy a dropped note proves nothing, and the container is not Bulkhead's
+            assert.deepEqual(ask({ proxyInfo: FOREIGN }), kind === 'known' ? block('not-ready') : open, `${kind} ${type}`)
+            for (const url of [PORT, 'http://evil.com.localhost/']) assert.deepEqual(ask({ proxyInfo: null, url }), open, `${kind} ${url}`)
+          }
+          for (const note of [{}, { unrouted: true }, { unrouted: true, forced: false, maybeForced: false }, { forced: 'yes', maybeForced: 1 }]) {
+            assert.deepEqual(decide(s, rq({ cookieStoreId: Z, type, tabId: 4, proxyInfo: null, ...note })), { verdict: 'allow', reason: 'unmanaged' }, JSON.stringify(note))
+          }
+        }
+      }
+    }
+    // given an exit, or blocked
+    for (const [note] of FAMILY) {
+      const sent = rq({ cookieStoreId: X, proxyInfo: null, tabId: 4, ...note })
+      assert.deepEqual(decide(st({ strict, containers: { [X]: UP } }), sent), block('not-ready'))
+      assert.deepEqual(decide(st({ strict, containers: { [X]: DOWN } }), sent), block('proxy-down'))
+      assert.deepEqual(decide(st({ strict, containers: { [X]: UNREADABLE } }), sent), block('no-proxy'))
+      assert.deepEqual(decide(st({ strict, containers: {}, ...held() }), sent), block('no-proxy'))
+    }
+  }
+})
+
+test('Force direct is no exit: it switches on none of what comes with one, and its own number is still known', () => {
+  const spec = (/** @type {string | undefined} */ cookieStoreId, /** @type {number} */ tabId) => ({ type: 'speculative', tabId, cookieStoreId })
+  const load = (/** @type {string} */ cookieStoreId) => ({ type: 'main_frame', tabId: -1, cookieStoreId })
+  const preview = { type: 'main_frame', tabId: -1, requestHeaders: [{ name: 'X-Firefox-Ai' }] }
+  const passkey = { url: 'https://other.example/.well-known/webauthn', method: 'GET', type: 'xmlhttprequest', tabId: -1, cookieStoreId: 'firefox-default' }
+  const ask = (/** @type {any} */ s) => ({
+    exit: hasExit(s),
+    webrtc: limitsWebRTC(s),
+    webrtcOff: limitsWebRTC({ ...s, limitWebRTC: false }),
+    preview: refusesPreview(s, preview),
+    passkey: refusesPasskeyLookup(s, passkey),
+    thumbnail: refusesThumbnail(s, load(Z)),
+    itsThumbnail: refusesThumbnail(s, load(X)),
+    preconnect: refusesPreconnect(s, spec('firefox-default', 4)),
+    preconnectNoTab: refusesPreconnect(s, spec(Z, -1)),
+    preconnectLax: refusesPreconnect({ ...s, strict: false }, spec(undefined, 4)),
+    preconnectLaxNoTab: refusesPreconnect({ ...s, strict: false }, spec(Z, -1)),
+    itsPreconnect: refusesPreconnect({ ...s, strict: false }, spec(X, -1)),
+    hold: removedHold(s)
+  })
+  const none = { any: false, tor: false }
+  const nothing = { exit: false, webrtc: false, webrtcOff: false, preview: false, passkey: false, thumbnail: false, itsThumbnail: false, preconnect: false, preconnectNoTab: false, preconnectLax: false, preconnectLaxNoTab: false, itsPreconnect: false, hold: none }
+  const exit = { exit: true, webrtc: true, webrtcOff: false, preview: true, passkey: true, thumbnail: true, itsThumbnail: true, preconnect: true, preconnectNoTab: true, preconnectLax: true, preconnectLaxNoTab: false, itsPreconnect: false, hold: none }
+  const want = {
+    'nothing': nothing,
+    'Force direct only': { ...nothing, itsThumbnail: true, itsPreconnect: true },
+    'exit only': exit,
+    'both': { ...exit, itsPreconnect: true },
+    'X blocked': { ...nothing, passkey: true, thumbnail: true, itsThumbnail: true, preconnect: true, preconnectNoTab: true, preconnectLax: true, itsPreconnect: true }
+  }
+  for (const [name, over] of Object.entries(five())) assert.deepEqual(ask(st(over)), want[name], name)
+  for (const [name, over] of Object.entries(five())) assert.equal(configOf(st(over), X), name === 'X blocked' ? configOf(st({ removed: new Set([Z]) }), Z) : over.containers[X], name)
+  const many = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`firefox-container-${i + 10}`, DIRECT]))
+  assert.equal(hasExit(st({ containers: many })), false)
+  // an entry nothing can use may have been an exit
+  for (const c of [UNREADABLE, null, undefined, {}, 'direct', { provider: 'direct' }, { ...DIRECT, ip: '10.0.0.1' }, { ...DIRECT, port: 1080 }, { ...DIRECT, host: 'direct' }, DOWN, TOR_LOCAL]) {
+    const s = st({ containers: { ...many, [X]: c } })
+    assert.equal(hasExit(s), true, JSON.stringify(c))
+    assert.equal(limitsWebRTC(s), true, JSON.stringify(c))
+    assert.equal(refusesPreview(s, preview), true, JSON.stringify(c))
+  }
+  // a certificate status request with its label has no exit to go by
+  const status = (/** @type {string} */ cookieStoreId) => ({ tabId: -1, method: 'POST', type: 'other', cookieStoreId, requestHeaders: [{ name: 'Content-Type', value: 'application/ocsp-request' }] })
+  assert.equal(refusesStatus(onDirect(), status(X)), false)
+  assert.equal(refusesStatus(onDirect(), status('firefox-default')), false)
+  assert.equal(refusesStatus(onDirect({ containers: { [X]: DIRECT, [TOR_ID]: TOR_LOCAL } }), status(X)), true)
+  // and it is an exit to nobody who asks for one
+  assert.equal(usableProxy(DIRECT), false)
+  assert.deepEqual(exitState(DIRECT), { open: false, reason: 'no-proxy' })
+  assert.deepEqual(gateState(onDirect(), DIRECT), { open: false, reason: 'no-proxy' })
+  assert.equal(OPEN_REASONS.has('forced-direct'), false)
+})
+
+test('a deleted or blocked number that was on Force direct holds nothing for an exit', () => {
+  const none = { any: false, tor: false }
+  for (const removedOn of [new Map([[X, 'direct']]), new Map([[X, 'direct'], [Z, 'direct']]), new Map(), undefined]) {
+    for (const heldExit of [new Map([[X, DIRECT]]), new Map(), undefined]) {
+      const s = st({ containers: {}, removed: new Set([X]), removedOn, heldExit })
+      assert.deepEqual(removedHold(s), none)
+      assert.equal(limitsWebRTC(s), false)
+    }
+  }
+  // beside one that had an exit it changes nothing
+  for (const [on, c, tor] of [['exit', UP, false], ['tor', TOR_LOCAL, true], ['unread', TOR_LOCAL, true]]) {
+    assert.deepEqual(removedHold(st({ removedOn: new Map([[X, 'direct'], [Z, on]]) })), { any: true, tor })
+    assert.deepEqual(removedHold(st({ heldExit: new Map([[X, DIRECT], [Z, c]]) })), { any: true, tor })
+  }
+  assert.deepEqual(removedHold(st({ heldExit: new Map([[X, UNREADABLE]]) })), { any: true, tor: false })
+})
+
+test('gateOf reads Force direct as open under its own reason, and anything else as the gate does', () => {
+  for (const [name, over] of Object.entries(five())) {
+    const s = st(over)
+    const on = Object.hasOwn(over.containers, X)
+    assert.deepEqual(gateOf(s, X), on ? { open: true, reason: 'forced-direct' } : { open: false, reason: 'no-proxy' }, name)
+    for (const id of [Y, Z, 'firefox-default']) assert.deepEqual(gateOf(s, id), gateState(s, configOf(s, id)), `${name} ${id}`)
+  }
+  for (const c of [UP, DOWN, UNKNOWN, TAKEN, TOR_LOCAL, UNREADABLE, null]) {
+    const s = st({ containers: { [Y]: c }, locks: undefined })
+    assert.deepEqual(gateOf(s, Y), gateState(s, c), JSON.stringify(c))
+  }
+  assert.equal(gateOf(onDirect({ removed: new Set([X]) }), X).open, false)
+  assert.equal(gateOf(onDirect({ ready: false }), X).open, false)
+  assert.equal(gateOf(onDirect({ containers: { 'firefox-default': DIRECT } }), 'firefox-default').open, false)
+})
+
+test('a container on Force direct changes no rule for another label, and a blocked one only adds refusals', () => {
+  const W = 'firefox-container-8'
+  const ways = {
+    'in force': { entry: DIRECT },
+    'deleted': { mark: held },
+    'deleted, nothing kept': { mark: () => ({ removed: new Set([X]), removedOn: new Map() }) },
+    'its entry still in the list': { entry: DIRECT, mark: held },
+    'unreadable': { entry: UNREADABLE },
+    'extra key': { entry: { ...DIRECT, ip: '10.0.0.1' } }
+  }
+  const others = [
+    {}, { removed: new Set([W]) }, { removed: new Set([W]), removedOn: new Map([[W, 'exit']]) }, { removed: new Set([W]), removedOn: new Map([[W, 'tor']]) },
+    { removed: new Set([W]), removedOn: new Map(), heldExit: new Map([[W, UP]]) }
+  ]
+  const joined = (/** @type {any} */ a, /** @type {any} */ b) => ({
+    ...a, ...b,
+    removed: new Set([...(a.removed || []), ...(b.removed || [])]),
+    removedOn: new Map([...(a.removedOn || []), ...(b.removedOn || [])]),
+    heldExit: new Map([...(a.heldExit || []), ...(b.heldExit || [])])
+  })
+  const requests = []
+  for (const cookieStoreId of [Y, Z, W, 'firefox-default', 'firefox-private', undefined]) {
+    for (const tabId of [-1, 4]) {
+      requests.push({ kind: 'preconnect', type: 'speculative', tabId, cookieStoreId })
+      requests.push({ kind: 'page', type: 'main_frame', tabId, cookieStoreId })
+      requests.push({ kind: 'page', type: 'main_frame', tabId, cookieStoreId, documentUrl: WEB })
+      requests.push({ kind: 'preview', type: 'main_frame', tabId, cookieStoreId, requestHeaders: [{ name: 'X-Firefox-Ai' }] })
+      requests.push({ kind: 'status', type: 'other', method: 'POST', tabId, cookieStoreId, requestHeaders: [{ name: 'Content-Type', value: 'application/ocsp-request' }] })
+      requests.push({ kind: 'passkey', type: 'xmlhttprequest', method: 'GET', url: 'https://other.example/.well-known/webauthn', tabId, cookieStoreId })
+      requests.push({ kind: 'fetch', type: 'xmlhttprequest', method: 'GET', url: WEB, tabId, cookieStoreId, originUrl: WEB, documentUrl: WEB })
+    }
+  }
+  const may = { refusesPreconnect: ['preconnect'], refusesThumbnail: ['page', 'preview'], refusesRoute: ['preconnect', 'page', 'preview'], refusesPasskeyLookup: ['passkey'], refusesPreview: ['preview'], refusesStatus: [] }
+  const rules = { refusesPreconnect, refusesThumbnail, refusesRoute, refusesPasskeyLookup, refusesPreview, refusesStatus }
+  /** @type {Record<string, number>} */
+  const added = {}
+  let compared = 0
+  for (const containers of [{}, { [Y]: UP }, { [Y]: DOWN }, { [Y]: TOR_LOCAL }, { 'firefox-default': CUSTOM_UP }, { [Y]: null }, { [Z]: DIRECT }]) {
+    for (const other of others) {
+      for (const ready of [true, false]) {
+        for (const strict of [true, false]) {
+          for (const limitWebRTC of [undefined, false]) {
+            const without = st({ ready, strict, limitWebRTC, containers, ...joined(other, {}) })
+            for (const [way, { entry, mark }] of Object.entries(ways)) {
+              const s = st({ ready, strict, limitWebRTC, containers: entry ? { ...containers, [X]: entry } : containers, ...joined(other, mark ? mark() : {}) })
+              const at = JSON.stringify([way, containers, ready, strict, limitWebRTC])
+              const inForce = way === 'in force'
+              const unusable = way === 'unreadable' || way === 'extra key'
+              assert.deepEqual(removedHold(s), removedHold(without), at)
+              const [now, was] = [limitsWebRTC(s), limitsWebRTC(without)]
+              if (now !== was) assert.ok(unusable && was === false && now === true, at)
+              for (const id of [Y, Z, W, 'firefox-default', 'firefox-private']) assert.deepEqual(gateOf(s, id), gateOf(without, id), `${at} ${id}`)
+              for (const req of requests) {
+                for (const [name, rule] of Object.entries(rules)) {
+                  const [a, b] = [rule(s, req), rule(without, req)]
+                  compared++
+                  if (a === b) continue
+                  assert.ok(!inForce && a === true && may[name].includes(req.kind) && (name !== 'refusesPreview' || unusable), `${name} ${JSON.stringify(req)} ${at}`)
+                  added[name] = (added[name] || 0) + 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(compared, 7 * 5 * 2 * 2 * 2 * 6 * requests.length * 6)
+  for (const name of ['refusesPreconnect', 'refusesThumbnail', 'refusesRoute', 'refusesPasskeyLookup', 'refusesPreview']) assert.ok(added[name] > 0, name)
+})
+
+test('beside every state of the sweep, Force direct opens its own container only', () => {
+  const THIRD = 'https://myip.wtf/json'
+  const SPENT_AT = 'https://api64.ipify.org/?format=json'
+  const [T2, T3, T4, T5] = ['beef', 'feed', 'ace0', 'dead'].map(x => x.repeat(8))
+  const SPENT_LOOK = `http://127.0.0.1:9151/#bkh_probe=${T5}`
+  const flight = new Map([
+    [TOKEN, { kind: 'check', url: MULLVAD_CHECK, id: Y }],
+    [T2, { kind: 'check', url: THIRD, id: Y }],
+    [T3, { kind: 'check', url: SPENT_AT, id: Y, used: true }],
+    [T4, { kind: 'look', url: LOOK_AT }],
+    [T5, { kind: 'look', url: 'http://127.0.0.1:9151/', used: true }]
+  ])
+  const LOOPBACK_URLS = new Set([PORT, LOOK_AT, SPENT_LOOK])
+  const URLS = [
+    ['https://example.com/', 'plain'], [PROBE, 'check'], [`${THIRD}#bkh_probe=${T2}`, 'check'], [`${THIRD}#bkh_probe=${TOKEN}`, 'misaimed'],
+    [`https://example.com/#bkh_probe=${T2}`, 'misaimed'], [`${MULLVAD_CHECK}?bkh_probe=${TOKEN}`, 'stray'], [`${SPENT_AT}#bkh_probe=${T3}`, 'stray'],
+    [THIRD, 'stray'], [`${MULLVAD_CHECK}#bkh_probe=${'d'.repeat(32)}`, 'stray'], [`${LOOK_AT}#bkh_probe=${T4}`, 'look'],
+    [`http://127.0.0.1:9150/#bkh_probe=${T4}`, 'mislook'], [`http://localhost:9050/#bkh_probe=${T4}`, 'mislook'], [`https://example.com/#bkh_probe=${T4}`, 'mislook'],
+    [`${LOOK_AT}#bkh_probe=${TOKEN}`, 'misaimed'], [LOOK_AT, 'stray'], [SPENT_LOOK, 'stray'], [PORT, 'plain'], ['http://evil.com.localhost/', 'plain']
+  ]
+  const WHO = [['ours', OURS], ['page', NOT_OURS['a web page']], ['copy', NOT_OURS['a copy of the background page in a tab']], ['extension', NOT_OURS['another extension']], ['absent', { tabId: -1 }], ['mixed', NOT_OURS['our origin, another document']]]
+  const CONFIGS = [
+    UP, DOWN, UNKNOWN, MISROUTED, TAKEN, CUSTOM_UP, CUSTOM_DOWN, TUNNEL_UP, TUNNEL_UNKNOWN, { ...CUSTOM_UP, check: 'off', health: 'unchecked' },
+    { ...CUSTOM_UP, check: 'reach', health: 'reachable' }, { ...CUSTOM_UP, check: 'wtfismyip', health: 'checkfail' }, TOR_LOCAL, { ...TOR_LOCAL, check: 'torproject', health: 'nottor' }, undefined
+  ]
+  const ROUTES = ['own', 'foreign', 'nowhere', 'none', 'stripped', 'unrouted', 'forced', 'maybe', 'otherType', 'otherHost', 'otherPort', 'noKey', 'localDns']
+  // what decide() says to a request with X's label, rule by rule
+  const wanted = (/** @type {any} */ q) => {
+    if (q.kind === 'check' || q.kind === 'misaimed') return q.kind === 'check' && q.who === 'ours' && q.c && q.route === 'own' ? 'allow probe' : 'block rerouted'
+    if (q.type === 'main_frame' && q.who === 'absent') return 'block thumbnail'
+    if (!q.ready) return 'block not-ready'
+    if (q.kind === 'look' || q.kind === 'mislook') return q.kind === 'look' && q.who === 'ours' && q.bare ? 'allow look' : 'block rerouted'
+    if (q.kind === 'stray' && q.who === 'ours') return 'block rerouted'
+    if (q.route === 'nowhere' && q.type !== 'speculative') return q.inForce ? 'block not-ready' : 'block no-proxy'
+    if (q.allowLocal && q.bare && LOOPBACK_URLS.has(q.url)) return 'allow loopback'
+    if (q.type === 'speculative' && (q.strict || q.inForce)) return 'block speculative'
+    if (!q.inForce) return 'block no-proxy'
+    if (q.route !== 'none' && q.route !== 'forced') return 'block not-ready'
+    return 'allow forced-direct'
+  }
+  let direct = 0
+  let stopped = 0
+  for (const ready of [true, false]) {
+    for (const strict of [true, false]) {
+      for (const allowLocal of [true, false]) {
+        for (const c of CONFIGS) {
+          const base = c ? { [Y]: c } : {}
+          // one shape for every state, as in the sweep above
+          const shape = (/** @type {object} */ containers, /** @type {any} */ gone) => ({ ready, strict, allowLocal, containers, locks: { webrtc: true, prefetch: true }, issued: flight, self: SELF, removed: gone.removed, removedOn: gone.removedOn, heldExit: gone.heldExit })
+          const without = shape(base, {})
+          const on = shape({ ...base, [X]: DIRECT }, {})
+          const blocked = [shape(base, held()), shape({ ...base, [X]: UNREADABLE }, {})]
+          const own = c ? routeOf(c) : ROUTE
+          const vias = { own, foreign: FOREIGN, nowhere: NOWHERE, otherType: { ...own, type: 'http' }, otherHost: { ...own, host: '10.9.9.9' }, otherPort: { ...own, port: own.port + 1 }, noKey: { ...own, connectionIsolationKey: undefined }, localDns: { ...own, proxyDNS: false } }
+          for (const type of ['main_frame', 'speculative', 'script']) {
+            for (const [url, kind] of URLS) {
+              for (const route of ROUTES) {
+                const proxyInfo = vias[route] || null
+                const unrouted = route === 'unrouted' || route === 'forced' || route === 'maybe'
+                const routed = route !== 'none' && !unrouted
+                for (const timeStamp of [999, 1001]) {
+                  for (const [who, from] of WHO) {
+                    const req = { url, cookieStoreId: X, type, proxyInfo, routed, unrouted, forced: route === 'forced', maybeForced: route === 'maybe', timeStamp, routedAt: routed ? 1000 : undefined, ...from }
+                    const at = () => `${url} from ${who} as ${type} via ${route}, ${JSON.stringify([ready, strict, allowLocal, c])}`
+                    const q = { url, kind, who, c, route, type, ready, strict, allowLocal, bare: proxyInfo === null, inForce: true }
+                    const out = decide(on, req)
+                    if (`${out.verdict} ${out.reason}` !== wanted(q)) assert.fail(`${JSON.stringify(out)} for ${wanted(q)}: ${at()}`)
+                    if (out.reason === 'forced-direct') direct++
+                    q.inForce = false
+                    for (const s of blocked) {
+                      const shut = decide(s, req)
+                      if (`${shut.verdict} ${shut.reason}` !== wanted(q)) assert.fail(`${JSON.stringify(shut)} for ${wanted(q)}, blocked: ${at()}`)
+                    }
+                    for (const id of [Y, 'firefox-default', undefined]) {
+                      req.cookieStoreId = id
+                      const was = decide(without, req)
+                      const now = decide(on, req)
+                      if (was.reason === 'forced-direct') assert.fail(`${id} on Force direct: ${at()}`)
+                      if (now.verdict !== was.verdict || now.reason !== was.reason) assert.fail(`${id} got ${JSON.stringify(now)} for ${JSON.stringify(was)}: ${at()}`)
+                      for (const s of blocked) {
+                        const shut = decide(s, req)
+                        if (shut.verdict === was.verdict && shut.reason === was.reason) continue
+                        if (shut.reason !== 'thumbnail' || shut.verdict !== 'block' || type !== 'main_frame' || who !== 'absent' || id !== Y || c) assert.fail(`${id} got ${JSON.stringify(shut)} for ${JSON.stringify(was)}, blocked: ${at()}`)
+                        stopped++
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // settings read, Strict, loopback on or off, the config beside it, stamps
+  const each = 2 * CONFIGS.length * 2
+  // page and script by route none or forced. No token: two plain addresses
+  // each way, and one on this computer while loopback is off
+  const senders = 5 + 6
+  const strays = 4 + 5
+  assert.equal(direct, each * 2 * (2 * (2 * senders + 4 * strays) + senders + 2 * strays))
+  assert.equal(stopped, 2 * 2 * 2 * 13 * 13 * 2)
+})
+
+test('off Force direct, a request whose note was dropped is stopped also when what is on it says direct', () => {
+  const direct = { type: 'direct', host: '', port: -1, proxyDNS: false, connectionIsolationKey: null }
+  for (const strict of [true, false]) {
+    for (const containers of [{}, { [Y]: UP }]) {
+      const s = st({ strict, issued: new Map(), containers })
+      for (const type of ['main_frame', 'xmlhttprequest', 'websocket']) {
+        for (const tabId of [4, -1]) {
+          const ask = (/** @type {object} */ over) => decide(s, rq({ cookieStoreId: X, type, tabId, documentUrl: WEB, unrouted: true, ...over }))
+          for (const proxyInfo of [direct, { type: 'direct' }, null]) {
+            for (const note of [{ maybeForced: true }, { forced: true }]) assert.deepEqual(ask({ ...note, proxyInfo }), block('not-ready'), `${type} ${JSON.stringify(proxyInfo)}`)
+            assert.deepEqual(ask({ proxyInfo }), { verdict: 'allow', reason: 'unmanaged' })
+          }
+          assert.deepEqual(ask({ maybeForced: true, proxyInfo: FOREIGN }), { verdict: 'allow', reason: 'unmanaged' })
+          assert.deepEqual(ask({ maybeForced: true, proxyInfo: direct, url: PORT }), { verdict: 'allow', reason: 'unmanaged' })
+        }
+      }
+    }
+  }
+})
+
+test('the entry of a blocked number is passed over only when it is the exact one for Force direct', () => {
+  assert.deepEqual(removedHold(st({ heldExit: new Map([[X, { ...DIRECT, health: 'unknown' }]]) })), { any: false, tor: false })
+  for (const over of [{ ip: '10.0.0.1' }, { port: 1080 }, { host: 'direct' }]) {
+    const s = st({ containers: {}, removed: new Set([X]), heldExit: new Map([[X, { ...DIRECT, ...over }]]) })
+    assert.deepEqual([removedHold(s), limitsWebRTC(s)], [{ any: true, tor: false }, true], JSON.stringify(over))
+  }
+})

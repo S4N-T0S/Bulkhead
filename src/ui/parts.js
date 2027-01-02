@@ -126,7 +126,7 @@
     return text.split('**').map((t, i) => i % 2 ? h('strong', { text: t }) : document.createTextNode(t))
   }
 
-  /** @param {'custom' | 'down' | 'up' | 'out'} name @returns {HTMLElement} */
+  /** @param {'custom' | 'down' | 'up' | 'out' | 'direct'} name @returns {HTMLElement} */
   function glyph (name) {
     return h('span', { class: `glyph glyph-${name}`, ariaHidden: 'true' })
   }
@@ -143,6 +143,10 @@
     if (provider === 'tor') {
       if (besideName) return null
       return h('span', { class: `pmark word${lg}` }, h('span', { ariaHidden: 'true', text: 'Tor' }))
+    }
+    if (provider === 'direct') {
+      if (besideName) return null
+      return h('span', { class: `pmark direct${lg}` }, glyph('direct'))
     }
     if (provider === 'custom') return h('span', { class: `pmark custom${lg}` }, glyph('custom'))
     if (provider === 'mullvad') return h('span', { class: `pmark${lg}` }, h('img', { src: '/icons/mullvad.svg', alt: '' }))
@@ -210,6 +214,17 @@
       part('Also true', short ? TOR_SHORT.also : TOR_ALSO))
   }
 
+  /** @returns {HTMLElement} */
+  function directRows () {
+    return h('dl', { class: 'torrows pick' }, fmt.DIRECT.rows.map(([name, value, more]) => labelRow(name, h('b', { text: value }), null, more)))
+  }
+
+  /** @returns {HTMLElement} */
+  function directFacts () {
+    return h('div', { class: 'factsbox direct', role: 'group', ariaLabel: fmt.DIRECT.help },
+      h('div', { class: 'facts' }, h('ul', null, fmt.DIRECT.facts.map(t => h('li', { text: t })))))
+  }
+
   const TOR_NOTICE = [
     '**Bulkhead does not install or start Tor.** It uses a Tor that is already running on this computer.',
     '**Tor through Bulkhead is less safe than Tor Browser.** It changes nothing else about Firefox, so sites can still try to fingerprint it.'
@@ -266,5 +281,15 @@
       h('input', { type: 'checkbox', dataK: key, checked: on, onchange: (/** @type {Event} */ e) => set(/** @type {HTMLInputElement} */ (e.target).checked) }), words.label)
   }
 
-  root.parts = { h, put, redraw, rich, glyph, mark, pill, nameTag, focusQuiet, uncovered, torFacts, torNotice, tact, labelRow, circQuestion, muteBox, CIRCUITS }
+  /** @param {MouseEvent | undefined} e @returns {DOMStringMap} the marks of the control that was pressed */
+  const pressed = e => /** @type {HTMLElement | null} */ (e && e.currentTarget)?.dataset || {}
+
+  // The one way a container is put on Force direct
+  /** @param {{ id: string, name: string, host: string, send: (msg: any) => Promise<any>, event: MouseEvent, at: number }} x host is the word for what the page showed @returns {Promise<any>} left when the press did not count */
+  async function forceDirect ({ id, name, host, send, event, at }) {
+    if (!event || !fmt.mayPress({ trusted: event.isTrusted, kind: pressed(event).press, detail: event.detail, at, now: performance.now() })) return { ok: false, left: true }
+    return send({ cmd: 'forceDirect', cookieStoreId: id, name, host })
+  }
+
+  root.parts = { forceDirect, h, put, redraw, rich, glyph, mark, pill, nameTag, focusQuiet, uncovered, torFacts, torNotice, directRows, directFacts, tact, labelRow, circQuestion, muteBox, CIRCUITS }
 })(globalThis)

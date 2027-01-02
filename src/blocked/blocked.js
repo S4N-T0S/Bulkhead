@@ -14,7 +14,7 @@
   const safeTarget = /^https?:\/\//i.test(url) ? url : ''
 
   // states that are no failed check, or where no check comes by itself
-  const QUIET = new Set(['proxy-unverified', 'check-taken', 'tor-checking', 'assignments-damaged', 'tor-webrtc', 'tor-prefetch', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'pages-failing', 'unknown'])
+  const QUIET = new Set(['container-direct', 'proxy-unverified', 'check-taken', 'tor-checking', 'assignments-damaged', 'tor-webrtc', 'tor-prefetch', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'pages-failing', 'unknown'])
   let early = reason === 'not-ready' || reason === 'assignments-damaged'
 
   const HINT = 'If the Mullvad app is connected and this keeps failing, close Firefox completely and open it yourself. None of your Mullvad servers is answering, which is what a Firefox outside the tunnel looks like: one opened by an app that Mullvad\'s split tunnelling excludes (a link clicked in Steam, say). Tabs with no exit set are then on your real connection.'
@@ -54,21 +54,30 @@
   /** @param {StateSnapshot} st @param {ContainerView | undefined} c */
   const portOf = (st, c) => c && c.provider === 'tor' ? st.torPorts.find(p => p.port === c.port) : undefined
 
+  /** @param {ContainerView | undefined} c */
+  const onDirect = c => c !== undefined && c.provider === 'direct'
+
   let exitDrawn = ''
   function draw () {
     const c = last ? own(last) : undefined
     const port = last ? portOf(last, c) : undefined
-    const words = fmt.blockedWords(shown, c, { container: container !== '', port, via: shown === 'rerouted' ? via : undefined, target: safeTarget !== '' })
+    const words = fmt.blockedWords(shown, c, {
+      container: container !== '',
+      port,
+      via: shown === 'rerouted' ? via : undefined,
+      target: safeTarget !== '',
+      heldDirect: Boolean(last && last.heldDirect && last.heldDirect.includes(container))
+    })
     // keep the slug for bug reports, but it is not an explanation
     write($('reason'), words.label)
     $('reason').title = shown
     const box = $('explain')
     box.className = `banner ${words.amber ? 'warn' : 'danger'}`
-    if (!back || !box.textContent) write(box, words.advice)
+    if (!back || onDirect(c) || !box.textContent) write(box, words.advice)
     box.hidden = !known
 
     retry.hidden = !words.retry
-    write(retry, busy ? 'Checking…' : back ? (safeTarget ? 'Exit is back: reload page' : 'Exit is back') : words.retry)
+    write(retry, busy ? 'Checking…' : back && !onDirect(c) ? (safeTarget ? 'Exit is back: reload page' : 'Exit is back') : words.retry)
     if (busy) retry.setAttribute('aria-disabled', 'true')
     else retry.removeAttribute('aria-disabled')
     circuit.hidden = !words.circuit
@@ -79,16 +88,18 @@
     }
     options.hidden = words.gone
     write(options, words.retry ? 'Settings' : fmt.DAMAGE.open)
-    options.classList.toggle('primary', !words.retry)
     load.hidden = !(words.load && safeTarget)
+    const loads = shown === 'container-direct' && !load.hidden
+    options.classList.toggle('primary', !words.retry && !loads)
+    load.classList.toggle('primary', loads)
 
     const e = last
-      ? fmt.blockedExit(c, port, { container: container !== '', ready: last.ready, damaged: last.damaged })
+      ? fmt.blockedExit(c, port, { container: container !== '', ready: last.ready, damaged: last.damaged, none: last.removed ? 'Not set' : fmt.DIRECT.follow })
       : { provider: '', lead: '', text: '—' }
     const key = [e.provider, e.lead, e.text].join('\n')
     if (key === exitDrawn) return
     exitDrawn = key
-    $('exit').replaceChildren(...[mark(e.provider), e.lead ? h('span', { class: 'visually-hidden', text: e.lead }) : null, h('span', { text: e.text })].filter(Boolean))
+    $('exit').replaceChildren(...[mark(c && onDirect(c) ? 'direct' : e.provider), e.lead ? h('span', { class: 'visually-hidden', text: e.lead }) : null, h('span', { text: e.text })].filter(Boolean))
   }
 
   /** @param {string} r */
@@ -184,8 +195,8 @@
       return 'wait'
     }
     if (was) {
-      // allowed without an exit, so it only loads on a press
-      opened = shown = foreign ? 'unknown' : own(st) ? reason : 'container-freed'
+      // allowed without an exit or put on Force direct, so it only loads on a press
+      opened = shown = foreign || onDirect(own(st)) ? 'unknown' : own(st) ? reason : 'container-freed'
       moved = false
       nameIt()
     }
@@ -193,7 +204,7 @@
     // a page that was not stopped in this container leaves the loading to a press
     if (foreign && step.next === 'go') step.next = 'back'
     const c = own(st)
-    if (c) managed = true
+    if (c && !onDirect(c)) managed = true
     if (!c || c.health !== 'down') {
       downAt = undefined
       rechecked = false
@@ -267,10 +278,23 @@
     tick().catch(() => null)
   })
 
+  async function look () {
+    /** @type {StateSnapshot} */
+    const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
+    if (st.removed === true && container) here = await browser.contextualIdentities.get(container).then(() => true, () => false)
+    return st
+  }
+
   retry.addEventListener('click', async () => {
     if (busy) return
     if (shown === 'rerouted') {
-      if (safeTarget && !leaving) leave()
+      busy = true
+      const st = await Promise.race([look().catch(() => null), new Promise(resolve => setTimeout(resolve, 1000))])
+      busy = false
+      if (leaving) return
+      // the page still speaks of the exit, so what the container is on now is shown first
+      if (st && managed && last && !onDirect(own(last)) && onDirect(own(st))) follow(st)
+      else if (safeTarget) leave()
       return
     }
     busy = true
@@ -281,7 +305,7 @@
     try {
       await ownTab
       if (container) await browser.runtime.sendMessage({ cmd: 'probe', cookieStoreId: container, tabId })
-      st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
+      st = await look()
     } catch (e) {
       // a background that cannot answer would otherwise leave a dead button
       busy = false
@@ -311,7 +335,7 @@
     write($('status'), !st.ready
       ? `Bulkhead is still starting. ${st.hydrateError ? `It cannot read its settings: ${st.hydrateError}` : ''}`.trim()
       : c
-        ? fmt.stillBlocked(statusOf(st))
+        ? shown === 'container-direct' ? '' : fmt.stillBlocked(statusOf(st))
         : container
           ? 'This container no longer has an exit set.'
           : 'This request had no container, so there is nothing to re-check. Turn off Strict mode in Settings if you need it through.')
@@ -323,8 +347,7 @@
   // continues the navigation the user already asked for.
   async function tick () {
     await ownTab
-    const st = await browser.runtime.sendMessage({ cmd: 'getState', tabId })
-    if (st.removed === true && container) here = await browser.contextualIdentities.get(container).then(() => true, () => false)
+    const st = await look()
     if (leaving || busy) return
     const next = follow(st)
     hint(st)
@@ -343,7 +366,7 @@
     }
     if (next === 'stop') {
       // a page that was waiting must not go on promising to load
-      write($('status'), shown === 'container-freed' ? '' : 'This container no longer has an exit set.')
+      write($('status'), shown === 'container-freed' || shown === 'container-direct' ? '' : 'This container no longer has an exit set.')
       return
     }
     if (!managed) return

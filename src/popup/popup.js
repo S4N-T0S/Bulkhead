@@ -5,7 +5,8 @@
 /* global fmt, parts, providers, createProviderPicker */
 
 ;(() => {
-  const { h, put, redraw, mark, pill, nameTag, labelRow, circQuestion, muteBox, CIRCUITS } = parts
+  const { h, put, redraw, mark, pill, nameTag, labelRow, circQuestion, muteBox, glyph, directRows, directFacts, CIRCUITS } = parts
+  const { DIRECT } = fmt
   const view = /** @type {HTMLElement} */ (document.getElementById('view'))
   const said = /** @type {HTMLElement} */ (document.getElementById('said'))
 
@@ -48,6 +49,7 @@
     circ: '',
     busy: false,
     error: '',
+    facts: false,
     listFailed: false
   }
 
@@ -131,6 +133,8 @@
 
   /** @returns {ContainerView | undefined} */
   const own = () => snapshot && Object.hasOwn(snapshot.containers, cookieStoreId) ? snapshot.containers[cookieStoreId] : undefined
+
+  const isDirect = () => fmt.onDirect(own())
 
   const fixed = () => Boolean(own()) && !fmt.rowOffers({ set: true, held: false, gone: left, made: Boolean(snapshot && snapshot.made.includes(cookieStoreId)) }).remove
 
@@ -240,7 +244,7 @@
     if (gone && here) {
       return [
         containerRow({ look: 'down', pill: fmt.HELD.pill }),
-        h('p', { text: fmt.HELD.popup }),
+        h('p', { text: st0.heldDirect.includes(cookieStoreId) ? fmt.HELD.popupDirect : fmt.HELD.popup }),
         h('button', { type: 'button', class: 'primary', dataK: 'to-settings', text: fmt.DAMAGE.open, onclick: () => {
           browser.runtime.openOptionsPage()
           window.close()
@@ -250,7 +254,9 @@
     }
     if (gone) return [containerRow({ look: 'down', pill: fmt.GONE.pill }), h('p', { text: fmt.GONE.text }), ui.error === fmt.UNSAVED && st0.unsaved.length ? errorLine() : null, ...strips()]
     const c = own()
-    return [...(c ? managed(c) : unassigned()), ...strips()]
+    if (!isDirect()) ui.facts = false
+    if (ui.facts) return aboutDirect()
+    return [...(c && isDirect() ? direct(c) : c ? managed(c) : unassigned()), ...strips()]
   }
 
   // Reaches people who never open the options page, which is most of them.
@@ -297,10 +303,63 @@
     return ui.error ? h('div', { class: 'banner danger', text: ui.error }) : null
   }
 
-  /** @param {any} out @param {'assign' | 'circuit' | 'remove' | 'setting'} what */
+  /** @param {any} out @param {'assign' | 'circuit' | 'remove' | 'setting' | 'undirect'} what */
   function refused (out, what) {
     ui.error = fmt.failed(what, out, true)
     say(ui.error)
+  }
+
+  /** @param {ContainerView} c */
+  function direct (c) {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    const locked = Boolean(st0.damaged)
+    const reroute = reroutedHere(c)
+    const st = statusOf(c)
+    const stuck = fixed()
+    return [
+      containerRow(st),
+      h('div', { class: 'exit-wrap' },
+        h('span', { class: 'pstub direct' }, glyph('direct'), h('span', { text: DIRECT.name })),
+        st.look === 'direct'
+          ? h('div', { class: 'exit-card bare' }, directRows())
+          : h('div', { class: 'exit-card' }, h('div', { class: 'row' }, h('span', { class: 'place grow', text: DIRECT.taken })))),
+      reroute ? rerouteNote(reroute, DIRECT.tooTaken) : null,
+      errorLine(),
+      stuck ? h('p', { class: 'sub', text: DIRECT.made }) : null,
+      h('div', { class: 'row wrap directacts' },
+        locked ? null : h('button', { type: 'button', dataK: 'change', text: DIRECT.choose, onclick: () => openPicker('') }),
+        locked ? null : h('button', { type: 'button', class: 'quiet', dataK: 'direct-off', dataPress: 'takes', title: stuck ? null : DIRECT.offTip, ariaLabel: `${DIRECT.off} for ${who()}`, ariaDisabled: ui.busy || stuck ? 'true' : null, text: DIRECT.off, onclick: directOff }),
+        h('button', { type: 'button', class: 'qbtn', dataK: 'facts', title: DIRECT.help, ariaLabel: DIRECT.help, text: '?', onclick: () => {
+          ui.facts = true
+          renderMain()
+          focusOn('facts-back')
+        } }))
+    ]
+  }
+
+  function aboutDirect () {
+    return [
+      h('div', { class: 'row backbar pp-head' },
+        h('button', { type: 'button', class: 'quiet', dataK: 'facts-back', text: '‹ Back', onclick: () => {
+          ui.facts = false
+          renderMain()
+          focusOn('facts')
+        } }),
+        h('span', { class: 'sub title grow', text: DIRECT.help })),
+      directFacts()
+    ]
+  }
+
+  async function directOff () {
+    if (ui.busy || fixed()) return
+    ui.busy = true
+    ui.error = ''
+    say('')
+    const out = await send({ cmd: 'unassign', cookieStoreId, name: identity ? identity.name : undefined, gone: false, host: 'direct' })
+    ui.busy = false
+    if (!out || !out.ok) refused(out, 'undirect')
+    await refresh()
+    focusOn('direct-off', 'prow:mullvad')
   }
 
   function unassigned () {
@@ -312,7 +371,8 @@
       mullvadDown: fmt.mullvadAllDown(st0.containers),
       listFailed: ui.listFailed,
       // what was last seen, and no look is made for it
-      torMissing: providers.torCaption(undefined, st0.torPorts).level === 'warn'
+      torMissing: providers.torCaption(undefined, st0.torPorts).level === 'warn',
+      direct: fmt.mayDirect(cookieStoreId, st0)
     })
     const box = h('div', { class: 'prows', role: 'group', ariaLabel: `Choose exit for ${who()}` },
       rows.map(r => h('button', { type: 'button', class: 'prow', dataK: `prow:${r.id}`, onclick: () => openPicker(r.id) },
@@ -398,10 +458,10 @@
       st.raw && !st.warn ? h('div', { class: 'sub mono', text: st.raw }) : null)
   }
 
-  /** @param {{ via: string, main: boolean }} reroute */
-  function rerouteNote (reroute) {
+  /** @param {{ via: string, main: boolean }} reroute @param {string} [more] */
+  function rerouteNote (reroute, more) {
     const what = fmt.rerouteText(reroute.via)
-    return h('div', { class: 'banner danger', text: `Turn off the other proxy for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.` })
+    return h('div', { class: 'banner danger', text: `Turn off the other proxy for this container, then ${reroute.main ? 'press Try again on the page' : 'reload the page'}. ${what[0].toUpperCase()}${what.slice(1)}, and Bulkhead stopped it.${more ? ` ${more}` : ''}` })
   }
 
   /** @param {ContainerView} c @param {boolean} locked */

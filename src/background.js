@@ -3,7 +3,7 @@
 // re-implement one; this file's job is state, I/O, health and what the user
 // sees. relays.js owns the relay-list logic.
 
-/* global decide, configOf, exitState, gateState, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, refusesPasskeyLookup, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
+/* global decide, configOf, forcedDirect, hasExit, exitState, gateState, gateOf, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, refusesPasskeyLookup, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
 
 // Any extension can open this page's address in a tab. That copy's router
 // would register after the real one and win, from state of its own. First
@@ -109,7 +109,7 @@ const state = {
 }
 
 const removed = /** @type {Set<string>} */ (state.removed)
-const removedOn = /** @type {Map<string, 'tor' | 'exit' | 'unread'>} */ (state.removedOn)
+const removedOn = /** @type {Map<string, 'tor' | 'exit' | 'direct' | 'unread'>} */ (state.removedOn)
 // the two contexts that are no container never match, so neither can be taken for removed
 const CONTAINER_ID = /^firefox-container-\d{1,15}$/
 // past this many a removal is left alone and its assignment stays in force
@@ -120,6 +120,11 @@ let marksRead = new Set()
 // closed ids Firefox lists again, only for the toolbar title
 /** @type {Set<string>} */
 let reused = new Set()
+// what each number was first seen as since Bulkhead started, a new object
+// whenever it changes hands or name
+/** @type {Map<string, SeenAs>} */
+const seenAs = new Map()
+let namesSeen = false
 // cookieStoreId -> token for a press on it, dropped when Firefox reports a change
 /** @type {Map<string, object>} */
 const openable = new Map()
@@ -156,6 +161,7 @@ const judged = new Set()
 /** @type {Map<string, (string | null | undefined)[]>} */
 const renames = new Map()
 const JUDGE_MS = 1000
+const LOOK_MS = 5000
 const JUDGE_RETRY_MS = 2000
 const JUDGE_TRIES = 5
 let judgeTries = 0
@@ -319,8 +325,12 @@ async function hydrate (given) {
       if (onHold.has(id)) continue
       unassign(id, true, true).catch(() => null)
     }
+    for (const [id, c] of Object.entries(containers)) {
+      if (c.provider === 'direct' && !vouched(id)) Object.assign(c, NO_EXIT)
+    }
     const wasInert = !Object.keys(state.containers).length
     state.containers = containers
+    seenOnExits()
     // The timer leaves it alone while nothing is assigned, so it can be far back.
     if (wasInert && Object.keys(containers).length) moveTail()
     for (const id of Object.keys(renamed)) {
@@ -443,6 +453,11 @@ function readContainers (s) {
     // An entry that is no config still names a container that was given an
     // exit, so it is kept as one nothing can route.
     const c = providers.readContainer(raw) || NO_EXIT
+    if (c.provider === 'direct') {
+      // only a container has a name to hold the choice to
+      out[id] = CONTAINER_ID.test(id) ? c : NO_EXIT
+      continue
+    }
     const { check, own } = providers.resolveCheck(c, s.customExits, ports)
     const copied = Object.hasOwn(c, 'check') || Object.hasOwn(c, 'own')
     const full = { ...c, check, own }
@@ -450,6 +465,13 @@ function readContainers (s) {
     out[id] = full
   }
   return out
+}
+
+// Force direct is for the container it was chosen for, seen there since the start
+/** @param {string} id @returns {boolean} */
+function vouched (id) {
+  const r = kept[id]
+  return Boolean(r && r.direct) && judged.has(id) && typeof r.now === 'string' && r.now === called.get(id)
 }
 
 // container ids only, so No container and Private windows can't be closed
@@ -633,6 +655,8 @@ function watchLocks () {
   })
 }
 
+const GO_DIRECT = Object.freeze({})
+
 // Router: picks the SOCKS exit for each request. Fires before webRequest,
 // except on a request Firefox's classifier cancels, and cannot block -- an
 // invalid return here means a direct connection, so it only ever assigns.
@@ -642,6 +666,11 @@ function route (d, note = true) {
   if (!firstReadOver) return firstRead.then(() => route(d, note))
   if (d.type === 'main_frame' && d.tabId >= 0) noteId(tabbed, d.requestId)
   const answer = exitFor(d, note)
+  // null takes any proxy off, { type: 'direct' } would leave it on
+  if (answer === GO_DIRECT) {
+    if (note) noteDirect(d.requestId, /** @type {string} */ (d.cookieStoreId))
+    return null
+  }
   // A request sent bare while its container had no exit could pass the gate
   // later as a load from cache, so anything but an exit is noted too.
   if (note && d.type !== 'speculative' && !(Array.isArray(answer) && answer[0] !== UNROUTABLE)) noteBare(d.requestId)
@@ -691,8 +720,12 @@ function exitFor (d, note) {
     // Bulkhead's call.
     const id = d.cookieStoreId
     const c = id ? configOf(state, id) : undefined
-    if (state.allowLocal && isLoopbackUrl(d.url)) return c ? null : { type: 'direct' }
+    const forced = forcedDirect(state, id)
+    // its label can be another container's, see refusesPreconnect
+    if (forced && d.type === 'speculative') return [UNROUTABLE, null]
+    if (state.allowLocal && isLoopbackUrl(d.url)) return forced ? GO_DIRECT : c ? null : { type: 'direct' }
     if (!id || !c) return { type: 'direct' }
+    if (forced) return GO_DIRECT
     // Same validity test the gate uses. If these two ever disagree, a config
     // the gate allows can produce an invalid ProxyInfo, and Firefox answers
     // that with a direct connection. Sent nowhere, since reader view, the PDF
@@ -819,8 +852,9 @@ function moveTail () {
 // later proxy listener can hold a request, so its gate can come any time.
 /** @type {Map<string, { at: number, gated: boolean }>} */
 const routedAt = new Map()
-// requests the router answered with no exit, gone once the gate has read them
-/** @type {Map<string, true>} */
+// requests the router answered with no exit, gone once the gate has read them.
+// For Force direct the value is the container's label.
+/** @type {Map<string, true | string>} */
 const bareAt = new Map()
 
 // Many requests are routed and never reach the gate or end, so waiting
@@ -834,6 +868,9 @@ const bareAt = new Map()
 const NOTES_MAX = 40000
 const NOTES_KEEP = 20000
 let notesFloor = 0
+// the same for notes of Force direct, by container
+/** @type {Map<string, number>} */
+const directFloor = new Map()
 
 /** @param {unknown} requestId @returns {number} */
 function idNumber (requestId) {
@@ -849,21 +886,28 @@ function noteRouted (requestId, at) {
   if (routedAt.size > NOTES_MAX) sweepNotes(routedAt)
 }
 
-/** @param {string} requestId */
-function noteBare (requestId) {
+/** @param {string} requestId @param {true | string} [note] */
+function noteBare (requestId, note = true) {
   bareAt.delete(requestId)
-  bareAt.set(requestId, true)
+  bareAt.set(requestId, note)
   if (bareAt.size > NOTES_MAX) sweepNotes(bareAt)
+}
+
+// a redirect is judged by its latest answer
+/** @param {string} requestId @param {string} label */
+function noteDirect (requestId, label) {
+  routedAt.delete(requestId)
+  noteBare(requestId, label)
 }
 
 // Notes whose gate has run go first and raise nothing, or the number would
 // sit at the newest requests and stop loads from cache that must pass.
 // Then the lowest ids go, by id and not by age, since a redirect notes an
 // old id anew. An id that is no number sets it to Infinity.
-/** @param {Map<string, true | { gated: boolean }>} notes */
+/** @param {Map<string, true | string | { gated: boolean }>} notes */
 function sweepNotes (notes) {
   for (const [id, n] of notes) {
-    if (n !== true && n.gated) notes.delete(id)
+    if (typeof n === 'object' && n.gated) notes.delete(id)
   }
   const over = notes.size - NOTES_KEEP
   if (over <= 0) return
@@ -873,7 +917,10 @@ function sweepNotes (notes) {
   })
   waiting.sort((a, b) => a.n - b.n)
   for (const { id, n } of waiting.slice(0, over)) {
-    notesFloor = Math.max(notesFloor, n < 0 ? Infinity : n)
+    const at = n < 0 ? Infinity : n
+    notesFloor = Math.max(notesFloor, at)
+    const label = notes.get(id)
+    if (typeof label === 'string') directFloor.set(label, Math.max(directFloor.get(label) || 0, at))
     notes.delete(id)
   }
 }
@@ -978,16 +1025,20 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   if (live && mine) noteCheckRequest(d.requestId, live.token)
   const hop = routedAt.get(d.requestId)
   const bare = bareAt.has(d.requestId)
+  const forced = bare && bareAt.get(d.requestId) === d.cookieStoreId
   // No note, and notes up to this id were dropped before their gates. Written
   // so that an id that is no number is never above the number.
   const forgotten = hop === undefined && !bare && notesFloor > 0 && !(idNumber(d.requestId) > notesFloor)
+  const floor = d.cookieStoreId ? directFloor.get(d.cookieStoreId) : undefined
   let out
   try {
     out = decide(state, {
       ...d,
       routed: hop !== undefined,
       routedAt: hop && hop.at,
-      unrouted: bare || forgotten
+      unrouted: bare || forgotten,
+      forced,
+      maybeForced: forgotten && floor !== undefined && !(idNumber(d.requestId) > floor)
     })
   } catch (e) {
     // A bug in the decision path must fail closed, not open.
@@ -1015,6 +1066,11 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
     const routed = /** @type {{ proxyInfo?: RouteInfo | null }} */ (d).proxyInfo
     if (OPEN_REASONS.has(out.reason) && d.type === 'main_frame' && routed && rerouted.delete(d.tabId)) {
       log(`[bulkhead] ${d.cookieStoreId}: tab ${d.tabId} back on its own exit`)
+      updateAllBadges()
+    }
+    // a page from cache was never routed, so it proves nothing for the tab
+    if (out.reason === R.FORCED && forced && d.type === 'main_frame' && rerouted.delete(d.tabId)) {
+      log(`[bulkhead] ${d.cookieStoreId}: tab ${d.tabId} back on no proxy`)
       updateAllBadges()
     }
     return {}
@@ -1162,7 +1218,7 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
   }
 
   const c = d.cookieStoreId ? state.containers[d.cookieStoreId] : undefined
-  if (!c || !d.cookieStoreId) return
+  if (!c || !d.cookieStoreId || c.provider === 'direct') return
 
   const via = /** @type {{ proxyInfo?: { type: string, host: string, port: number } }} */ (d).proxyInfo
   const own = probeTraversed(via && via.type !== 'direct' ? { host: via.host, port: via.port } : null, c)
@@ -1963,7 +2019,7 @@ async function updateAllBadges () {
 function badgeTab (tab) {
   if (tab.id === undefined) return
   const c = tab.cookieStoreId ? configOf(state, tab.cookieStoreId) : undefined
-  const managing = Object.keys(state.containers).length > 0
+  const managing = hasExit(state)
   let text = ''
   let color = '#5b6674'
   let title = 'Bulkhead'
@@ -1985,7 +2041,7 @@ function badgeTab (tab) {
     return
   }
 
-  const gate = gateState(state, c)
+  const gate = tab.cookieStoreId ? gateOf(state, tab.cookieStoreId) : gateState(state, c)
   const own = rerouted.get(tab.id)
   const reroute = c && gate.open && own && own.id === tab.cookieStoreId ? own : undefined
   // the same words the pill has, so the two can't disagree
@@ -2002,7 +2058,7 @@ function badgeTab (tab) {
     text = st.badge.text
     const id = /** @type {string} */ (tab.cookieStoreId)
     title = !removed.has(id) ? st.badge.title : reused.has(id) ? fmt.HELD.badge : fmt.GONE.badge
-    if (text) color = st.warn ? '#8f6400' : '#c50042'
+    if (text && text !== '→') color = st.warn ? '#8f6400' : '#c50042'
   } else if (managing) {
     // managed elsewhere, but not here -- say so rather than look identical
     // to a verified tab
@@ -2014,14 +2070,14 @@ function badgeTab (tab) {
   // would fail without a trace. Every other tab names it instead.
   const elsewhere = Object.keys(state.containers).filter((id) => {
     const o = state.containers[id]
-    return id !== tab.cookieStoreId && (failing(o) || (exitState(o).open && reroutedIn(id) !== undefined))
+    return id !== tab.cookieStoreId && (failing(o) || ((exitState(o).open || forcedDirect(state, id)) && reroutedIn(id) !== undefined))
   })
   if (elsewhere.length && !(c && (failing(c) || reroute))) {
     const isGone = (/** @type {string} */ id) => unlisted.has(id) && names.get(id) === fmt.GONE.name
     // deleted containers share one name, so it's listed once
     const said = elsewhere.filter((id, i) => !isGone(id) || elsewhere.findIndex(isGone) === i).map(id => fmt.shown(names.get(id) || id))
     title += ` · blocked elsewhere: ${said.join(', ')}`
-    if (text === '·') color = '#c50042'
+    if (text === '·' || text === '→') color = '#c50042'
   }
 
   show()
@@ -2055,6 +2111,9 @@ async function containerName (id) {
 
 browser.contextualIdentities.onUpdated.addListener(({ contextualIdentity }) => {
   const id = contextualIdentity.cookieStoreId
+  const seen = seenAs.get(id)
+  // tabs from its time on an exit may be another container's
+  if (seen && seen.name !== contextualIdentity.name) noteSeen(id, seen.exit ? {} : { name: contextualIdentity.name })
   if (!listTaken) early.push(['renamed', id, contextualIdentity.name])
   else if (kept[id] || called.has(id)) renamedOn(id, hashOf(contextualIdentity.name))
   if (!(id in state.containers)) return
@@ -2072,6 +2131,7 @@ browser.contextualIdentities.onCreated.addListener((created) => {
   seenFor.delete(id)
   // a waiting press was meant for the old container
   openable.delete(id)
+  noteSeen(id, seenAs.has(id) ? { twice: true } : { name: identity.name })
   noteMade(id, identity.name)
   unlisted.delete(id)
   if (removed.has(id)) {
@@ -2079,6 +2139,30 @@ browser.contextualIdentities.onCreated.addListener((created) => {
     updateAllBadges()
   }
 })
+
+/** @param {string} id @param {Partial<SeenAs>} what */
+function noteSeen (id, what) {
+  if (CONTAINER_ID.test(id)) seenAs.set(id, { name: undefined, exit: false, twice: false, ...seenAs.get(id), ...what })
+}
+
+function seenOnExits () {
+  for (const [id, c] of [...Object.entries(state.containers), ...heldExit]) {
+    if (c.provider !== 'direct' && !seenAs.get(id)?.exit) noteSeen(id, { exit: true })
+  }
+}
+
+/** @param {any[]} list the first Firefox gives after settings are read */
+function takeNames (list) {
+  if (namesSeen) return
+  namesSeen = true
+  for (const i of list) {
+    if (!i || typeof i.cookieStoreId !== 'string') continue
+    const seen = seenAs.get(i.cookieStoreId)
+    // what was reported meanwhile is newer
+    if (!seen || (seen.name === undefined && !seen.twice)) noteSeen(i.cookieStoreId, { name: i.name })
+    endRenamed(i.cookieStoreId, i)
+  }
+}
 
 /** @param {string} name @returns {string} */
 function hashed (name) {
@@ -2111,6 +2195,7 @@ function madeOver (id, name, had) {
   called.set(id, hash)
   judged.add(id)
   hold(id, had)
+  delete kept[id].direct
 }
 
 /** @param {string} id @param {ContainerConfig} [had] */
@@ -2119,6 +2204,23 @@ function hold (id, had) {
   shut(id, had)
   onHold.add(id)
   if (had) heldExit.set(id, had)
+}
+
+// for good, so no later start finds the old name and opens it
+/** @param {string} id */
+function endDirect (id) {
+  hold(id, state.containers[id])
+  delete kept[id].direct
+  storeNotes()
+}
+
+// Firefox lists another name, and its event is still to come
+/** @param {string} id @param {{ name?: unknown }} here @returns {boolean} */
+function endRenamed (id, here) {
+  const r = kept[id]
+  if (!r || !r.direct || r.now === hashOf(here.name)) return false
+  endDirect(id)
+  return true
 }
 
 /** @param {string} id @param {ContainerConfig} [had] */
@@ -2147,6 +2249,7 @@ function goneFrom (id, name, had) {
   const at = hash ? r.ask.indexOf(hash) : -1
   if (wasShut && (at >= 0 || !hash || r.now !== hash)) {
     hold(id, had)
+    delete r.direct
     // a full list may have dropped another of that name
     if (at >= 0 && r.ask.length < providers.ASKED_KEPT) r.ask.splice(at, 1)
     if (!r.ask.length && r.now === undefined) delete kept[id]
@@ -2167,10 +2270,14 @@ function renamedOn (id, hash) {
     renames.set(id, [...(renames.get(id) || []), hash])
     // another container may have had that name until now
     if (r.now === hash) delete r.bare
+    delete r.direct
     storeNotes()
     return
   }
   const from = called.get(id)
+  // By the record, since the entry may not be read yet. Never followed: a new
+  // colour on a container made here unseen looks the same.
+  if (r && r.direct && (r.now !== hash || from !== hash)) endDirect(id)
   if (from === hash) return
   called.set(id, hash)
   if (!r) return
@@ -2203,10 +2310,13 @@ function unjudged () {
 
 // outside the queue, so a slow Firefox holds up no write
 async function judgeAgain () {
-  if (judging || !unjudged()) return
+  const waits = unjudged()
+  if (judging || (namesSeen && !waits)) return
   judging = true
   const list = await listWithin(LOOK_MS)
   judging = false
+  if (list) takeNames(list)
+  if (!waits && !unjudged()) return
   if (list) await hydrate(list).catch(() => null)
   else if (judgeTries++ < JUDGE_TRIES) setTimeout(judgeAgain, JUDGE_RETRY_MS)
 }
@@ -2237,6 +2347,10 @@ function judge (list, assigned) {
     judged.add(id)
     renames.delete(id)
     if (!here) continue
+    if (verdict === 'shut' && r.direct) {
+      delete r.direct
+      storeNotes()
+    }
     called.set(id, hash)
     // renames newer than the list
     for (const later of hashes.slice(at + 1)) renamedOn(id, later)
@@ -2347,8 +2461,9 @@ function tooEarly (id, s, containers) {
   return used ? { ok: false, code: 'starting', error: fmt.STARTING.text } : null
 }
 
-// the record a choice leaves, none for a number never used before
-/** @param {string} id @param {unknown} name @param {unknown} entry what is stored for it @param {string} [host] the exit chosen, none for no exit @returns {KeptRecord | undefined} */
+// the record a choice leaves, none for a number never used before, null where
+// the one there was for Force direct alone and goes with it
+/** @param {string} id @param {unknown} name @param {unknown} entry what is stored for it @param {string} [host] the exit chosen, none for no exit @returns {KeptRecord | null | undefined} */
 function answered (id, name, entry, host) {
   if (!removed.has(id) && !kept[id] && entry === undefined) {
     made.delete(id)
@@ -2359,6 +2474,7 @@ function answered (id, name, entry, host) {
   if (!usedNumber(id)) return undefined
   const hash = hashOf(name)
   called.set(id, hash)
+  if (!removed.has(id) && !made.has(id) && kept[id].direct === 'only' && providers.isDirect(entry)) return null
   const had = marked(id, entry) ? undefined : providers.readContainer(entry)
   const was = kept[id] ? kept[id].was : []
   /** @type {KeptRecord} */
@@ -2368,12 +2484,37 @@ function answered (id, name, entry, host) {
   return r
 }
 
+/** @param {string} id @param {KeptRecord | null | undefined} r from answered() @returns {Record<string, KeptRecord>} */
+function keptWith (id, r) {
+  const records = { ...kept }
+  if (r) records[id] = r
+  else if (r === null) delete records[id]
+  return records
+}
+
 // only after the record is stored
-/** @param {string} id @param {KeptRecord} r */
+/** @param {string} id @param {KeptRecord | null} r */
 function take (id, r) {
-  kept[id] = { ...r, now: called.get(id) || null }
-  judged.add(id)
+  if (r) {
+    kept[id] = { ...r, now: called.get(id) || null }
+    judged.add(id)
+  } else {
+    delete kept[id]
+    called.delete(id)
+    judged.delete(id)
+  }
   storeNotes()
+}
+
+// Once the write is done. Waiting for the read would leave the container
+// direct if that read fails, after its page was told it is not.
+/** @param {string} id @param {boolean} [toExit] */
+function leaveDirect (id, toExit = false) {
+  const c = state.containers[id]
+  if (!c || c.provider !== 'direct') return
+  if (toExit) state.containers[id] = { ...NO_EXIT }
+  else delete state.containers[id]
+  updateBadgesFor(id)
 }
 
 // doesn't fire when only Bulkhead reloads
@@ -2403,11 +2544,15 @@ function markRemoved (id, had) {
   return true
 }
 
-// Tor is never taken back, and unread only stands until something is read
+// Tor is never taken back, nor an exit for Force direct, and unread only stands until something is read
 /** @param {string} id @param {ContainerConfig | undefined} had */
 function noteRemovedOn (id, had) {
   const was = removedOn.get(id)
   if (was === 'tor' || (!had && was)) return
+  if (had && had.provider === 'direct') {
+    if (was !== 'exit') removedOn.set(id, 'direct')
+    return
+  }
   removedOn.set(id, !had ? 'unread' : had.provider === 'tor' ? 'tor' : 'exit')
 }
 
@@ -2442,6 +2587,7 @@ browser.contextualIdentities.onRemoved.addListener(({ contextualIdentity }) => {
   const id = contextualIdentity && contextualIdentity.cookieStoreId
   if (typeof id !== 'string' || !CONTAINER_ID.test(id)) return
   openable.delete(id)
+  noteSeen(id, { name: undefined, twice: true })
   if (reused.delete(id)) updateAllBadges()
   if (!listTaken) early.push(['gone', id, contextualIdentity.name])
   else if (kept[id]) {
@@ -2698,7 +2844,7 @@ async function assign (cookieStoreId, host, shown) {
   // listed() answers yes when Firefox won't say, too lax for a used number
   const here = assignable(cookieStoreId) && typeof host === 'string' && await (closed ? firefoxLists : listed)(cookieStoreId)
   if (here === null) return unsaid()
-  if (here && closed && shown !== undefined && !sameName(here, shown)) return changed()
+  if (here && closed && shown !== undefined && !sameName(here, shown)) return otherName(cookieStoreId, here)
   if (!here) {
     const gone = typeof cookieStoreId === 'string' && cookieStoreId.startsWith('firefox-container-') && typeof host === 'string'
     return gone ? { ok: false, error: 'bad assignment', code: 'gone' } : { ok: false, error: 'bad assignment' }
@@ -2794,7 +2940,7 @@ async function assign (cookieStoreId, host, shown) {
     const unread = tooEarly(cookieStoreId, s, containers)
     if (unread) return unread
     if (usedNumber(cookieStoreId) && !since) return NOT_THERE
-    /** @type {KeptRecord | undefined} */
+    /** @type {KeptRecord | null | undefined} */
     let record
     if (since) {
       const { here, name, no } = await lookAgain(cookieStoreId, shown, since)
@@ -2812,12 +2958,13 @@ async function assign (cookieStoreId, host, shown) {
     await setNoted({
       containers,
       recents: listed ? [config.host, ...recents.filter(h => h !== config.host)].slice(0, 6) : recents
-    }, record && { ...kept, [cookieStoreId]: record })
+    }, keptWith(cookieStoreId, record))
+    leaveDirect(cookieStoreId, true)
     if (since && openable.get(cookieStoreId) !== since) {
       await setNoted({ containers: was, recents })
       return NOT_THERE
     }
-    if (record) take(cookieStoreId, record)
+    if (record !== undefined) take(cookieStoreId, record)
     if (closed) reopen(cookieStoreId)
     return { ok: true }
   })
@@ -2915,16 +3062,17 @@ async function assignTor (cookieStoreId, host, shown, since) {
       }
       if (!now || locks.webrtc !== true) return { ok: false, error: WEBRTC_HELD }
       if (locks.prefetch !== true) return { ok: false, error: PREFETCH_HELD }
-      const record = since && answered(cookieStoreId, name, containers[cookieStoreId], config.host)
+      const record = since ? answered(cookieStoreId, name, containers[cookieStoreId], config.host) : undefined
       const was = { ...containers }
       containers[cookieStoreId] = config
-      await setNoted({ containers, limitWebRTC: true, torNoticeDone: true }, record && { ...kept, [cookieStoreId]: record })
+      await setNoted({ containers, limitWebRTC: true, torNoticeDone: true }, keptWith(cookieStoreId, record))
+      leaveDirect(cookieStoreId, true)
       if (since && openable.get(cookieStoreId) !== since) {
         await setNoted({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true })
         return NOT_THERE
       }
       stored = true
-      if (record) take(cookieStoreId, record)
+      if (record !== undefined) take(cookieStoreId, record)
       if (since) reopen(cookieStoreId)
       return { ok: true }
     } finally {
@@ -3320,7 +3468,10 @@ let recheckJob = null
 function recheckAll () {
   if (recheckJob) return recheckJob.done
   // an exit nobody checks is left out, unless Try again has something to clear
-  const ids = Object.keys(state.containers).filter(id => !unasked(state.containers[id]) || state.containers[id].health === 'pagesfail')
+  const ids = Object.keys(state.containers).filter((id) => {
+    const c = state.containers[id]
+    return c.provider !== 'direct' && (!unasked(c) || c.health === 'pagesfail')
+  })
   const job = { i: 0, n: ids.length, id: '', done: Promise.resolve() }
   recheckJob = job
   job.done = (async () => {
@@ -3377,13 +3528,14 @@ async function unassign (cookieStoreId, gone = false, still = false, press = {})
     if (Object.hasOwn(containers, cookieStoreId) && !marked(cookieStoreId, containers[cookieStoreId])) {
       const was = { ...containers }
       const exit = providers.readContainer(was[cookieStoreId]) || NO_EXIT
-      if (fmt.otherExit(press.host, exit.host)) return { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
-      /** @type {KeptRecord | undefined} */
+      if (fmt.otherExit(press.host, hostOf(exit))) return { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+      /** @type {KeptRecord | null | undefined} */
       let record
       if (press.since) {
-        const { here, name, no } = await lookAgain(cookieStoreId, press.name, press.since)
+        const { here, name, no, ended } = await lookAgain(cookieStoreId, press.name, press.since)
         if (here && press.gone) return listedAgain()
         if (no) return no
+        if (ended) return changed()
         if (onHold.has(cookieStoreId)) return NOT_THERE
         gone = gone || !here
         if (!gone && !removed.has(cookieStoreId) && usedNumber(cookieStoreId)) {
@@ -3403,14 +3555,19 @@ async function unassign (cookieStoreId, gone = false, still = false, press = {})
       }
       if (gone || record) containers[cookieStoreId] = providers.goneMark()
       else delete containers[cookieStoreId]
-      await setNoted({ containers }, record && { ...kept, [cookieStoreId]: record })
+      await setNoted({ containers }, keptWith(cookieStoreId, record))
+      leaveDirect(cookieStoreId)
       if (press.since && !gone && openable.get(cookieStoreId) !== press.since) {
         await setNoted({ containers: was })
         // a removal is queued behind this and stores the mark
         if (!removed.has(cookieStoreId) || onHold.has(cookieStoreId)) return NOT_THERE
-      } else if (record) {
+      } else if (press.since && !gone && onHold.has(cookieStoreId)) {
+        // renamed meanwhile, which ends Force direct and blocks it
+        await setNoted({ containers: was })
+        return changed()
+      } else if (record !== undefined) {
         take(cookieStoreId, record)
-        letGo.add(cookieStoreId)
+        if (record) letGo.add(cookieStoreId)
       }
       wrote = true
     }
@@ -3443,16 +3600,15 @@ function watch (id) {
   return since
 }
 
-const LOOK_MS = 5000
-
 // holds the write queue, so it can't wait on a Firefox that never answers
-/** @param {string} id @param {unknown} shown @param {object} since @returns {Promise<{ here: boolean, name?: unknown, no?: { ok: false, code: string, error: string } }>} */
+/** @param {string} id @param {unknown} shown @param {object} since @returns {Promise<{ here: boolean, name?: unknown, ended?: boolean, no?: { ok: false, code: string, error: string } }>} */
 async function lookAgain (id, shown, since) {
   const here = await Promise.race([firefoxLists(id), new Promise(resolve => setTimeout(() => resolve(null), LOOK_MS))])
   if (here === null) return { here: false, no: unsaid() }
   if (!here) return { here: false }
+  const ended = endRenamed(id, here)
   if (shown !== undefined && !sameName(here, shown)) return { here: true, no: changed() }
-  return openable.get(id) === since ? { here: true, name: here.name } : { here: true, no: NOT_THERE }
+  return openable.get(id) === since ? { here: true, name: here.name, ended } : { here: true, no: NOT_THERE }
 }
 
 /** @returns {{ ok: false, code: string, error: string }} */
@@ -3463,6 +3619,12 @@ function listedAgain () {
 /** @returns {{ ok: false, code: string, error: string }} */
 function changed () {
   return { ok: false, code: 'changed', error: fmt.CHANGED }
+}
+
+/** @param {string} id @param {{ name?: unknown } | boolean} here @returns {ReturnType<typeof changed>} */
+function otherName (id, here) {
+  if (typeof here === 'object') endRenamed(id, here)
+  return changed()
 }
 
 // a tab or worker of the old container would go direct too
@@ -3486,7 +3648,7 @@ async function takeOff (id, shownGone, shown, host) {
   if (here === null) return unsaid()
   // the question said the tabs would be blocked, and this would free them
   if (here && shownGone) return listedAgain()
-  if (here && shown !== undefined && !sameName(here, shown)) return changed()
+  if (here && shown !== undefined && !sameName(here, shown)) return otherName(id, here)
   return unassign(id, !here, false, { host, gone: shownGone, name: shown, since: watch(id) })
 }
 
@@ -3497,7 +3659,7 @@ async function allowBare (id, shown) {
   const here = await firefoxLists(id)
   if (here === null) return unsaid()
   if (!here) return NOT_THERE
-  if (!sameName(here, shown)) return changed()
+  if (!sameName(here, shown)) return otherName(id, here)
   const since = watch(id)
   const out = await serialize(async () => {
     const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
@@ -3519,6 +3681,75 @@ async function allowBare (id, shown) {
     take(id, record)
     unblock(id)
     letGo.add(id)
+    return { ok: true }
+  })
+  return out.ok ? inForce(out) : out
+}
+
+/** @param {ContainerConfig} c @returns {string} */
+function hostOf (c) {
+  return c.provider === 'direct' ? 'direct' : c.host
+}
+
+const NOT_HOSTS = ['closed', 'none', 'direct', 'unreadable']
+
+// what is there now, in the word a page sends for what it showed
+/** @param {string} id @param {Record<string, unknown>} containers as stored @returns {string} */
+function wordFor (id, containers) {
+  if (removed.has(id)) return 'closed'
+  if (!Object.hasOwn(containers, id) || marked(id, containers[id])) return 'none'
+  const c = providers.readContainer(containers[id]) || NO_EXIT
+  if (c.provider === 'direct') return vouched(id) ? 'direct' : 'unreadable'
+  return typeof c.host === 'string' && c.host && !NOT_HOSTS.includes(c.host) ? c.host : 'unreadable'
+}
+
+/** @param {unknown} id @param {unknown} shown the container's name on the page @param {unknown} word what the page showed there @param {boolean} settings @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function forceDirect (id, shown, word, settings) {
+  if (typeof id !== 'string' || !CONTAINER_ID.test(id)) return { ok: false, error: 'bad assignment', code: 'row' }
+  if (word === 'closed' && !settings) return { ok: false, error: 'refused' }
+  const here = await firefoxLists(id)
+  if (here === null) return unsaid()
+  if (!here) return NOT_THERE
+  if (!sameName(here, shown)) return otherName(id, here)
+  const since = watch(id)
+  const out = await serialize(async () => {
+    const containers = storedAssignments((await browser.storage.local.get('containers')).containers)
+    if (!containers) return refusedDamaged()
+    if (!namesSeen) return { ok: false, code: 'starting', error: fmt.STARTING.text }
+    if (word !== wordFor(id, containers)) return { ok: false, code: 'exit', error: fmt.OTHER_EXIT }
+    const before = seenAs.get(id)
+    const { here, name, no } = await lookAgain(id, shown, since)
+    if (no || !here) return no || NOT_THERE
+    if (seenAs.get(id) !== before) return changed()
+    if (typeof name !== 'string') return unsaid()
+    const used = usedNumber(id)
+    if (!seenAs.has(id) && !used && !Object.hasOwn(containers, id)) noteSeen(id, { name })
+    const seen = seenAs.get(id)
+    if (made.has(id) || !seen || seen.twice || seen.name !== name) return usedBefore()
+
+    const had = providers.readContainer(containers[id])
+    // gone with the choice, if there is no other use for it
+    const alone = !used || (!removed.has(id) && kept[id].direct === 'only' && providers.isDirect(containers[id]))
+    /** @type {KeptRecord} */
+    const record = { ask: [], now: hashed(name), was: providers.usedBefore(kept[id] ? kept[id].was : [], had && had.host), direct: alone ? 'only' : 'yes' }
+    // a rename is noticed from here on
+    called.set(id, record.now)
+    const was = { ...containers }
+    containers[id] = providers.directMark()
+    await setNoted({ containers }, { ...kept, [id]: record })
+    if (openable.get(id) !== since || seenAs.get(id) !== seen) {
+      await setNoted({ containers: was }).catch((e) => {
+        // without its record the entry stays blocked
+        storeNotes()
+        throw e
+      })
+      return openable.get(id) === since ? changed() : NOT_THERE
+    }
+    noteSeen(id, { name, exit: false, twice: false })
+    // the read after this finds the list no longer empty
+    if (!Object.keys(state.containers).length) moveTail()
+    take(id, record)
+    reopen(id)
     return { ok: true }
   })
   return out.ok ? inForce(out) : out
@@ -3563,7 +3794,7 @@ async function getHardening () {
       ok: webrtc.value === WEBRTC_POLICY,
       levelOfControl: webrtc.levelOfControl,
       on: state.limitWebRTC !== false || lockedBy.length > 0,
-      assigned: Object.keys(state.containers).length > 0 || removedHold(state).any,
+      assigned: hasExit(state) || removedHold(state).any,
       lockedBy,
       locked: webrtcLocked(webrtc)
     },
@@ -3687,9 +3918,21 @@ function portView (c) {
   return seen ? { ...port, found: seen.found, askedAt: seen.at } : { ...port }
 }
 
-/** @param {ContainerConfig} c */
-function containerView (c) {
-  return { ...c, password: undefined, gate: gateState(state, c), slow: providers.hiddenNet(providers.checkAddress(c)) !== '' }
+/** @param {string} id @param {ContainerConfig} c */
+function containerView (id, c) {
+  const gate = gateOf(state, id)
+  if (c.provider === 'direct') return { ...NO_EXIT, provider: c.provider, host: hostOf(c), gate }
+  return { ...c, password: undefined, gate, slow: providers.hiddenNet(providers.checkAddress(c)) !== '' }
+}
+
+// blocked numbers whose last container was on Force direct, so that no page
+// speaks of an earlier exit there
+/** @returns {string[]} */
+function heldDirect () {
+  return [...removed].filter((id) => {
+    const held = heldExit.get(id)
+    return held ? held.provider === 'direct' : removedOn.get(id) === 'direct'
+  })
 }
 
 /** @param {TorPort} p @returns {TorPortView} */
@@ -3716,14 +3959,15 @@ function pageState (tab) {
     wasReset,
     locks: { webrtc: locks.webrtc ?? null, prefetch: locks.prefetch ?? null },
     // an exit's login name is of no use to the page
-    containers: own ? Object.fromEntries([[id, { ...containerView(own), username: undefined }]]) : {},
+    containers: own ? Object.fromEntries([[id, { ...containerView(id, own), username: undefined }]]) : {},
     // one container cannot tell the page whether every Mullvad exit is down
     tunnelSuspect: own ? fmt.tunnelSuspect(state.containers, id) : false,
     relays: { offline: relayMemo.offline.filter(o => o.cookieStoreId === id) },
     reroutedTabs: held && tab ? { [String(tab.id)]: { id: held.id, via: held.via, at: held.at, main: held.main } } : {},
     torPerSite: state.torPerSite !== false,
     torPorts: own && own.provider === 'tor' ? torPortList.filter(p => p.port === own.port).map(portSeen) : [],
-    removed: removed.has(id)
+    removed: removed.has(id),
+    ...(heldDirect().includes(id) ? { heldDirect: [id] } : {})
   }
 }
 
@@ -3769,7 +4013,7 @@ async function getState (tabId, settings = false) {
     // and blocked.html asks for this snapshot from inside a container.
     containers: Object.fromEntries(Object.entries(state.containers)
       .filter(([, c]) => c && typeof c === 'object')
-      .map(([id, c]) => [id, containerView(c)])),
+      .map(([id, c]) => [id, containerView(id, c)])),
     blockLog: blockLog.slice(0, 50),
     relays: {
       ts: relayMemo.ts,
@@ -3802,6 +4046,7 @@ async function getState (tabId, settings = false) {
     tab,
     removed: gone.length > 0,
     closed: settings ? [...removed] : [],
+    heldDirect: heldDirect().filter(id => settings || gone.includes(id)),
     made: settings ? [...made] : noted,
     was: settings ? exitsBefore(s.customExits) : {},
     unsaved: (settings ? [...removed] : gone).filter(id => !marksRead.has(id) && !onHold.has(id)),
@@ -3887,6 +4132,7 @@ async function resetAssignments () {
     if ((!state.damaged || mended) && providers.assignments(s.containers)) return { ok: true, already: true }
     wasReset = true
     mended = true
+    const forced = Object.keys(state.containers).filter(id => state.containers[id].provider === 'direct')
     try {
       await setNoted({ containers: closedMarks(), ...(s.kept === undefined ? {} : { kept: {} }) }, {})
     } catch (e) {
@@ -3894,7 +4140,11 @@ async function resetAssignments () {
       mended = false
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
+    for (const id of forced) leaveDirect(id)
+    const marks = closedMarks()
     forgetUsed()
+    // blocked meanwhile, and a restart would not know
+    if (forced.some(id => removed.has(id))) await setNoted({ containers: marks }, {}).catch(() => null)
     return { ok: true }
   })
   // outside the queue, since hydrate waits in it
@@ -3910,6 +4160,12 @@ function forgetUsed () {
   nameSalt = ''
 }
 
+// saving repairs no damaged entry
+/** @param {ContainerConfig} c @returns {Record<string, unknown>} */
+function storedDirect (c) {
+  return c.ip === '' && c.port === 0 && c.host === '' ? providers.directMark() : { ...NO_EXIT }
+}
+
 /** @returns {Promise<{ ok: boolean, already?: boolean, error?: string }>} */
 async function saveAssignments () {
   const out = await serialize(async () => {
@@ -3920,7 +4176,7 @@ async function saveAssignments () {
     /** @type {Record<string, Record<string, unknown>>} */
     const containers = {}
     for (const [id, c] of [...Object.entries(state.containers), ...heldExit]) {
-      containers[id] = { ...c }
+      containers[id] = c.provider === 'direct' ? storedDirect(c) : { ...c }
       // a verdict is never stored
       for (const left of ['health', 'healthDetail', 'healthAt', 'exitIp']) delete containers[id][left]
     }
@@ -3992,6 +4248,8 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       return takeOff(msg.cookieStoreId, msg.gone === true, msg.name, msg.host)
     case 'allowBare':
       return page === OPTIONS_PAGE ? allowBare(msg.cookieStoreId, msg.name) : { ok: false, error: 'refused' }
+    case 'forceDirect':
+      return forceDirect(msg.cookieStoreId, msg.name, msg.host, page === OPTIONS_PAGE)
     // A passing check leaves the takeover flags alone: it carries no tab, so
     // it cannot see a takeover. A page loading on the exit clears them.
     case 'probe':

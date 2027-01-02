@@ -349,6 +349,9 @@
     return snapshot && Object.hasOwn(snapshot.containers, id) ? snapshot.containers[id] : undefined
   }
 
+  /** @param {string} id */
+  const isDirect = id => fmt.onDirect(containerOf(id))
+
   /** @param {string} id @returns {string} what the row is set to */
   function setOn (id) {
     const c = containerOf(id)
@@ -399,7 +402,7 @@
 
   /** @param {string} id @param {string} who @param {ContainerView | undefined} c @param {TorPortView | undefined} port @param {boolean} locked @returns {HTMLElement} */
   function checksCell (id, who, c, port, locked) {
-    if (!c) return h('td', { class: 'checkscell' }, h('span', { ariaHidden: 'true', text: '—' }), h('span', { class: 'visually-hidden', text: 'No checks, no exit is set' }))
+    if (!c) return h('td', { class: 'checkscell' }, h('span', { ariaHidden: 'true', text: '—' }), h('span', { class: 'visually-hidden', text: isDirect(id) ? 'No checks, Force direct is on' : 'No checks, no exit is set' }))
     const ck = fmt.checksCell(c, port)
     let at = ''
     let name = ''
@@ -434,6 +437,16 @@
     focusTable(`ch:${id}`, 'ch:firefox-default')
   }
 
+  /** @param {string} id @param {string} name */
+  async function directOff (id, name) {
+    ui.failed = { id: '', text: '', of: '', at: '' }
+    const out = await send({ cmd: 'unassign', cookieStoreId: id, name, gone: false, host: 'direct' })
+    if (!out || !out.ok) return refused(id, 'undirect', out)
+    await refresh()
+    focusTable(`ch:${id}`, 'ch:firefox-default')
+    sayTable(fmt.DIRECT.saidOff(name, ''))
+  }
+
   /** @param {string} id @param {boolean} mute @param {string} name as the page showed it */
   async function allow (id, mute, name) {
     ui.failed = { id: '', text: '', of: '', at: '' }
@@ -452,7 +465,7 @@
     focusTable(`ch:${id}`, 'ch:firefox-default')
   }
 
-  /** @param {string} id @param {'remove' | 'allow'} what @param {any} out */
+  /** @param {string} id @param {'remove' | 'allow' | 'undirect'} what @param {any} out */
   async function refused (id, what, out) {
     if (out && out.damaged === true) return
     ui.failed = { id, text: fmt.failed(what, out), of: '', at: '' }
@@ -467,7 +480,7 @@
     }
     sayTable(ui.failed.text)
     if (what === 'remove') focusTable(`ch:${id}`, `re:${id}`, `ck:${id}`, 'ch:firefox-default')
-    else focusTable(`al:${id}`, `ch:${id}`)
+    else focusTable(`${what === 'undirect' ? 'dx' : 'al'}:${id}`, `ch:${id}`)
   }
 
   /** @param {string} id @param {string} who */
@@ -495,7 +508,7 @@
     const keep = active && $('overview-card').contains(active) ? active.dataset.k || '' : ''
     $('no-containers').hidden = identities.length > 0
     const unknown = st0.damagedSince === 'start'
-    // "Not set" would be said of exits that are only not read yet
+    // "Follow Firefox" would be said of exits that are only not read yet
     const starting = !st0.ready && !unknown
     const blind = unknown || starting
     const locked = Boolean(st0.damaged) || starting
@@ -517,7 +530,9 @@
     for (const ident of rows) {
       const id = ident.cookieStoreId
       const who = ident.name
-      const c = blind ? undefined : containerOf(id)
+      const entry = blind ? undefined : containerOf(id)
+      const straight = fmt.onDirect(entry)
+      const c = straight ? undefined : entry
       const isPrivate = id === 'firefox-private'
       const shut = isPrivate && !st0.privateAllowed
       const port = providers.torPortOf(c, st0.torPorts)
@@ -534,26 +549,30 @@
       if (shut && !c) tr.append(h('td', { text: '—' }))
       else if (unknown) tr.append(h('td', { text: fmt.DAMAGE.exit }))
       else if (starting) tr.append(h('td', { text: '—' }))
-      else tr.append(c ? exitCell(c, port) : h('td', { text: 'Not set' }))
+      else if (straight) tr.append(h('td', null, h('div', { class: 'exitcell' }, h('span', { class: 'pmark direct on' }, parts.glyph('direct')), h('span', { class: 'place' }, fmt.DIRECT.name, h('span', { class: 'hostname', text: fmt.DIRECT.cell })))))
+      else tr.append(c ? exitCell(c, port) : h('td', { text: fmt.noExitName(id, st0) }))
       tr.append(blind ? h('td', { class: 'checkscell', text: '—' }) : checksCell(id, who, c, port, locked))
 
       // the exit checks out, but another proxy tried to take a tab's route
-      const reroute = c && !shut && c.gate.open && Object.hasOwn(st0.rerouted || {}, id) ? st0.rerouted[id] : undefined
+      const reroute = entry && !shut && entry.gate.open && Object.hasOwn(st0.rerouted || {}, id) ? st0.rerouted[id] : undefined
       // An exit stored for windows Bulkhead may not run in can pass its
       // check and still carries none of their traffic.
-      const st = shut && c
+      const st = shut && entry
         ? { ...fmt.status(undefined, { now: Date.now() }), look: 'down' }
-        : fmt.status(c, { now: Date.now(), takeover: reroute, port, perSite: st0.torPerSite })
+        : fmt.status(entry, { now: Date.now(), takeover: reroute, port, perSite: st0.torPerSite })
       const early = unknown ? { look: 'down', pill: fmt.DAMAGE.pill } : { look: 'unknown', pill: fmt.STARTING.pill }
       const held = ident.held === true && !blind
       const statusCell = h('td', null, blind && !shut ? pill(early) : held ? pill({ look: 'down', pill: fmt.HELD.pill }) : pill(st))
       const may = offers(ident)
       const waits = held && !may.allow
-      if (held) statusCell.append(h('span', { class: 'sub', text: `${fmt.heldWords(st0.was[id] || [])}${waits ? ` ${fmt.HELD.restart}` : ''}` }))
+      if (held) statusCell.append(h('span', { class: 'sub', text: `${fmt.heldWords(st0.was[id] || [], st0.heldDirect.includes(id))}${waits ? ` ${fmt.HELD.restart}` : ''}` }))
+      const other = reroute ? `Turn off the other proxy, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'}` : ''
+      if (straight && reroute) statusCell.append(h('span', { class: 'sub', text: [`${other} ${fmt.DIRECT.tooTaken}`, fmt.timeAgo(reroute.at, Date.now())].filter(Boolean).join(' · ') }))
+      if (straight && !shut && !may.remove) statusCell.append(h('span', { class: 'sub', text: fmt.DIRECT.made }))
       if (c && !shut) {
         statusCell.append(h('span', { class: 'sub', text: reroute
           ? [
-              `Turn off the other proxy, then reload the affected tab. ${reroute.via ? `Another proxy (${reroute.via}) tried to take its traffic.` : 'Another proxy setting tried to send its traffic direct.'} The exit is fine.`,
+              `${other} The exit is fine.`,
               fmt.timeAgo(reroute.at, Date.now())
             ].filter(Boolean).join(' · ')
           : [st.short, st.line].filter(Boolean).join(' · ') }))
@@ -622,8 +641,11 @@
       } else if (!c && !locked) {
         // one primary action per page, and not while the setup gate is open
         const ready = st0.prefsAck && !st0.dohActive
-        actions.append(h('button', { type: 'button', class: ready && !primaryUsed ? 'primary' : '', dataK: `ch:${id}`, ariaLabel: `Choose exit for ${who}`, text: 'Choose exit…', onclick: () => openPicker(id) }))
-        if (ready) primaryUsed = true
+        actions.append(h('button', { type: 'button', class: ready && !primaryUsed && !straight ? 'primary' : '', dataK: `ch:${id}`, ariaLabel: `Choose exit for ${who}`, text: 'Choose exit…', onclick: () => openPicker(id) }))
+        if (ready && !straight) primaryUsed = true
+        if (straight) actions.append(h('button', { type: 'button', class: 'quiet', dataK: `dx:${id}`, dataPress: 'takes', title: may.remove ? fmt.DIRECT.offTip : null, ariaLabel: `${fmt.DIRECT.off} for ${who}`, ariaDisabled: may.remove ? null : 'true', text: fmt.DIRECT.off, onclick: () => {
+          if (may.remove) directOff(id, who)
+        } }))
         if (held && may.allow) {
           actions.append(h('button', {
             type: 'button',
@@ -769,6 +791,7 @@
     const ident = identities.find(i => i.cookieStoreId === cookieStoreId)
     if (picker) picker.close()
     pickingFor = cookieStoreId
+    const before = setOn(cookieStoreId)
     const made = createProviderPicker({
       where: 'dialog',
       store: cookieStoreId,
@@ -788,6 +811,14 @@
       done: () => {
         if (ui.failed.id === cookieStoreId) clearFailed()
         dialog.close()
+        refresh().then(() => {
+          const now = containerOf(cookieStoreId)
+          const who = ident ? ident.name : contextName(cookieStoreId)
+          if (setOn(cookieStoreId) === before) return
+          if (fmt.onDirect(now)) sayTable(fmt.DIRECT.saidOn(who))
+          else if (before === 'direct') sayTable(fmt.DIRECT.saidOff(who, now ? fmt.exitName(now) : ''))
+          else if (!now) sayTable(fmt.DIRECT.saidNone(who))
+        }).catch(refreshFailed)
       },
       close: () => dialog.close(),
       toSettings: (at) => {

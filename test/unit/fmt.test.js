@@ -509,7 +509,7 @@ test('exitName names each kind of exit, also with nothing else to go by', () => 
 })
 
 test('the question before an exit is removed names who is asked about', () => {
-  const ordinary = 'your ordinary connection, which is the Mullvad app\'s server while the app is connected'
+  const ordinary = 'a proxy if Firefox or another extension sets one, and otherwise your ordinary connection (the Mullvad app if it is connected, your internet provider if no VPN is)'
   const one = 'It keeps its cookies unless your browser clears them, so a site you opened there may recognise the same session.'
   const many = 'They keep their cookies unless your browser clears them, so a site you opened there may recognise the same session.'
 
@@ -1263,7 +1263,7 @@ test('the WebRTC line says the block is not working while containers on Tor are 
 })
 
 test('the status legend leads each entry with a pill the status function can give, and names no port', () => {
-  assert.deepEqual(LEGEND.map(e => e.pill), ['Protected', 'Routed', 'Sent to Tor', 'On Tor', 'Blocked', 'Not protected'])
+  assert.deepEqual(LEGEND.map(e => e.pill), ['Protected', 'Routed', 'Sent to Tor', 'On Tor', 'Blocked', 'Not protected', 'Not protected: direct'])
   assert.deepEqual(LEGEND.filter(e => e.tor).map(e => e.pill), ['Sent to Tor', 'On Tor'])
   const looks = new Map(LEGEND.map(e => [e.pill, e.look]))
   assert.equal(looks.get('Protected'), status(seen('up', { exitIp: '185.213.154.68', healthAt: AT }), { now: NOW }).look)
@@ -1302,9 +1302,9 @@ test('an exit that is down or not checked yet has its label and its advice', () 
 })
 
 test('a tab with no exit is told what that means, in its own number', () => {
-  assert.equal(noExitWords('firefox-container-3'), `This container has no exit, meaning no server of its own to go out through. It uses ${ORDINARY}. Once it has an exit, Bulkhead blocks it if that exit stops working.`)
-  assert.equal(noExitWords('firefox-private'), `Private windows have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`)
-  assert.equal(noExitWords('firefox-default'), `Tabs outside any container have no exit, meaning no server of their own to go out through. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit stops working.`)
+  assert.equal(noExitWords('firefox-container-3'), `This container has no exit. It uses ${ORDINARY}. Once it has an exit, Bulkhead blocks it if that exit fails.`)
+  assert.equal(noExitWords('firefox-private'), `Private windows have no exit. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit fails.`)
+  assert.equal(noExitWords('firefox-default'), `Tabs outside any container have no exit. They use ${ORDINARY}. Once they have an exit, Bulkhead blocks them if that exit fails.`)
   assert.equal(noExitWords('firefox-container-3', true), 'This container no longer exists, so it cannot be given an exit. Close this tab.')
 })
 
@@ -1804,7 +1804,7 @@ test('a container Bulkhead keeps closed reads as blocked with a way out, in the 
     assert.equal(w.advice, 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that had an exit, so it is blocked until you choose.')
     assert.deepEqual([w.label, w.retry, w.gone, w.load, w.damaged, w.circuit, w.amber], ['No exit chosen', '', false, false, false, false, false])
     const freed = blockedWords('container-freed', undefined, { container })
-    assert.equal(freed.advice, 'This container is now allowed without an exit. Press Load without an exit to open the page over your ordinary connection.')
+    assert.equal(freed.advice, 'This container is now allowed without an exit. Press Load without an exit to open the page.')
     assert.deepEqual([freed.label, freed.retry, freed.gone, freed.load, freed.damaged, freed.circuit, freed.amber], ['No exit set', '', false, true, false, false, false])
   }
   // neither can come from the page's address
@@ -1875,7 +1875,7 @@ test('the containers a new check starts with are named once each, and deleted on
 
 test('the blocked page tells of "Load without an exit" only where it has the button', () => {
   for (const [reason, container, without] of /** @type {[string, boolean, string][]} */ ([
-    ['container-freed', true, 'This container is now allowed without an exit. Open the page again to load it over your ordinary connection.'],
+    ['container-freed', true, 'This container is now allowed without an exit. Open the page again to load it.'],
     ['no-exit-since-reset', false, 'Open the page again. This request had no container, so there is no exit to choose for it.']
   ])) {
     assert.equal(blockedWords(reason, undefined, { container, target: false }).advice, without)
@@ -1904,7 +1904,7 @@ test('the row of a container on a number that was used before names the exits it
   for (const what of /** @type {('remove' | 'allow')[]} */ (['remove', 'allow'])) {
     for (const inTab of [true, false]) assert.equal(failed(what, { ok: false, code: 'made', error: MADE.refusal }, inTab), MADE.refusal)
   }
-  assert.deepEqual([HELD.restart, MADE.line], ['To allow it without an exit, restart Firefox first.', 'Firefox has given out this container\'s number more than once, so this exit cannot be removed until Firefox restarts.'])
+  assert.deepEqual([HELD.restart, MADE.line], ['To allow it without an exit or choose Force direct, restart Firefox first.', 'Firefox has given out this container\'s number more than once, so this exit cannot be removed until Firefox restarts.'])
 })
 
 test('an exit stored for a container that is blocked is refused with the choice that frees it', () => {
@@ -1922,4 +1922,163 @@ test('an exit whose holders wait for a restart is refused with the restart first
   assert.equal(inUseWords(['Work'], 2, 'exit', false, true), 'Work and 2 deleted containers use this exit. Restart Firefox, then move Work to another exit and remove the deleted containers\' exits in the table above.')
   // with no room left a restart changes nothing
   assert.equal(inUseWords(['Work'], 1, 'tor', true, true), inUseWords(['Work'], 1, 'tor', true))
+})
+
+const FORCED = /** @type {any} */ ({ provider: 'direct', host: 'direct', ip: '', port: 0, socksHost: '', city: '', country: '', cc: '', gate: { open: true, reason: 'forced-direct' } })
+const EVERY = [...new Set([...REASONS, ...WAITING, 'rerouted', 'preview', 'container-gone', 'container-held', 'container-freed', 'container-direct', 'no-exit-since-reset'])]
+
+test('a blocked page whose container is on Force direct loads by itself only where Bulkhead was still starting', () => {
+  const st = (over = {}) => ({ ready: true, containers: { a: FORCED }, ...over })
+  const press = { next: 'stop', show: 'container-direct' }
+  for (const reason of EVERY) {
+    for (const [shown, moved] of /** @type {[string, boolean][]} */ ([[reason, false], ['proxy-down', true], ['rerouted', true]])) {
+      const at = `${reason} ${shown} ${moved}`
+      const own = reason === 'not-ready' ? { next: 'go', show: '' } : reason === 'rerouted' ? { next: 'back', show: '' } : press
+      assert.deepEqual(blockedNext(reason, st(), 'a', false, 7, shown, moved), own, at)
+      // it has seen an exit here, so loading without one is up to a press
+      assert.deepEqual(blockedNext(reason, st(), 'a', true, 7, shown, moved), press, at)
+      assert.deepEqual(blockedNext(reason, st({ wasReset: true }), 'a', false, 7, shown, moved), reason === 'rerouted' ? own : press, at)
+      for (const managed of [true, false]) {
+        const held = st({ reroutedTabs: { 7: { id: 'a' } } })
+        assert.deepEqual(blockedNext(reason, held, 'a', managed, 7, shown, moved), { next: 'wait', show: 'rerouted' }, at)
+        assert.equal(blockedNext(reason, st({ reroutedTabs: { 8: { id: 'a' } } }), 'a', managed, 7, shown, moved).show === 'rerouted', false, at)
+        // only the gate's answer says that it is on
+        for (const gate of [undefined, {}, { open: false, reason: 'no-proxy' }, { open: 'yes', reason: 'forced-direct' }]) {
+          assert.equal(blockedNext(reason, { ready: true, containers: { a: { ...FORCED, gate } } }, 'a', managed, 7, shown, moved).next, 'wait', at)
+        }
+        assert.equal(blockedNext(reason, { ...st(), ready: false }, 'a', managed, 7, shown, moved).next, 'wait', at)
+      }
+    }
+  }
+})
+
+test('Force direct reads not protected with an arrow on the badge, and blocked once another proxy takes the tab', () => {
+  const st = status(FORCED, { now: NOW })
+  assert.deepEqual([st.pill, st.reason, st.badge, st.warn, st.retry, st.ip], ['Not protected: direct', '', { text: '\u2192', title: 'Not protected: direct, no proxy is used here' }, false, '', ''])
+  const taken = status(FORCED, { now: NOW, takeover: { via: '192.0.2.1:8080' } })
+  assert.deepEqual([taken.pill, taken.look, taken.badge], [REROUTED_PILL, 'down', { text: '!', title: `Blocked: ${rerouteText('192.0.2.1:8080')}` }])
+  for (const gate of [undefined, { open: false, reason: 'no-proxy' }]) assert.match(status({ ...FORCED, gate }, { now: NOW }).pill, /^Blocked: /)
+})
+
+test('the blocked page of a container on Force direct offers its press', () => {
+  const at = (/** @type {string} */ reason, /** @type {any} */ c, x = {}) => blockedWords(reason, c, { container: true, ...x })
+  const direct = at('container-direct', FORCED)
+  assert.deepEqual([direct.label, direct.advice, direct.retry, direct.load, direct.amber, direct.gone, direct.circuit],
+    ['Force direct is on', 'This container is now on Force direct. Press Load without an exit to open the page over your ordinary connection.', '', true, false, false, false])
+  assert.equal(at('container-direct', FORCED, { target: false }).advice, 'This container is now on Force direct. Open the page again to load it over your ordinary connection.')
+  assert.deepEqual(blockedExit(FORCED, undefined, { container: true, ready: true, damaged: '' }), { provider: '', lead: '', text: 'Force direct' })
+  assert.doesNotMatch(direct.advice, /undefined|null|[\u2013\u2014]/)
+})
+
+const fmt = require('../../src/ui/fmt.js')
+const { BOUNCE_MS } = fmt
+const BARE_WORDS = 'a proxy if Firefox or another extension sets one, and otherwise your ordinary connection (the Mullvad app if it is connected, your internet provider if no VPN is)'
+const EXIT_UP = view(OWN, { check: 'off', health: 'unchecked' })
+
+test('a press that needs its guard stands only as the first click of a marked control that says since when it is there', () => {
+  const press = { trusted: true, kind: 'takes', detail: 1, at: 1000, now: 5000 }
+  assert.equal(fmt.mayPress(press), true)
+  assert.equal(fmt.mayPress({ ...press, detail: 0, now: 1000 }), true, 'the keyboard')
+  assert.equal(fmt.mayPress({ ...press, now: 1000 + BOUNCE_MS }), true)
+  for (const bad of [
+    { trusted: false }, { trusted: undefined }, { kind: 'acts' }, { kind: 'on' }, { kind: '' }, { kind: undefined },
+    { detail: 2 }, { now: 1000 + BOUNCE_MS - 1 }, { now: 900 },
+    { at: undefined }, { at: null }, { at: NaN }, { at: Infinity }, { at: '1000' }
+  ]) assert.equal(fmt.mayPress(/** @type {any} */ ({ ...press, ...bad })), false, JSON.stringify(bad))
+  assert.equal(fmt.mayPress(/** @type {any} */ ({ ...press, detail: 0, at: undefined })), false)
+})
+
+test('the question before Force direct comes for everything but a container with no exit, and "Do not show again" silences it', () => {
+  for (const word of ['closed', 'unreadable', OWN.host, RELAY.host, TOR.host]) {
+    assert.equal(fmt.asksDirect(word, false), true, word)
+    assert.equal(fmt.asksDirect(word, undefined), true, word)
+    assert.equal(fmt.asksDirect(word, true), false, word)
+  }
+  for (const ticked of [true, false]) assert.equal(fmt.asksDirect('none', ticked), false)
+})
+
+test('the word a page sends for a row is the one for what it shows there', () => {
+  for (const [entry, closed, word] of /** @type {[any, boolean, string][]} */ ([
+    [undefined, false, 'none'], [undefined, true, 'closed'], [view(RELAY), false, RELAY.host], [EXIT_UP, true, 'closed'],
+    [FORCED, false, 'direct'], [{ provider: '', host: '', gate: { open: false, reason: 'no-proxy' } }, false, 'unreadable'],
+    [{ provider: 'custom', gate: { open: false, reason: 'no-proxy' } }, false, 'unreadable']
+  ])) assert.equal(fmt.wordFor(entry, closed), word)
+})
+
+test('Force direct is offered for listed containers alone, and for none whose number was given out twice', () => {
+  const free = { made: [], unlisted: [] }
+  assert.equal(fmt.mayDirect('firefox-container-5', free), true)
+  for (const id of ['firefox-default', 'firefox-private', '', 'firefox-container-', 'firefox-container-5x']) assert.equal(fmt.mayDirect(id, free), false, id)
+  assert.equal(fmt.mayDirect('firefox-container-5', { made: ['firefox-container-5'], unlisted: [] }), false)
+  assert.equal(fmt.mayDirect('firefox-container-5', { made: [], unlisted: ['firefox-container-5'] }), false)
+  assert.deepEqual(providerRows({ torEnabled: true, mullvadDown: false, listFailed: false, torMissing: false, direct: true }).at(-1), { id: 'direct', name: 'Force direct', what: 'Skips any proxy that is set.', state: '', level: '' })
+})
+
+test('what is spoken of a container on Force direct', () => {
+  const say = (/** @type {any} */ c, x = {}) => liveLine('Shopping', c, status(c, { now: NOW, ...x }), '')
+  assert.equal(say(FORCED), 'Shopping: not protected, direct. Force direct is on and no proxy is used.')
+  assert.equal(say(FORCED, { takeover: { via: '192.0.2.1:8080' } }), 'Shopping: blocked, another proxy tried to take this tab\'s traffic.')
+})
+
+test('a row with no exit follows Firefox, and one that Bulkhead keeps blocked is not said to', () => {
+  const snap = { closed: ['a'], unlisted: ['b'] }
+  assert.deepEqual(['a', 'b', 'c'].map(id => fmt.noExitName(id, snap)), ['Not set', 'Not set', 'Follow Firefox'])
+  assert.equal(nowWords(undefined, 'Follow Firefox'), 'now: Follow Firefox')
+  assert.equal(nowWords(undefined, 'Not set'), 'now: not set')
+  assert.equal(nowWords(FORCED), 'now: Force direct')
+  assert.equal(blockedExit(undefined, undefined, { container: true, ready: true, damaged: '', none: 'Follow Firefox' }).text, 'Follow Firefox')
+})
+
+test('the questions before Force direct and before no exit say what the container uses then', () => {
+  assert.deepEqual(cookieWords('Personal', RELAY, 'Force direct'), {
+    group: 'Move Personal off Mullvad?',
+    lead: 'Personal is on Mullvad now.',
+    text: ' On Force direct it uses your ordinary connection. It keeps its cookies unless your browser clears them, so a site you opened there may recognise the same session.',
+    go: 'Move Personal to Force direct',
+    stay: 'Stay on Mullvad'
+  })
+  assert.equal(cookieWords('A name that is far too long', TOR, 'Force direct').go, 'Move this container to Force direct')
+  const odd = cookieWords('Personal', { ...RELAY, provider: '', host: '' }, 'Force direct')
+  assert.deepEqual([odd.group, odd.lead, odd.go, odd.stay], ['Turn on Force direct for Personal?', 'Personal has an exit that Bulkhead cannot read.', 'Turn on Force direct', 'Keep blocked'])
+  const held = fmt.directAllowWords('Travel')
+  assert.deepEqual([held.group, held.go, held.stay], ['Turn on Force direct for Travel?', 'Turn on Force direct', 'Keep blocked'])
+  assert.equal(held.text, 'On Force direct, Travel uses your ordinary connection (the Mullvad app if it is connected, your internet provider if no VPN is). So does any tab restored from the earlier container, and a site you opened there may recognise the same session if its cookies are still there.')
+  assert.ok(allowWords('Travel').text.startsWith(`Without an exit, Travel uses ${BARE_WORDS}. So does any tab restored`))
+  assert.ok(stopWords('firefox-container-1', 'Personal', RELAY, true).text.startsWith(`With no exit, Personal uses ${BARE_WORDS}. It keeps`))
+})
+
+test('every text about no exit covers a proxy in Firefox, the Mullvad app and no VPN at all', () => {
+  assert.equal(noExitWords('firefox-container-3'), `This container has no exit. It uses ${BARE_WORDS}. Once it has an exit, Bulkhead blocks it if that exit fails.`)
+  assert.equal(noExitWords('firefox-default'), `Tabs outside any container have no exit. They use ${BARE_WORDS}. Once they have an exit, Bulkhead blocks them if that exit fails.`)
+  assert.equal(noExitWords('firefox-private'), `Private windows have no exit. They use ${BARE_WORDS}. Once they have an exit, Bulkhead blocks them if that exit fails.`)
+  const legend = Object.fromEntries(LEGEND.map(e => [e.pill, e.text]))
+  for (const text of [legend['Not protected'], fmt.STOP_TIP, fmt.DIRECT.offTip, DAMAGE.start.rows[1][1], DAMAGE.askText, DAMAGE.wasReset, blockedWords('no-exit-since-reset', undefined, { container: true }).advice]) assert.ok(text.includes(BARE_WORDS), text)
+  assert.deepEqual(Object.keys(legend).slice(-2), ['Not protected', 'Not protected: direct'])
+  assert.equal(LEGEND.at(-1)?.look, 'direct')
+  for (const text of [...DAMAGE.start.rows, ...DAMAGE.running.rows].map(r => r[1]).filter(t => /Private windows/.test(t))) assert.match(text, /and Force direct where it is on\. This cannot be undone\./)
+})
+
+test('a blocked number that was on Force direct is told so, and one with earlier exits as well', () => {
+  assert.equal(heldWords([], true), 'Bulkhead cannot tell this container from an earlier one that was on Force direct. It stays blocked until you choose.')
+  assert.equal(heldWords(['gb-lon-wg-008'], true), 'Bulkhead cannot tell this container from earlier ones that used gb-lon-wg-008 or were on Force direct. It stays blocked until you choose.')
+  assert.equal(HELD.popupDirect, 'Bulkhead cannot tell this container from an earlier one that was on Force direct, so it is blocked until you choose in Settings.')
+  assert.equal(blockedWords('container-held', undefined, { container: true, heldDirect: true }).advice, 'Open Settings and choose what this container uses. Bulkhead cannot tell it from an earlier one that was on Force direct, so it is blocked until you choose.')
+})
+
+test('the blocked page speaks of no exit where another proxy took Force direct', () => {
+  const taken = blockedWords('rerouted', FORCED, { container: true, via: '192.0.2.44:8080' })
+  assert.equal(taken.advice, 'Turn off the other proxy for this container, then press Try again. Another proxy, most likely another extension, took this request, and Force direct allows none, so Bulkhead stopped it. To use that proxy here, turn off Force direct. The other route: 192.0.2.44:8080.')
+})
+
+test('a refused press for Force direct says which press it was, and why in words that stand alone', () => {
+  assert.equal(failed('direct', undefined), 'Could not turn on Force direct. Try again.')
+  assert.equal(failed('undirect', { ok: false, error: 'refused' }), 'Could not turn off Force direct. Try again.')
+  assert.equal(failed('direct', { ok: false, error: 'bad assignment', code: 'row' }), 'Nothing was changed. Force direct is not available here.')
+  assert.equal(failed('direct', { ok: false, code: 'made', error: MADE.refusal }), 'Nothing was changed. Restart Firefox, then turn on Force direct. This container was renamed, or Firefox has given out its number more than once.')
+  assert.equal(failed('undirect', { ok: false, code: 'made', error: MADE.refusal }), MADE.refusal)
+  for (const what of /** @type {('direct' | 'undirect')[]} */ (['direct', 'undirect'])) {
+    assert.equal(failed(what, { ok: false, code: 'gone', error: 'bad assignment' }), 'This container no longer exists.')
+    assert.equal(failed(what, { ok: false, code: 'gone', error: 'bad assignment' }, true), 'This container no longer exists. Close this tab.')
+    assert.equal(failed(what, { ok: false, code: 'changed', error: CHANGED }), CHANGED)
+  }
 })

@@ -4,7 +4,7 @@
 // files as modules and hide their exports -- the globals they attach are
 // declared here instead.
 
-type Provider = 'mullvad' | 'tor' | 'custom'
+type Provider = 'mullvad' | 'tor' | 'custom' | 'direct'
 
 type CheckId = 'mullvad' | 'torproject' | 'reach' | 'wtfismyip' | 'identme' | 'ipify'
   | 'own'
@@ -104,6 +104,10 @@ interface GateRequest {
   routedAt?: number
   /** The router saw this request and gave it no exit: direct, or refused. Or it is older than notes the router dropped, so what it was given is not known */
   unrouted?: boolean
+  /** The router answered this request with no proxy because this container is on Force direct */
+  forced?: boolean
+  /** What the router answered is not known, and a dropped note of Force direct for this container could have been this request's */
+  maybeForced?: boolean
   timeStamp?: number
   /** -1 for a request no tab made */
   tabId?: number
@@ -134,8 +138,20 @@ interface KeptRecord {
   now?: string | null
   /** Allowed without an exit */
   bare?: 'yes'
+  /** Force direct was chosen: 'only' when the record exists for that alone, 'yes' when the number was used before */
+  direct?: 'only' | 'yes'
   /** Hosts of its earlier exits, the oldest last */
   was: string[]
+}
+
+/** What a container number was since Bulkhead started */
+interface SeenAs {
+  /** As Firefox lists it, undefined where it lists none */
+  name: unknown
+  /** An exit was in force or held for it. A rename after that leaves the name as it was */
+  exit: boolean
+  /** Made or deleted since */
+  twice: boolean
 }
 
 interface KillswitchState {
@@ -156,7 +172,7 @@ interface KillswitchState {
   containers: Record<string, ContainerConfig>
   /** Ids of containers deleted while they had an exit, in this session or an earlier one. Each is judged as an exit nothing can route */
   removed?: Set<string>
-  /** What each of those had: 'tor', 'exit' for any other, 'unread' where nobody could say. One that had no exit is not here */
+  /** What each of those had: 'tor', 'direct' for Force direct, 'exit' for any other, 'unread' where nobody could say. One that had neither is not here */
   removedOn?: Map<string, string>
   /** Exits still stored for blocked container ids */
   heldExit?: Map<string, ContainerConfig>
@@ -215,8 +231,11 @@ interface BlockEntry {
 // decide.js
 declare function decide(state: KillswitchState, req: GateRequest): Verdict
 declare function configOf(state: KillswitchState, id: string): ContainerConfig | undefined
+declare function forcedDirect(state: KillswitchState, id: string | undefined): boolean
+declare function hasExit(state: KillswitchState): boolean
 declare function exitState(c: ContainerConfig | undefined): GateState
 declare function gateState(state: KillswitchState, c: ContainerConfig | undefined): GateState
+declare function gateOf(state: KillswitchState, id: string): GateState
 declare function torLock(state: KillswitchState, c: ContainerConfig | undefined): string
 declare function webrtcLocked(setting: unknown): boolean
 declare function prefetchOff(setting: unknown): boolean
@@ -272,6 +291,7 @@ declare const R: {
   LOOK: string
   REACHABLE: string
   UNCHECKED: string
+  FORCED: string
   OK: string
 }
 declare const PROBE_MARKER: string
@@ -304,6 +324,8 @@ interface SharedChecks {
 
 // providers.js
 declare var providers: {
+  directMark(): { provider: 'direct' }
+  isDirect(raw: unknown): boolean
   readContainer(raw: unknown): ContainerConfig | undefined
   goneMark(): { provider: '', gone: true }
   isGone(raw: unknown): boolean
@@ -368,6 +390,24 @@ declare var providers: {
 // ui/fmt.js
 declare var fmt: {
   timeAgo(ts: number | undefined, now: number): string
+  DIRECT: {
+    name: string, tabName: string, pill: string, badge: string, cell: string, tab: string, tabOn: string, ways: string, follow: string, followText: string, text: string, foot: string, what: string, on: string
+    tooTaken: string, rows: string[][], taken: string, choose: string, off: string, offTip: string, made: string, refusal: string, restart: string, help: string, facts: string[]
+    follows(name: string): string
+    saidNone(name: string): string
+    saidOn(name: string): string
+    saidOff(name: string, exit: string): string
+  }
+  onDirect(c: { provider?: unknown } | undefined): boolean
+  /** A long name reads "this container" */
+  briefly(name: string): string
+  mayDirect(id: string, snap: { made: string[], unlisted: string[] }): boolean
+  /** What a press for Force direct says its page showed: closed, none, unreadable or the entry's host */
+  wordFor(c: { host?: unknown } | undefined, closed: boolean): string
+  asksDirect(word: string, ticked: boolean | undefined): boolean
+  directAllowWords(name: string): { group: string, lead: string, text: string, go: string, stay: string }
+  mayPress(p: { trusted: boolean, kind: unknown, detail: number, at: unknown, now: number }): boolean
+  noExitName(id: string, snap: { closed: string[], unlisted: string[] }): string
   status(c: ContainerView | undefined, x: StatusContext): Status
   stopWords(id: string, name: string, c: ContainerConfig, short: boolean, gone?: boolean): { group: string, name: string, text: string, go: string, stay: string }
   explainDetail(detail: string | undefined, custom?: boolean): string
@@ -390,7 +430,7 @@ declare var fmt: {
   likeBuiltin(id: unknown, name: unknown): boolean
   knownReason(reason: unknown): boolean
   refusal(out: unknown, fallback: string): string
-  failed(what: 'assign' | 'circuit' | 'remove' | 'setting' | 'allow', out: unknown, inTab?: boolean): string
+  failed(what: 'assign' | 'circuit' | 'remove' | 'setting' | 'allow' | 'direct' | 'undirect', out: unknown, inTab?: boolean): string
   FULL: string
   UNSAID: string
   LISTED: string
@@ -403,8 +443,8 @@ declare var fmt: {
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
   GONE: { name: string, pill: string, badge: string, stopTip: string, text: string }
-  HELD: { pill: string, badge: string, line: string, popup: string, restart: string, allow: string, keep: string }
-  heldWords(was: string[]): string
+  HELD: { pill: string, badge: string, line: string, popup: string, popupDirect: string, restart: string, allow: string, keep: string }
+  heldWords(was: string[], direct?: boolean): string
   storedWords(names: string[], what: 'exit' | 'port' | 'tor'): string
   rowOffers(x: { set: boolean, held: boolean, gone: boolean, made: boolean }): { choose: boolean, remove: boolean, allow: boolean }
   allowWords(name: string): { group: string, name: string, text: string, go: string, stay: string }
@@ -418,7 +458,7 @@ declare var fmt: {
   ALL_MULLVAD_DOWN: string
   LEGEND: { pill: string, look: string, text: string, tor?: true }[]
   cookieWords(name: string, c: ContainerConfig, target: string): { group: string, lead: string, text: string, go: string, stay: string }
-  nowWords(c: ContainerConfig | undefined): string
+  nowWords(c: ContainerConfig | undefined, none?: string): string
   onWords(c: ContainerConfig): string
   checksCell(c: { provider?: unknown, check?: unknown, own?: unknown }, port?: { found?: boolean | null }): { who: string, when: string, warn: boolean, fixed: boolean }
   checkWords(kind: unknown, target: { check?: unknown, own?: unknown, found?: boolean | null }): { text: string, warn: boolean }
@@ -442,16 +482,16 @@ declare var fmt: {
   sharedLines(kind: unknown, check: unknown, shared: SharedChecks): string[]
   tunnelSuspect(containers: Record<string, { provider?: string, health?: string }>, id: string): boolean
   tunnelHint(st: { containers: Record<string, { provider?: string, health?: string, healthAt?: number }>, relays: { offline: { cookieStoreId: string }[] }, tunnelSuspect?: boolean }, id: string, downAt: number | undefined, rechecked: boolean): boolean
-  blockedNext(reason: string, st: { ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
+  blockedNext(reason: string, st: { ready: boolean, damaged?: string, wasReset?: boolean, containers: Record<string, { provider?: unknown, gate?: { open?: unknown, reason?: unknown } }>, reroutedTabs?: Record<string, { id: string }> }, id: string, wasManaged: boolean, tabId?: number, shown?: string, moved?: boolean): { next: 'wait' | 'go' | 'back' | 'stop', show: string }
   noExitWords(id: string, gone?: boolean): string
-  providerRows(o: { torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean }): { id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]
+  providerRows(o: { torEnabled: unknown, mullvadDown: boolean, listFailed: boolean, torMissing: boolean, direct?: boolean }): { id: string, name: string, what: string, state: string, level: '' | 'warn' | 'bad' }[]
   liveLine(who: string, c: ContainerView | undefined, st: Status, early: '' | 'starting' | 'damaged' | 'gone' | 'held'): string
   damagePopup(id: string, name: string): { text: string }
   cardHead(c: ContainerView): { place: string, addr: string, cc: string }
   cardCheck(c: ContainerView): { text: string, warn: boolean, link: string, name: string }
   torLabel(port: { user?: unknown, label?: unknown, port?: unknown } | undefined): string
-  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
-  blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string }): { provider: string, lead: string, text: string }
+  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean, heldDirect?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
+  blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string, none?: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
   inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor', full?: boolean, restart?: boolean): string
   checkedNow(names: string[], gone: number): string
@@ -492,13 +532,16 @@ interface DamageWords {
 
 // ui/parts.js
 declare var parts: {
+  forceDirect(x: { id: string, name: string, host: string, send: (msg: any) => Promise<any>, event: MouseEvent, at: number }): Promise<any>
+  directRows(): HTMLElement
+  directFacts(): HTMLElement
   /** props: class, text, on<event>, dataK, dataPress and ariaLabel, a property, or an attribute */
   h(tag: string, props?: Record<string, unknown> | null, ...kids: unknown[]): any
   put(el: Element, ...kids: unknown[]): any
   /** Replaces only the children that differ from the new ones */
   redraw(parent: Element, next: HTMLElement[]): void
   rich(text: string): Node[]
-  glyph(name: 'custom' | 'down' | 'up' | 'out'): HTMLElement
+  glyph(name: 'custom' | 'down' | 'up' | 'out' | 'direct'): HTMLElement
   mark(provider: string, size?: number, besideName?: boolean): HTMLElement | null
   pill(st: { look: string, pill: string }): HTMLElement
   nameTag(id: unknown, name: unknown): HTMLElement | null
@@ -700,6 +743,8 @@ interface StateSnapshot {
   removed: boolean
   /** Every closed id. Empty in the popup */
   closed: string[]
+  /** Those of the closed ids whose last container was on Force direct. The popup only gets its own tab's */
+  heldDirect: string[]
   /** Ids given to a new container while they had an exit or were closed. The popup only gets its own tab's */
   made: string[]
   /** Per closed number with a record, labels of the exits it had. Settings only */
@@ -717,6 +762,8 @@ type PageSnapshot = Pick<StateSnapshot, 'ready' | 'hydrateError' | 'damaged' | '
   relays: { offline: OfflineAssignment[] }
   /** Every Mullvad exit is down, that container's own among them. False for a container that is on none */
   tunnelSuspect: boolean
+  /** Its own id, and only there if that is closed and was on Force direct */
+  heldDirect?: string[]
 }
 
 // Firefox background-window global; gone from lib.dom

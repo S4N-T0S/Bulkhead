@@ -4,10 +4,11 @@
 // provider. An exit is assigned only by a press that names it, and every
 // such press goes through choose().
 ;(function (root) {
-  const { h, put, mark, tact, labelRow, circQuestion, muteBox, torFacts, torNotice, CIRCUITS } = parts
+  const { h, put, mark, tact, labelRow, circQuestion, muteBox, torFacts, torNotice, directFacts, CIRCUITS } = parts
+  const { DIRECT } = fmt
 
   /** @type {Record<string, string>} */
-  const NAME = { mullvad: 'Mullvad', tor: 'Tor', custom: 'Custom' }
+  const NAME = { mullvad: 'Mullvad', tor: 'Tor', custom: 'Custom', direct: DIRECT.tabName }
   const FACTS = 'What you get, and what you do not'
   const NO_LIST = 'Could not load the Mullvad server list. Check the Mullvad app is connected.'
   const NO_EXITS = 'No custom exits yet. A custom exit is your own SOCKS5 server, such as an SSH tunnel or a VPS.'
@@ -34,6 +35,8 @@
 
     const pk = {
       tab: 'mullvad',
+      /** @type {'follow' | 'direct'} */
+      way: 'direct',
       sel: '',
       touched: false,
       ports: false,
@@ -48,9 +51,10 @@
       listAsked: false,
       noticeGone: false,
       ask: '',
-      /** @type {{ host: string, provider: string, label: string } | null} */
+      /** @type {{ host: string, provider: string, label: string, from?: string } | null} */
       leave: null,
       mute: false,
+      word: '',
       openedAt: 0,
       busy: false,
       /** @type {'' | 'site' | 'all'} */
@@ -62,7 +66,10 @@
 
     /** @returns {ContainerView | undefined} */
     const current = () => Object.hasOwn(snap.containers, o.store) ? snap.containers[o.store] : undefined
-    const offered = () => snap.torEnabled ? ['mullvad', 'tor', 'custom'] : ['mullvad', 'custom']
+    const isDirect = () => fmt.onDirect(current())
+    const word = () => fmt.wordFor(current(), snap.closed.includes(o.store))
+    const noExitInUse = () => ['direct', 'none'].includes(word())
+    const offered = () => ['mullvad', ...(snap.torEnabled ? ['tor'] : []), 'custom', ...(isDirect() || fmt.mayDirect(o.store, snap) ? ['direct'] : [])]
     const exits = () => snap.customExits.filter(e => typeof e.id === 'string' && e.id !== '')
     const perSite = () => snap.torPerSite
     /** @returns {Record<string, { who: string, n: number }>} */
@@ -97,27 +104,37 @@
 
     // a container that moves to another provider keeps its cookies, so that
     // move is confirmed first
-    /** @param {{ host: string, provider: string, label: string }} next */
-    function choose (next) {
+    // from is set on a move to no exit, and says what the container leaves
+    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {MouseEvent} [e] */
+    function choose (next, e) {
       const cur = current()
-      if (providers.asksCookieNote(cur && cur.provider, next.provider, snap.cookieNoteOff)) {
+      const away = next.from !== undefined
+      if (away ? fmt.asksDirect(next.from || '', snap.cookieNoteOff) : providers.asksCookieNote(cur && cur.provider, next.provider, snap.cookieNoteOff)) {
         Object.assign(pk, { leave: next, mute: false, ask: '', ports: false, circAsk: false, openedAt: performance.now() })
         draw({ sel: 'leave-stay', show: true })
         return
       }
-      assign(next, false)
+      assign(next, false, e)
     }
 
-    /** @param {{ host: string }} next @param {boolean} mute */
-    async function assign (next, mute) {
+    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {boolean} mute @param {MouseEvent} [event] the press */
+    async function assign (next, mute, event) {
       if (pk.busy) return
       pk.busy = true
       setError('')
-      const out = await o.send({ cmd: 'assign', cookieStoreId: o.store, host: next.host, name: o.name })
+      const who = { cookieStoreId: o.store, name: o.name }
+      const kind = next.provider === 'direct' || next.provider === 'remove' || next.provider === 'allow' ? next.provider : 'assign'
+      const sends = {
+        direct: () => parts.forceDirect({ id: o.store, name: o.name, host: next.from || '', send: o.send, event: /** @type {MouseEvent} */ (event), at: pk.openedAt }),
+        remove: () => o.send({ cmd: 'unassign', ...who, gone: false, host: next.host }),
+        allow: () => o.send({ cmd: 'allowBare', ...who }),
+        assign: () => o.send({ cmd: 'assign', ...who, host: next.host })
+      }
+      const out = await sends[kind]()
       pk.busy = false
-      if (closed) return
+      if (closed || (out && out.left)) return
       if (!out || !out.ok) {
-        setError(fmt.failed('assign', out, inPopup))
+        setError(fmt.failed(kind, out, inPopup))
         await o.refresh()
         if (!closed) draw({ keep: true })
         return
@@ -126,8 +143,22 @@
       o.done()
     }
 
+    async function turnOff () {
+      if (pk.busy) return
+      pk.busy = true
+      setError('')
+      const out = await o.send({ cmd: 'unassign', cookieStoreId: o.store, name: o.name, gone: false, host: 'direct' })
+      pk.busy = false
+      if (closed) return
+      if (out && out.ok) return o.done()
+      setError(fmt.failed('undirect', out, inPopup))
+      await o.refresh()
+      if (!closed) draw({ keep: true })
+    }
+
     /** @param {string} p @returns {{ text: string, level: string }} */
     function caption (p) {
+      if (p === 'direct') return { text: noExitInUse() ? DIRECT.tabOn : DIRECT.tab, level: '' }
       if (p === 'tor') return providers.torCaption(current(), snap.torPorts)
       if (p === 'custom') {
         const n = exits().length
@@ -142,7 +173,7 @@
 
     /** @param {string} p @param {{ tab?: boolean, sel?: string, show?: boolean, initial?: boolean }} [focus] */
     function selectTab (p, focus) {
-      Object.assign(pk, { tab: p, sel: '', touched: false, ports: false, circAsk: false, facts: false, ask: '', leave: null, mute: false })
+      Object.assign(pk, { tab: p, way: 'direct', sel: '', touched: false, ports: false, circAsk: false, facts: false, ask: '', leave: null, mute: false, openedAt: performance.now() })
       draw(focus || { tab: true })
       if (p === 'tor') firstLook()
     }
@@ -153,7 +184,7 @@
       const strip = h('div', { class: `ptabs${inPopup ? '' : ' roomy'}`, role: 'tablist', ariaLabel: 'Exit provider' })
       for (const p of ids) {
         const c = caption(p)
-        const mine = Boolean(cur) && /** @type {ContainerView} */ (cur).provider === p
+        const mine = p === 'direct' ? noExitInUse() : Boolean(cur) && /** @type {ContainerView} */ (cur).provider === p
         put(strip, h('button', {
           type: 'button',
           class: `ptab ${c.level}`,
@@ -166,11 +197,11 @@
           onclick: () => selectTab(p)
         },
         h('span', { class: 'ptab-top' }, mark(p, 18, true), h('span', { class: 'ptab-name', text: NAME[p] })),
-        h('span', { class: 'ptab-cap' },
+        h('span', { class: 'ptab-cap', id: `${prefix}-cap-${p}` },
           mine ? h('span', { class: 'cur', ariaHidden: 'true', text: '✓ ' }) : null,
           c.level ? h('span', { ariaHidden: 'true', text: '! ' }) : null,
           c.text),
-        mine ? h('span', { class: 'visually-hidden', text: ', in use here' }) : null))
+        mine ? h('span', { class: 'visually-hidden', text: p === 'direct' ? ' here' : ', in use here' }) : null))
       }
       strip.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
         const i = ids.indexOf(pk.tab)
@@ -579,26 +610,95 @@
       } }
     }
 
-    /** @param {ContainerView} cur @param {{ host: string, provider: string, label: string }} next */
+    /** @param {'follow' | 'direct'} w */
+    function pickWay (w) {
+      if (pk.way === w) return
+      Object.assign(pk, { way: w, leave: null, mute: false })
+      pk.openedAt = performance.now()
+      draw({ sel: `way:${w}` })
+    }
+
+    // On Force direct both rows lead to the same step, since turning it off
+    // is following Firefox.
+    function wayButton () {
+      const cur = current()
+      const on = isDirect()
+      const stuck = on && snap.made.includes(o.store)
+      const by = `${prefix}-way-${pk.way} ${noExitInUse() ? '' : `${prefix}-cap-direct `}${prefix}-way-foot`
+      /** @param {string} key @param {string} text @param {string} name @param {{ provider: string, label: string }} next */
+      const takes = (key, text, name, next) => h('button', { type: 'button', class: 'go danger', dataK: key, dataPress: 'takes', ariaLabel: name, ariaDescribedby: by, ariaDisabled: pk.busy ? 'true' : null, text, onclick: (/** @type {MouseEvent} */ ev) => {
+        if (!bounced(ev)) choose({ host: cur ? cur.host : '', from: word(), ...next }, ev)
+      } })
+      if (on) {
+        return h('button', { type: 'button', class: 'go', dataK: 'direct-off', dataPress: 'takes', title: stuck ? null : DIRECT.offTip, ariaLabel: `${DIRECT.off} for ${o.name}`, ariaDisabled: pk.busy || stuck ? 'true' : null, text: DIRECT.off, onclick: (/** @type {MouseEvent} */ ev) => {
+          if (!stuck && !bounced(ev)) turnOff()
+        } })
+      }
+      if (pk.way === 'direct') return takes('direct-go', `${DIRECT.on} for ${fmt.briefly(o.name)}`, `${DIRECT.on} for ${o.name}`, { provider: 'direct', label: DIRECT.name })
+      if (word() === 'closed') return takes('follow-go', fmt.HELD.allow, `Allow ${o.name} without an exit`, { provider: 'allow', label: '' })
+      if (cur) return takes('follow-go', fmt.REMOVE, `${fmt.REMOVE} for ${o.name}`, { provider: 'remove', label: '' })
+      return h('p', { class: 'waynow', text: DIRECT.follows(o.name) })
+    }
+
+    function directPanel () {
+      const cur = current()
+      const inUse = isDirect() ? 'direct' : word() === 'none' ? 'follow' : ''
+      const group = h('div', { class: 'ways', role: 'radiogroup', ariaLabel: DIRECT.ways },
+        [['follow', DIRECT.follow, DIRECT.followText], ['direct', DIRECT.name, DIRECT.text]].map(([w, name, text]) =>
+          h('button', { type: 'button', class: 'way', role: 'radio', ariaChecked: String(pk.way === w), tabIndex: pk.way === w ? 0 : -1, dataK: `way:${w}`, onclick: () => pickWay(/** @type {'follow' | 'direct'} */ (w)) },
+            h('b', { text: name }), ' ',
+            inUse === w ? h('span', { class: 'way-here' }, h('span', { ariaHidden: 'true', text: '✓ ' }), DIRECT.tabOn) : null, ' ',
+            h('span', { class: 'way-text', id: `${prefix}-way-${w}`, text }))),
+        h('p', { class: 'way-foot', id: `${prefix}-way-foot`, text: DIRECT.foot }))
+      group.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
+        if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return
+        e.preventDefault()
+        pickWay(pk.way === 'direct' ? 'follow' : 'direct')
+      })
+      return {
+        el: h('div', { class: 'ppanel torpanel dirpanel' },
+          group,
+          isDirect() && snap.made.includes(o.store) ? h('p', { class: 'sub', text: DIRECT.made }) : null,
+          // under the rows, so its answer opens clear of the button just pressed
+          pk.leave
+            ? question(cur, pk.leave)
+            : h('div', { class: 'gorow' },
+                wayButton(),
+                h('button', { type: 'button', class: 'qbtn', dataK: 'facts', title: DIRECT.help, ariaLabel: DIRECT.help, text: '?', onclick: () => {
+                  pk.facts = true
+                  draw()
+                } }))),
+        focus: null
+      }
+    }
+
+    /** @param {ContainerView | undefined} cur @param {{ host: string, provider: string, label: string, from?: string }} next */
+    function question (cur, next) {
+      const words = next.provider === 'remove' && cur
+        ? { lead: '', ...fmt.stopWords(o.store, o.name, cur, inPopup) }
+        : next.provider === 'allow' ? { lead: '', ...fmt.allowWords(o.name) } : next.from === 'closed' || !cur ? fmt.directAllowWords(o.name) : fmt.cookieWords(o.name, cur, next.label)
+      return h('div', { class: 'pp-edit ask', role: 'group', ariaLabel: words.group },
+        h('p', null, words.lead ? h('strong', { text: words.lead }) : null, words.text),
+        muteBox('leave-mute', pk.mute, (on) => {
+          pk.mute = on
+        }, fmt.MUTE),
+        h('div', { class: 'row' },
+          h('button', { type: 'button', class: pk.tab === 'direct' ? 'danger' : 'primary', dataK: 'leave-go', dataPress: 'takes', ariaDisabled: pk.busy ? 'true' : null, text: words.go, onclick: (/** @type {MouseEvent} */ ev) => {
+            if (!bounced(ev)) assign(next, pk.mute, ev)
+          } }),
+          h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: words.stay, onclick: () => {
+            pk.leave = null
+            pk.mute = false
+            draw(pk.tab === 'tor' ? { sel: 'tor-yes' } : pk.tab === 'direct' ? { sel: pk.way === 'direct' ? 'direct-go' : 'follow-go' } : { tab: true })
+          } })))
+    }
+
+    /** @param {ContainerView | undefined} cur @param {{ host: string, provider: string, label: string }} next */
     function leavePanel (cur, next) {
-      const words = fmt.cookieWords(o.name, cur, next.label)
       const first = pk.tab === 'tor' && !(snap.torNoticeDone || pk.noticeGone)
       return h('div', { class: `ppanel${first ? ' torpanel first' : ''}` },
         first ? torNotice(dismissNotice) : null,
-        h('div', { class: 'pp-edit ask', role: 'group', ariaLabel: words.group },
-          h('p', null, h('strong', { text: words.lead }), words.text),
-          muteBox('leave-mute', pk.mute, (on) => {
-            pk.mute = on
-          }, fmt.MUTE),
-          h('div', { class: 'row' },
-            h('button', { type: 'button', class: 'primary', dataK: 'leave-go', dataPress: 'takes', ariaDisabled: pk.busy ? 'true' : null, text: words.go, onclick: (/** @type {MouseEvent} */ ev) => {
-              if (!bounced(ev)) assign(next, pk.mute)
-            } }),
-            h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: words.stay, onclick: () => {
-              pk.leave = null
-              pk.mute = false
-              draw(pk.tab === 'tor' ? { sel: 'tor-yes' } : { tab: true })
-            } }))))
+        question(cur, next))
     }
 
     /** @param {{ tab?: boolean, sel?: string, show?: boolean, initial?: boolean, keep?: boolean }} [focus] */
@@ -615,20 +715,28 @@
       const kept = focus.keep && inside && servers && servers.el.contains(active) ? active : null
       const cur = current()
       // the exit it would have left has gone meanwhile, and a first exit is not asked about
-      if (pk.leave && !cur) pk.leave = null
-      if (!inPopup) o.head(`Exit for ${o.name}`, fmt.nowWords(cur))
+      if (pk.leave && (pk.leave.from === undefined ? !cur : pk.leave.from !== word())) pk.leave = null
+      // what stands here now is as new to the user as a tab just opened
+      if (pk.word !== word()) Object.assign(pk, { word: word(), openedAt: performance.now() })
+      if (!inPopup) o.head(`Exit for ${o.name}`, fmt.nowWords(cur, fmt.noExitName(o.store, snap)))
 
-      if (pk.facts && pk.tab === 'tor' && !pk.leave) {
+      const about = pk.tab === 'direct'
+      const dialog = inPopup ? null : /** @type {HTMLElement | null} */ (el.closest('dialog'))
+      const top = dialog ? dialog.getBoundingClientRect().top : 0
+      if (dialog) dialog.style.marginTop = ''
+      if (pk.facts && (about || pk.tab === 'tor') && !pk.leave) {
         body.replaceChildren(
           h('div', { class: 'row backbar pp-head' },
             h('button', { type: 'button', class: 'quiet', dataK: 'facts-back', text: '‹ Back', onclick: () => {
               pk.facts = false
               draw({ sel: 'facts' })
             } }),
-            h('span', { class: 'sub title grow', text: FACTS })),
+            h('span', { class: 'sub title grow', text: about ? DIRECT.help : FACTS })),
           h('div', { class: `pp${inPopup ? '' : ' in-dialog'}` },
-            h('div', { class: 'factsbox', role: 'group', ariaLabel: FACTS }, torFacts(perSite(), inPopup),
-              h('p', { class: 'sub', text: inPopup ? 'The full list is on the Tor card in Settings.' : 'The same list stays on the Tor card in Settings.' }))))
+            about
+              ? directFacts()
+              : h('div', { class: 'factsbox', role: 'group', ariaLabel: FACTS }, torFacts(perSite(), inPopup),
+                  h('p', { class: 'sub', text: inPopup ? 'The full list is on the Tor card in Settings.' : 'The same list stays on the Tor card in Settings.' }))))
         const back = byKey('facts-back')
         if (back && !was) back.focus()
         else if (back && was) (byKey(was) || back).focus({ preventScroll: true })
@@ -637,9 +745,10 @@
 
       /** @type {{ el: HTMLElement, focus: (() => void) | null }} */
       let panel
-      if (pk.leave && cur) panel = { el: leavePanel(cur, pk.leave), focus: null }
+      if (pk.leave && pk.tab !== 'direct') panel = { el: leavePanel(cur, pk.leave), focus: null }
       else if (pk.tab === 'tor') panel = torPanel()
       else if (pk.tab === 'custom') panel = customPanel()
+      else if (pk.tab === 'direct') panel = directPanel()
       else panel = mullvadPanel()
       panel.el.id = `${prefix}-panel`
       panel.el.tabIndex = -1
@@ -651,10 +760,13 @@
           ? h('div', { class: 'row backbar pp-head' },
               h('button', { type: 'button', class: 'quiet', dataK: 'back', text: '‹ Back', onclick: () => o.close() }),
               h('span', { class: 'sub title grow', text: `Exit for ${o.name}`, title: o.name }),
-              h('span', { class: 'sub now', text: fmt.nowWords(cur) }))
+              h('span', { class: 'sub now', text: fmt.nowWords(cur, fmt.noExitName(o.store, snap)) }))
           : null,
         h('div', { class: `pp${inPopup ? '' : ' in-dialog'}` }, tabStrip(), panel.el)
       ].filter(Boolean))
+      // a centred dialog would move up as the question makes it taller, and
+      // bring its tick under the pointer
+      if (dialog && about && pk.leave) dialog.style.marginTop = `${Math.max(16, Math.min(top, window.innerHeight - dialog.offsetHeight - 16))}px`
 
       const tab = byKey(`tab:${pk.tab}`)
       /** @param {HTMLElement | null} to @param {boolean} [show] */
@@ -681,7 +793,9 @@
     }
 
     const cur = current()
-    pk.tab = providers.openingTab(o.tab, cur && cur.provider, snap.containers, offered())
+    // opened to choose an exit, so not on the tab of what is no exit, except
+    // for a blocked number that was on it
+    pk.tab = providers.openingTab(o.tab || (snap.heldDirect.includes(o.store) ? 'direct' : undefined), cur && !isDirect() ? cur.provider : undefined, snap.containers, offered())
 
     // asked for by the Mullvad tab alone, so a picker opened on Tor fetches nothing
     /** @param {boolean} opening */
@@ -699,6 +813,7 @@
     return {
       el,
       open () {
+        pk.openedAt = performance.now()
         draw({ initial: true })
         if (pk.tab === 'tor') firstLook()
       },

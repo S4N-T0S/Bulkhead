@@ -1755,3 +1755,156 @@ test('a name is hashed with SHA-256 over the salt and its UTF-8 bytes', () => {
   assert.equal(new Set(['\uD800', '\uD801', '\uDC00', '\uFFFD'].map(name => nameHash(salt, name))).size, 4)
   assert.notEqual(nameHash(salt, 'Work'), nameHash(salt.replace('00', '01'), 'Work'))
 })
+
+const DIRECT = { provider: 'direct', ip: '', port: 0, host: '', socksHost: '', city: '', country: '', cc: '' }
+// what is stored with the provider word and is not the one right entry
+const ALMOST_DIRECT = [
+  { provider: 'direct', ip: '203.0.113.5', port: 1080 },
+  { provider: 'direct', ip: '', port: 0 },
+  { provider: 'direct', host: 'custom:ab12cd34ef56' },
+  { provider: 'direct', check: 'off' },
+  { provider: 'direct', health: 'up' },
+  { provider: 'direct', gone: true },
+  { provider: 'direct', direct: true },
+  { provider: 'direct', extra: undefined },
+  { ...CUSTOM, provider: 'direct' },
+  { ...TOR, provider: 'direct' },
+  Object.assign([], { provider: 'direct' })
+]
+const NOT_DIRECT = [
+  undefined, null, '', 'direct', 0, 7, true, false, [], ['direct'], [{ provider: 'direct' }], {}, { direct: true },
+  { provider: 'Direct' }, { provider: 'DIRECT' }, { provider: 'direct ' }, { provider: '' }, { provider: true }, { provider: null },
+  { provider: ['direct'] }, { provider: { toString: () => 'direct' } }, { provider: 'mullvad-direct' }, { provider: 'custom', direct: true }, Object.create({ provider: 'direct' }), Object.assign(Object.create({ provider: 'direct' }), { ip: '' }),
+  goneMark(), RELAY, TUNNEL, CUSTOM, TOR
+]
+
+test('Force direct is stored as one exact entry, and nothing near it is taken for it', () => {
+  assert.deepEqual(providers.directMark(), { provider: 'direct' })
+  assert.notEqual(providers.directMark(), providers.directMark())
+  assert.equal(providers.isDirect(providers.directMark()), true)
+  assert.equal(providers.isDirect(JSON.parse(JSON.stringify(providers.directMark()))), true)
+  assert.equal(isGone(providers.directMark()), false)
+  for (const raw of [...ALMOST_DIRECT, ...NOT_DIRECT]) assert.equal(providers.isDirect(raw), false, JSON.stringify(raw))
+})
+
+test('a Force direct entry is read as a config of its own with no address, and a damaged one as nothing', () => {
+  const read = /** @type {any} */ (readContainer(providers.directMark()))
+  assert.deepEqual(read, DIRECT)
+  assert.notEqual(readContainer(providers.directMark()), read)
+  for (const raw of ALMOST_DIRECT) assert.equal(readContainer(raw), undefined, JSON.stringify(raw))
+  // only the exact provider word counts
+  assert.deepEqual(readContainer({ provider: 'Direct' }), { provider: 'Direct' })
+  assert.deepEqual(readContainer({ direct: true }), { direct: true, provider: 'mullvad' })
+  assert.deepEqual(readContainer({ ...CUSTOM, provider: 'custom', direct: true }), { ...CUSTOM, provider: 'custom', direct: true })
+})
+
+test('a Force direct config is no exit: it has no proxy, no check and no verdict that opens it', () => {
+  const read = /** @type {any} */ (readContainer(providers.directMark()))
+  assert.equal(usableProxy(read), false)
+  assert.deepEqual(resolveCheck(read, [EXIT], PRESETS), { check: undefined, own: undefined })
+  assert.equal(polls(read), false)
+  assert.equal(checkAddress(read), null)
+  for (const health of ['up', 'reachable', 'unchecked', 'unknown']) assert.equal(exitState({ ...read, health }).open, false, health)
+  // it leaves no host behind among the exits a number had
+  assert.deepEqual(providers.usedBefore([CUSTOM.host], read.host), [CUSTOM.host])
+})
+
+const HASH = nameHash('00ff10a55a3c7e81900b0c0d0e0f1f2e', 'Work')
+const OTHER_HASH = nameHash('00ff10a55a3c7e81900b0c0d0e0f1f2e', 'Shop')
+const JUNK_DIRECT = ['', 'no', 'Only', 'YES', 'only ', 'direct', true, false, 0, 1, null, {}, [], ['only'], ['yes'], { toString: () => 'only' }]
+
+test('a record keeps the word for Force direct when it is one of the two, and never beside an allowance', () => {
+  for (const direct of ['only', 'yes']) {
+    assert.deepEqual(providers.keptRecord({ ask: [OTHER_HASH], now: HASH, was: [CUSTOM.host], direct }), { ask: [OTHER_HASH], now: HASH, was: [CUSTOM.host], direct })
+    assert.deepEqual(providers.keptRecord({ ask: [], now: HASH, was: [], bare: 'yes', direct }), { ask: [], now: HASH, was: [], bare: 'yes' })
+    // a record that can't be read brings no word along
+    for (const raw of [{ ask: 'x', now: HASH, was: [], direct }, { ask: [], now: 'Work', was: [], direct }, { ask: [], was: [], direct }, { ask: [], now: HASH, was: [7], direct }, { ask: [], now: HASH, was: [], bare: 'no', direct }, { direct }]) {
+      assert.deepEqual(providers.keptRecord(raw), { ask: [], now: null, was: [] }, JSON.stringify(raw))
+    }
+  }
+  assert.equal('direct' in providers.keptRecord({ ask: [], now: HASH, was: [] }), false)
+})
+
+test('junk in the word for Force direct leaves the rest of the record as it was', () => {
+  for (const direct of JUNK_DIRECT) {
+    const label = JSON.stringify(direct)
+    for (const plain of [{ ask: [OTHER_HASH], now: HASH, was: [CUSTOM.host] }, { ask: [], now: HASH, was: [], bare: 'yes' }, { ask: [], now: null, was: [] }, { ask: [OTHER_HASH], was: [] }]) {
+      const read = providers.keptRecord({ ...plain, direct })
+      assert.deepEqual(read, plain, label)
+      // beside an exit it changes nothing, beside Force direct the word is missing
+      for (const hash of [HASH, OTHER_HASH, null, undefined]) {
+        for (const entry of [RELAY, CUSTOM, TOR, goneMark(), undefined]) assert.equal(providers.judgeRecord(read, entry, hash), providers.judgeRecord(plain, entry, hash), label)
+        assert.equal(providers.judgeRecord(read, providers.directMark(), hash), 'shut', label)
+      }
+    }
+    // also when it was never read through keptRecord
+    assert.equal(providers.judgeRecord(/** @type {any} */ ({ ask: [], now: HASH, was: [], direct }), providers.directMark(), HASH), 'shut', label)
+  }
+})
+
+test('at a start Force direct stands only for the container it was chosen for', () => {
+  const entry = providers.directMark()
+  for (const direct of ['only', 'yes']) {
+    const good = { ask: [], now: HASH, was: [], direct }
+    /** @type {[string, any, any, string | null | undefined, string][]} */
+    const rows = [
+      ['listed under its name', good, entry, HASH, 'stored'],
+      ['another was made on it since and is gone', { ...good, ask: [OTHER_HASH] }, entry, HASH, 'stored'],
+      ['listed under another name', good, entry, OTHER_HASH, 'shut'],
+      ['listed with a name that is no text', good, entry, null, 'shut'],
+      ['not listed', good, entry, undefined, 'shut'],
+      ['a new one of the same name was made on it', { ...good, ask: [HASH] }, entry, HASH, 'shut'],
+      ['a new one of another name was made on it', { ...good, ask: [OTHER_HASH] }, entry, OTHER_HASH, 'shut'],
+      ['deleted, the entry left behind', { ...good, now: null }, entry, HASH, 'shut'],
+      ['deleted, and no name to compare', { ...good, now: null }, entry, null, 'shut'],
+      ['the record names no one', { ask: [OTHER_HASH], was: [], direct }, entry, HASH, 'shut'],
+      ['the record names no one, and it is not listed', { ask: [OTHER_HASH], was: [], direct }, entry, undefined, 'shut'],
+      ['the word is gone from the record', { ask: [], now: HASH, was: [] }, entry, HASH, 'shut'],
+      ['the record is of an allowance', { ask: [], now: HASH, was: [], bare: 'yes' }, entry, HASH, 'shut'],
+      ['the record cannot be read, or its salt is lost', { ask: [], now: null, was: [] }, entry, HASH, 'shut'],
+      ['a record and no entry', good, undefined, HASH, 'shut'],
+      ['deleted while Bulkhead ran, the mark stored', { ask: [], now: null, was: [] }, goneMark(), HASH, 'shut']
+    ]
+    for (const [what, r, stored, hash, verdict] of rows) assert.equal(providers.judgeRecord(providers.keptRecord(r), stored, hash), verdict, what)
+    // a damaged entry has no better right to it
+    for (const raw of ALMOST_DIRECT) for (const hash of [OTHER_HASH, null, undefined]) assert.equal(providers.judgeRecord(/** @type {any} */ (good), raw, hash), 'shut', JSON.stringify(raw))
+  }
+})
+
+test('an exit and an allowance are judged as before, whatever the record says of Force direct', () => {
+  for (const direct of [undefined, 'only', 'yes']) {
+    const r = /** @type {any} */ ({ ask: [OTHER_HASH], now: HASH, was: [], ...(direct ? { direct } : {}) })
+    for (const entry of [RELAY, CUSTOM, TOR, null, 'direct', {}, { provider: 'Direct' }]) {
+      assert.deepEqual([HASH, OTHER_HASH, null, undefined].map(hash => providers.judgeRecord(r, entry, hash)), ['stored', 'shut', 'shut', 'stored'], JSON.stringify(entry))
+    }
+    assert.deepEqual([HASH, OTHER_HASH, undefined].map(hash => providers.judgeRecord(r, goneMark(), hash)), ['shut', 'shut', 'stored'])
+    assert.equal(providers.judgeRecord({ ...r, bare: 'yes' }, goneMark(), HASH), 'open')
+  }
+})
+
+test('each field of the Force direct config has its own type, and the word is taken from the entry itself', () => {
+  assert.deepStrictEqual(readContainer(providers.directMark()), DIRECT)
+  // a list that holds the word is no word, and is copied like any other
+  assert.deepStrictEqual(readContainer({ provider: ['direct'] }), { provider: ['direct'] })
+  const inherited = Object.create({ provider: 'direct' })
+  assert.strictEqual(readContainer(inherited), undefined)
+  assert.strictEqual(readContainer(Object.assign(inherited, { ip: '' })), undefined)
+})
+
+test('Force direct is judged by the exact word in the entry, and by no record that allows as well', () => {
+  const good = { ask: [], now: HASH, was: [], direct: /** @type {const} */ ('only') }
+  assert.strictEqual(providers.judgeRecord(good, { provider: ['direct'] }, undefined), 'stored')
+  assert.strictEqual(providers.judgeRecord({ ...good, bare: 'yes' }, providers.directMark(), HASH), 'shut')
+  // a damaged entry is unreadable, not the choice of another container
+  for (const raw of ALMOST_DIRECT) assert.strictEqual(providers.judgeRecord(good, raw, HASH), 'stored', JSON.stringify(raw))
+})
+
+test('no cookie note is shown when a container leaves Force direct, and every other move asks as before', () => {
+  const all = ['mullvad', 'tor', 'custom', 'direct']
+  for (const to of [...all, 'weird', '', undefined]) {
+    for (const off of [false, true, undefined, 1]) assert.equal(asksCookieNote('direct', to, off), false, `${to} ${off}`)
+  }
+  for (const from of ['mullvad', 'tor', 'custom', 'weird', 'Direct']) {
+    for (const to of all) assert.equal(asksCookieNote(from, to, false), from !== to, `${from} to ${to}`)
+  }
+})

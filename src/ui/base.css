@@ -213,6 +213,18 @@ select.bk optgroup.lesser > option {
 .pill.neutral::before { background: transparent; border: 1.5px solid currentColor; width: 5px; height: 5px; }
 .pill.neutral.tor::before { border-radius: 1px; transform: rotate(45deg); }
 .pill.neutral.tor.seen::before { background: currentColor; }
+/* red like Blocked, and an outline like every other state that lets traffic
+   through. The arrow tells it from both without colour. */
+.pill.direct { color: var(--bad); background: transparent; border: 1px solid currentColor; padding: 0 8px; }
+.pill.direct::before {
+  width: 9px;
+  height: 9px;
+  border-radius: 0;
+  mask: url("arrow-direct.svg") center / contain no-repeat;
+}
+@media (forced-colors: active) {
+  .pill.direct::before { forced-color-adjust: none; background: CanvasText; }
+}
 .warnword { color: var(--warn); font-weight: 600; }
 
 .dot {
@@ -456,6 +468,9 @@ tr:last-child td { border-bottom: none; }
 }
 .pmark.custom { background: var(--well); border: 1px solid var(--line-strong); color: var(--muted); }
 .pmark.custom .glyph { width: 12px; height: 12px; }
+.pmark.direct { background: var(--well); border: 1px solid var(--line-strong); color: var(--muted); }
+.pmark.direct .glyph { width: 11px; height: 11px; }
+.pmark.direct.on { background: transparent; border-color: var(--bad); color: var(--bad); }
 .pmark.lg { width: 22px; height: 22px; }
 .pmark.lg.word { font-size: 9.5px; }
 
@@ -474,6 +489,7 @@ tr:last-child td { border-bottom: none; }
 .glyph-down { mask-image: url("../icons/arrow-down.svg"); }
 .glyph-up { mask-image: url("../icons/arrow-up.svg"); }
 .glyph-out { mask-image: url("../icons/arrow-out.svg"); }
+.glyph-direct { mask-image: url("arrow-direct.svg"); }
 @media (forced-colors: active) {
   /* a forced background would paint the whole box and hide the shape */
   .glyph { forced-color-adjust: none; background-color: CanvasText; }
@@ -617,8 +633,45 @@ tr:last-child td { border-bottom: none; }
 /* the first time, the notice shares the popup's 600px with the box */
 .pp:not(.in-dialog) .torpanel.first { gap: 8px; padding-top: 9px; }
 .pp:not(.in-dialog) .torpanel.first.tight { gap: 4px; padding-top: 5px; padding-bottom: 0; }
+.pp .ppanel.dirpanel { gap: 10px; }
+.ways { border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--well); }
+.way {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  gap: 0 10px;
+  align-items: center;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
+  white-space: normal;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.way:first-child { border-radius: 5px 5px 0 0; }
+.way:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.way:focus-visible { outline-offset: -2px; }
+.way::before { content: ""; box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--line-strong); }
+.way[aria-checked="true"]::before { border: 4.5px solid var(--text); }
+.way:hover:not([aria-checked="true"])::before { border-color: var(--muted); }
+@media (prefers-color-scheme: light) {
+  .way:not([aria-checked="true"])::before { border-color: color-mix(in srgb, var(--line-strong) 93%, var(--text)); }
+}
+@media (forced-colors: active) {
+  .way[aria-checked="true"]::before { border-color: Highlight; }
+}
+.way b { font-size: 13px; font-weight: 600; color: var(--text); }
+.way-here { white-space: nowrap; }
+.way-here span { color: var(--accent); font-weight: 700; }
+.way-text { grid-column: 2 / -1; text-wrap: balance; }
+.ways .way-foot { text-wrap: balance; padding: 8px 12px 9px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.gorow .waynow { flex: 1; align-self: center; font-size: 12px; color: var(--muted); }
 .gorow { display: flex; gap: 8px; align-items: stretch; }
 .gorow .primary { flex: 1; min-width: 0; min-height: 36px; white-space: normal; }
+.gorow .go { flex: 1; min-width: 0; min-height: 36px; white-space: normal; font-weight: 600; }
 .qbtn { flex: none; width: 36px; min-height: 36px; padding: 0; font-size: 14px; font-weight: 600; color: var(--muted); }
 .qbtn:hover:not(:disabled) { color: var(--text); }
 .gorow .curblock { flex: 1; min-width: 0; }

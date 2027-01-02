@@ -223,6 +223,7 @@
   /**
    * Hosts assigned to contexts other than `except`, and by whom. The tunnel
    * exit is left out: it follows the app's server and is shared by design.
+   * So is Force direct, since it is no exit.
    * @param {Record<string, ContainerConfig>} containers
    * @param {string} [except] the context being edited
    * @returns {Map<string, string[]>} host -> cookieStoreIds
@@ -231,7 +232,7 @@
     /** @type {Map<string, string[]>} */
     const out = new Map()
     for (const [id, c] of Object.entries(containers)) {
-      if (id === except || !c || !c.host || c.host === 'mullvad-direct') continue
+      if (id === except || !c || !c.host || c.host === 'mullvad-direct' || c.host === 'direct') continue
       const ids = out.get(c.host) || []
       ids.push(id)
       out.set(c.host, ids)

@@ -473,3 +473,27 @@ test('adaptNotices trims, caps and keeps markup as text', () => {
   assert.deepEqual(adaptNotices(pageData([...blanks.slice(1), ['Last read.', 'SERVERS']])), ['Last read.'])
   assert.deepEqual(adaptNotices(pageData([...blanks, ['Too far.', 'SERVERS']])), [])
 })
+
+test('assignedElsewhere never reports Force direct, which any number of containers can be on', () => {
+  const base = { ip: '', port: 0, socksHost: '', city: '', country: '', cc: '' }
+  const containers = {
+    a: { ...base, provider: 'direct', host: 'direct' },
+    b: { ...base, provider: 'direct', host: 'direct' },
+    c: { ...base, provider: 'direct', host: '' },
+    d: { ...base, provider: 'custom', host: 'custom:abc', custom: true }
+  }
+  assert.deepEqual([...assignedElsewhere(containers)], [['custom:abc', ['d']]])
+  assert.deepEqual([...assignedElsewhere(containers, 'a')], [['custom:abc', ['d']]])
+})
+
+test('"used by" leaves out the word for Force direct by itself, whatever comes with it, and no host that only has it inside', () => {
+  const base = { ip: '', port: 0, socksHost: '', city: '', country: '', cc: '' }
+  /** @type {any} */
+  const containers = {
+    a: { ...base, host: 'direct' },
+    b: { ...base, provider: 'custom', host: 'custom:direct' },
+    c: { ...base, provider: 'mullvad', host: 'direct-wg-001' },
+    d: { ...base, provider: 'direct', host: 'custom:abc' }
+  }
+  assert.deepEqual([...assignedElsewhere(containers)], [['custom:direct', ['b']], ['direct-wg-001', ['c']], ['custom:abc', ['d']]])
+})

@@ -56,6 +56,8 @@
     REACHABLE: 'reachable',
     // open with nobody asked, by the user's own choice
     UNCHECKED: 'unchecked',
+    // no proxy at all, by the user's own choice
+    FORCED: 'forced-direct',
     OK: 'ok'
   }
 
@@ -261,6 +263,25 @@
     return state.containers[id]
   }
 
+  /** @param {ContainerConfig | undefined} c @returns {boolean} */
+  function isForced (c) {
+    return Boolean(c) && typeof c === 'object' && c.provider === 'direct' && c.ip === '' && c.port === 0 && c.host === ''
+  }
+
+  // asked by the router and the gate alike
+  /** @param {KillswitchState} state @param {string | undefined} id @returns {boolean} */
+  function forcedDirect (state, id) {
+    if (state.ready !== true || typeof id !== 'string' || !CONTAINER_LABEL.test(id)) return false
+    if (state.removed instanceof Set && state.removed.has(id)) return false
+    return Object.hasOwn(state.containers, id) && isForced(state.containers[id])
+  }
+
+  // an entry nothing can use counts, since it may have been an exit
+  /** @param {KillswitchState} state @returns {boolean} */
+  function hasExit (state) {
+    return Object.values(state.containers).some(c => !isForced(c))
+  }
+
   // The one health value that opens an exit, by who vouches for it. Any other
   // pairing blocks, so a verdict earned one way can't pass for another.
   /** @type {Record<string, Record<string, Health>>} */
@@ -357,6 +378,12 @@
     return lock ? { open: false, reason: lock } : exitState(c)
   }
 
+  // for the badge and the pages
+  /** @param {KillswitchState} state @param {string} id @returns {{ open: boolean, reason: string }} */
+  function gateOf (state, id) {
+    return forcedDirect(state, id) ? { open: true, reason: R.FORCED } : gateState(state, configOf(state, id))
+  }
+
   /**
    * @param {KillswitchState} state
    * @param {GateRequest} req
@@ -408,7 +435,7 @@
 
     //    The router sent this nowhere. Letting it on ends in a proxy error, or
     //    in a false takeover alarm if the container has checked out since.
-    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, c && !usableProxy(c) ? R.NO_PROXY : R.NOT_READY)
+    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, c && !usableProxy(c) && !forcedDirect(state, id) ? R.NO_PROXY : R.NOT_READY)
 
     // 2. Loopback, once the user has opted in. Sits above the speculative
     //    and unattributed rules on purpose: whoever issued this request, its
@@ -424,6 +451,15 @@
     //    cookieStoreId cannot be trusted. A preconnect never gets here, so the
     //    router uses refusesPreconnect; this is only a backstop.
     if (req.type === 'speculative' && state.strict) return v(BLOCK, R.SPECULATIVE)
+
+    //    Force direct. Only with no proxy on the request, and only if that was
+    //    the router's answer for it. One without a note is a load from cache, one
+    //    from before Bulkhead reloaded, or one reported before it had a route.
+    if (forcedDirect(state, id)) {
+      if (req.type === 'speculative') return v(BLOCK, R.SPECULATIVE)
+      if (req.routed === true || (req.unrouted === true && req.forced !== true)) return v(BLOCK, R.NOT_READY)
+      return req.proxyInfo == null ? v(ALLOW, R.FORCED) : v(BLOCK, R.REROUTED)
+    }
 
     // 4. A container we manage. Deliberately checked before the strict-mode
     //    branches, so relaxing strict can never re-open a container whose
@@ -463,6 +499,9 @@
       return v(BLOCK, R.REROUTED)
     }
 
+    //    Sent out for Force direct, and its container is off it since.
+    if (!neverProxied(req.url) && (req.forced === true || (req.maybeForced === true && (req.proxyInfo == null || req.proxyInfo.type === 'direct')))) return v(BLOCK, R.NOT_READY)
+
     // 5. No container identity at all. It cannot be proven that this did not
     //    originate in a managed container, so strict mode refuses it rather
     //    than let it take the default route.
@@ -476,15 +515,15 @@
   // For the router, since a preconnect never reaches the gate. Firefox makes
   // none on a proxy answer. A preconnect's label can't be trusted: tabs.update
   // and tabs.create give the caller's context, and the URL bar on a system page
-  // gives the default one. With nothing assigned or closed this stays out of
-  // the way.
+  // gives the default one. With no exit and nothing closed, only a container
+  // on Force direct is refused its own.
   /** @param {KillswitchState} state @param {{ type: string, tabId: number, cookieStoreId?: string }} req @returns {boolean} */
   function refusesPreconnect (state, req) {
     if (req.type !== 'speculative') return false
     if (!state.ready) return true
     if (req.cookieStoreId && configOf(state, req.cookieStoreId)) return true
     const closed = state.removed instanceof Set && state.removed.size > 0
-    if (Object.keys(state.containers).length === 0 && !closed) return false
+    if (!hasExit(state) && !closed) return false
     return state.strict || req.tabId >= 0
   }
 
@@ -503,9 +542,9 @@
   // as Tor, since one removed before settings were read may have been.
   /** @param {KillswitchState} state @returns {{ any: boolean, tor: boolean }} */
   function removedHold (state) {
-    const had = state.removedOn instanceof Map ? [...state.removedOn.values()] : []
+    const had = state.removedOn instanceof Map ? [...state.removedOn.values()].filter(on => on !== 'direct') : []
     // a blocked number's stored exit counts like one in force
-    if (state.heldExit) for (const c of state.heldExit.values()) had.push(c.provider === 'tor' ? 'tor' : 'exit')
+    if (state.heldExit) for (const c of state.heldExit.values()) if (!isForced(c)) had.push(c.provider === 'tor' ? 'tor' : 'exit')
     return { any: had.length > 0, tor: had.some(on => on !== 'exit') }
   }
 
@@ -522,13 +561,13 @@
     }
     if (left.tor) return true
     if (state.limitWebRTC === false) return false
-    return Object.keys(state.containers).length > 0 || left.any
+    return hasExit(state) || left.any
   }
 
   // while settings are unread too, since nothing can be told apart then
   /** @param {KillswitchState} state @returns {boolean} */
   function anyExit (state) {
-    return !state.ready || Object.keys(state.containers).length > 0 || removedHold(state).any
+    return !state.ready || hasExit(state) || removedHold(state).any
   }
 
   // a blocked number is all a restart leaves of a deleted container's exit
@@ -537,14 +576,15 @@
     return anyExit(state) || (state.removed instanceof Set && state.removed.size > 0)
   }
 
-  // Firefox's page loads for thumbnails, stopped while any container has an exit.
+  // Firefox's page loads for thumbnails, stopped while any container has an exit
+  // or the one they are labelled with is on Force direct.
   // At the router too, since not every load reaches the gate.
   const CONTAINER_LABEL = /^firefox-container-\d+$/
   /** @param {KillswitchState} state @param {{ type?: string, tabId?: number, cookieStoreId?: string, documentUrl?: string }} req @param {boolean} [hadTab] @returns {boolean} */
   function refusesThumbnail (state, req, hadTab) {
     if (req.type !== 'main_frame' || req.tabId !== -1 || hadTab === true) return false
     if (!unnamed(req.documentUrl)) return false
-    return typeof req.cookieStoreId === 'string' && CONTAINER_LABEL.test(req.cookieStoreId) && anyExitOrBlock(state)
+    return typeof req.cookieStoreId === 'string' && CONTAINER_LABEL.test(req.cookieStoreId) && (anyExitOrBlock(state) || forcedDirect(state, req.cookieStoreId))
   }
 
   // Link Preview fetches the linked page with no container and no tab on
@@ -621,7 +661,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, configOf, exitState, gateState, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, refusesPasskeyLookup, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
+  const api = { decide, configOf, forcedDirect, hasExit, exitState, gateState, gateOf, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, refusesPasskeyLookup, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

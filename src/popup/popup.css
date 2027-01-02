@@ -20,9 +20,19 @@ main {
 }
 
 footer {
+  position: relative;
   padding: 8px 14px;
   border-top: 1px solid var(--line);
 }
+
+#update {
+  display: flex;
+  margin: -3px 0 -3px -6px;
+  padding: 0 0 5px 5px;
+  color: var(--warn);
+}
+#update .glyph { width: 21px; height: 17px; }
+#update-note { position: absolute; inset: auto 14px calc(100% + 5px); border-color: var(--line-strong); }
 
 .container-row { min-height: 24px; }
 .swatch {

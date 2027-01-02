@@ -9,6 +9,8 @@
   const { DIRECT } = fmt
   const view = /** @type {HTMLElement} */ (document.getElementById('view'))
   const said = /** @type {HTMLElement} */ (document.getElementById('said'))
+  const update = /** @type {HTMLElement} */ (document.getElementById('update'))
+  const updateNote = /** @type {HTMLElement} */ (document.getElementById('update-note'))
 
   /** @type {Record<string, string>} */
   const NAME = { mullvad: 'Mullvad', tor: 'Tor', custom: 'Custom' }
@@ -131,6 +133,11 @@
       picker = null
     }
     if (st.damaged) Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false, noteAsk: false })
+    const words = fmt.updateWords(st.updateWaiting)
+    update.hidden = !words
+    update.ariaLabel = words
+    updateNote.textContent = words
+    if (!words) showNote({ over: false, kept: false })
     if (!picker) renderMain()
     else if (was && was.torEnabled !== st.torEnabled) picker.update()
     announce()
@@ -138,6 +145,22 @@
     if (soon) window.clearTimeout(soon)
     if (fmt.closingOf(own()) === 'closing') soon = window.setTimeout(() => refresh().catch(lost), 1000)
   }
+
+  const noteFor = { over: false, kept: false }
+  /** @param {{ over?: boolean, kept?: boolean }} now */
+  function showNote (now) {
+    Object.assign(noteFor, now)
+    updateNote.hidden = !(noteFor.over || noteFor.kept)
+  }
+  update.addEventListener('pointerenter', () => showNote({ over: true }))
+  update.addEventListener('pointerleave', () => showNote({ over: false }))
+  update.addEventListener('focus', () => showNote({ kept: true }))
+  update.addEventListener('blur', () => showNote({ kept: false }))
+  // a press does not focus a button on macOS
+  update.addEventListener('click', () => showNote({ kept: true }))
+  document.addEventListener('pointerdown', (e) => {
+    if (!update.contains(/** @type {Node} */ (e.target))) showNote({ kept: false })
+  })
 
   const who = () => gone && !here ? fmt.GONE.name : identity ? identity.name : contextLabel()
 

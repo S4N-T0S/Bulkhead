@@ -490,6 +490,7 @@ tr:last-child td { border-bottom: none; }
 .glyph-up { mask-image: url("../icons/arrow-up.svg"); }
 .glyph-out { mask-image: url("../icons/arrow-out.svg"); }
 .glyph-direct { mask-image: url("arrow-direct.svg"); }
+.glyph-update { mask-image: url("update.svg"); }
 @media (forced-colors: active) {
   /* a forced background would paint the whole box and hide the shape */
   .glyph { forced-color-adjust: none; background-color: CanvasText; }

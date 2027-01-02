@@ -483,6 +483,7 @@ declare var fmt: {
   OTHER_EXIT: string
   UNSAVED: string
   otherExit(shown: unknown, now: unknown): boolean
+  updateWords(version: string): string
   REMOVE: string
   NO_FALLBACK: string
   STRIPS: { doh: string, setup: string, webrtc: string }
@@ -816,6 +817,8 @@ interface StateSnapshot {
   torAboutFolded: boolean
   cookieNoteOff: boolean
   version: string
+  /** The version Firefox installs at its next start, as it gave it, '' for none */
+  updateWaiting: string
 }
 
 // What getState answers a page that is neither the popup nor Settings: the container of its own tab and no other

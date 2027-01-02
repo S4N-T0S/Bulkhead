@@ -10,6 +10,13 @@
 // statement, since a listener added after the first turn misses requests.
 if (isCopy()) throw new Error('bulkhead: not the background page')
 
+// with a listener here Firefox installs an update at the next restart, so
+// that containers keep their exit while Bulkhead updates
+browser.runtime.onUpdateAvailable.addListener(({ version }) => {
+  // Firefox says it once, and keeps this until it quits
+  browser.storage.session.set({ updateWaiting: version }).catch(e => log('[bulkhead] could not note the waiting update:', String(e)))
+})
+
 // getBackgroundPage() can name a frame of the old document after a reload in
 // place. A failed lookup stops nothing, since a throw here leaves no gate.
 /** @returns {boolean} */
@@ -4545,6 +4552,7 @@ const SETUP_PREFS = 3
 /** @param {unknown} [tabId] @param {boolean} [settings] */
 async function getState (tabId, settings = false) {
   const s = await browser.storage.local.get(['prefsAck', 'prefsAckCount', 'recents', 'favorites', 'customExits', 'torNoticeDone', 'torAboutFolded', 'cookieNoteOff'])
+  const { updateWaiting } = await browser.storage.session.get('updateWaiting').catch(() => ({ updateWaiting: '' }))
   // only these leave this page, never a site's name or a login
   /** @type {{ forSite: boolean, since?: number } | undefined} */
   let tab
@@ -4624,7 +4632,8 @@ async function getState (tabId, settings = false) {
     torNoticeDone: s.torNoticeDone === true,
     torAboutFolded: s.torAboutFolded === true,
     cookieNoteOff: s.cookieNoteOff === true,
-    version: VERSION
+    version: VERSION,
+    updateWaiting: typeof updateWaiting === 'string' && updateWaiting !== VERSION ? updateWaiting : ''
   }
 }
 

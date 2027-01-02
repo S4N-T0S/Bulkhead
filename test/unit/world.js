@@ -219,7 +219,7 @@ function world (storage = {}, windows = [], rig, clocked = false) {
       onCreated: ev('identityCreated'),
       onRemoved: ev('identityRemoved')
     },
-    runtime: { id: 'bulkhead@test', getManifest: () => ({ version: '0' }), getURL: (/** @type {string} */ p) => `${BASE}${p}`, onMessage: ev('message'), onInstalled: ev('installed'), onStartup: ev('startup'), openOptionsPage: async () => {
+    runtime: { id: 'bulkhead@test', getManifest: () => ({ version: '0' }), getURL: (/** @type {string} */ p) => `${BASE}${p}`, onMessage: ev('message'), onInstalled: ev('installed'), onStartup: ev('startup'), onUpdateAvailable: ev('updateAvailable'), openOptionsPage: async () => {
       w.opened++
     }, sendMessage: async (/** @type {unknown} */ msg) => {
       w.sent.push(msg)

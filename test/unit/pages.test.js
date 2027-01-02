@@ -1220,6 +1220,106 @@ test('what came with a server that was set is read out, after the word that the 
   }
 })
 
+const WAITS = 'Bulkhead 1.1.3 installs when you restart Firefox. Updating while Firefox runs would let containers connect without their exit for a moment.'
+/** @param {any} w */
+const updatePopup = async (w) => {
+  const page = open(w, POPUP, ['ui/parts.js'], { createProviderPicker: () => null })
+  const [control, note] = ['update', 'update-note'].map(id => Object.assign(page.$(id), { hidden: true }))
+  /** @type {Function} */
+  let tick = () => null
+  page.ctx.window.setInterval = (/** @type {Function} */ fn) => {
+    tick = fn
+    return 1
+  }
+  run(page.ctx, 'popup/popup.js')
+  await settle()
+  return {
+    control, note,
+    shows: () => [!control.hidden, !note.hidden],
+    on: (/** @type {string} */ type) => control.on[type]({ type, target: control }),
+    pressOn: (/** @type {any} */ target) => page.ctx.document.on.pointerdown({ target }),
+    view: page.$('view'),
+    tick: async () => {
+      tick()
+      await settle()
+    }
+  }
+}
+
+test('the popup shows its update control while an update waits for the next restart, and not without one', LIMIT, async () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'popup', 'popup.html'), 'utf8')
+  const footer = html.slice(html.indexOf('<footer'), html.indexOf('</footer>'))
+  assert.match(footer, /<button id="update" type="button" [^>]*hidden>/)
+  assert.match(footer, /<div id="update-note" [^>]*aria-hidden="true" hidden><\/div>/)
+  for (const storage of [{}, onTor('https://check.example/'), { containers: 'damaged' }]) {
+    const w = world(storage)
+    await w.advance(50)
+    const before = JSON.stringify(w.store)
+    assert.deepEqual((await updatePopup(w)).shows(), [false, false])
+    w.fire('updateAvailable', { version: '1.1.3' })
+    await settle()
+    const page = await updatePopup(w)
+    assert.deepEqual(page.shows(), [true, false])
+    assert.equal(page.control.ariaLabel, WAITS)
+    // its own text, so nothing in it was read as markup
+    assert.deepEqual([page.note.own, page.note.innerHTML], [WAITS, undefined])
+    for (const version of ['<b>1.1.3</b>', '1.1.3b1', '1.2.3.4.5', '1'.repeat(10), '']) {
+      w.fire('updateAvailable', { version })
+      await settle()
+      assert.deepEqual((await updatePopup(w)).shows(), [false, false], version)
+    }
+    assert.equal(JSON.stringify(w.store), before, 'nothing of it is stored with the settings')
+  }
+})
+
+test('the note of a waiting update opens under the pointer, with the focus and on a press, and closes after each', LIMIT, async () => {
+  const w = world()
+  await w.advance(50)
+  w.fire('updateAvailable', { version: '1.1.3' })
+  await settle()
+  const page = await updatePopup(w)
+  const open = () => page.shows()[1]
+  for (const [by, until] of [['pointerenter', 'pointerleave'], ['focus', 'blur']]) {
+    page.on(by)
+    assert.equal(open(), true, by)
+    await page.tick()
+    assert.equal(open(), true, `${by}, after a refresh`)
+    page.on(until)
+    assert.equal(open(), false, until)
+  }
+  // a press holds it after the pointer has left
+  page.on('pointerenter')
+  page.pressOn(page.control)
+  page.on('click')
+  page.on('pointerleave')
+  assert.equal(open(), true, 'click')
+  page.on('click')
+  page.pressOn(page.control)
+  assert.equal(open(), true, 'a second press')
+  page.pressOn(page.view)
+  assert.equal(open(), false, 'a press elsewhere')
+})
+
+test('an open popup follows the waiting update, and loses the control and its note when none waits', LIMIT, async () => {
+  const w = world()
+  await w.advance(50)
+  const page = await updatePopup(w)
+  assert.deepEqual(page.shows(), [false, false])
+  for (const by of ['pointerenter', 'focus', 'click']) {
+    w.fire('updateAvailable', { version: '1.1.3' })
+    await page.tick()
+    assert.deepEqual(page.shows(), [true, false], by)
+    page.on(by)
+    w.fire('updateAvailable', { version: '1.1.4' })
+    await page.tick()
+    assert.deepEqual(page.shows(), [true, true], by)
+    assert.deepEqual([page.control.ariaLabel, page.note.textContent], Array(2).fill(WAITS.replace('1.1.3', '1.1.4')))
+    w.session = {}
+    await page.tick()
+    assert.deepEqual([...page.shows(), page.note.textContent], [false, false, ''], by)
+  }
+})
+
 // a browser in which every window is private, always
 /** @param {Record<string, unknown>} store @param {boolean} [always] */
 const lasting = (store, always = true) => world(store, [], (b) => {

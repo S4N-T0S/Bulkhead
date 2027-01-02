@@ -11293,7 +11293,7 @@ test('through any order of presses, reports, faults, reloads and starts, Force d
 })
 
 // what a page may find in a snapshot, and nothing else
-const SNAPSHOT_KEYS = ['allowLocal', 'blockLog', 'circuits', 'closed', 'containers', 'cookieNoteOff', 'customExits', 'damaged', 'damagedSince', 'dohActive', 'favorites', 'heldDirect', 'hydrateError', 'locks', 'made', 'names', 'prefsAck', 'prefsAckOld', 'privateAllowed', 'ready', 'recents', 'recheckAll', 'relays', 'removed', 'renamed', 'rerouted', 'reroutedTabs', 'strict', 'tab', 'torAboutFolded', 'torEnabled', 'torNoticeDone', 'torPerSite', 'torPorts', 'unlisted', 'unsaved', 'version', 'was', 'wasReset', 'webrtcUnmet']
+const SNAPSHOT_KEYS = ['allowLocal', 'blockLog', 'circuits', 'closed', 'containers', 'cookieNoteOff', 'customExits', 'damaged', 'damagedSince', 'dohActive', 'favorites', 'heldDirect', 'hydrateError', 'locks', 'made', 'names', 'prefsAck', 'prefsAckOld', 'privateAllowed', 'ready', 'recents', 'recheckAll', 'relays', 'removed', 'renamed', 'rerouted', 'reroutedTabs', 'strict', 'tab', 'torAboutFolded', 'torEnabled', 'torNoticeDone', 'torPerSite', 'torPorts', 'unlisted', 'unsaved', 'updateWaiting', 'version', 'was', 'wasReset', 'webrtcUnmet']
 const PAGE_KEYS = ['containers', 'damaged', 'damagedSince', 'hydrateError', 'locks', 'ready', 'relays', 'removed', 'reroutedTabs', 'torPerSite', 'torPorts', 'tunnelSuspect', 'wasReset']
 const ON_DIRECT = { ...FORCED_CONFIG, host: 'direct', gate: { open: true, reason: 'forced-direct' } }
 /** @param {string} id @param {number} [tabId] */

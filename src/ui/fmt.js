@@ -121,6 +121,8 @@
   const REASON_LABEL = Object.assign(Object.create(null), {
     'proxy-down': 'Exit not answering',
     'proxy-unverified': 'Checking',
+    'closing': 'Switching',
+    'close-failed': 'Switching failed',
     'misrouted': 'Came out at the wrong exit',
     'rerouted': 'Another proxy took over',
     'check-taken': 'Another proxy took the check',
@@ -321,6 +323,75 @@
     }
   }
 
+  // for a row that was given its first exit
+  const CLOSING = {
+    pill: 'Blocked: switching',
+    failPill: 'Blocked: switching failed',
+    runs: {
+      short: 'Closing old connections. A tab opens and closes by itself.',
+      note: 'Closing connections opened here before an exit was set. A tab opens and closes by itself, and pages load again in about four seconds.'
+    },
+    /** @type {Record<string, { short: string, note: string, made?: { short: string, note: string } }>} */
+    fail: Object.assign(Object.create(null), {
+      'failed': {
+        short: 'Bulkhead could not finish closing old connections. Press Try again, restart Firefox or remove the exit.',
+        note: 'Bulkhead could not finish closing connections opened here before an exit was set. Press Try again. If this stays blocked, restart Firefox or remove the exit.',
+        made: {
+          short: 'Bulkhead could not finish closing old connections. Press Try again, or restart Firefox.',
+          note: 'Bulkhead could not finish closing connections opened here before an exit was set. Press Try again. If this stays blocked, restart Firefox.'
+        }
+      },
+      'closed': {
+        short: 'The tab was closed too early, by you or another extension. Press Try again, or restart Firefox.',
+        note: 'The tab Bulkhead opened was closed too early, by you or another extension. Press Try again and leave the tab open. If this stays blocked, restart Firefox.'
+      },
+      'isolation': {
+        short: 'First-party isolation was on in Firefox, so Bulkhead cannot finish switching. Restart Firefox, or remove the exit.',
+        note: 'First-party isolation was on in Firefox, so Bulkhead cannot make sure that old connections are closed. Restart Firefox, or remove the exit.',
+        made: {
+          short: 'First-party isolation was on in Firefox, so Bulkhead cannot finish switching. Restart Firefox.',
+          note: 'First-party isolation was on in Firefox, so Bulkhead cannot make sure that old connections are closed. Restart Firefox.'
+        }
+      },
+      'unread': {
+        short: 'Bulkhead could not find out whether first-party isolation is on in Firefox, so it cannot finish switching. Restart Firefox, or remove the exit.',
+        note: 'Bulkhead could not find out whether first-party isolation is on in Firefox, so it cannot finish switching. Restart Firefox, or remove the exit.',
+        made: {
+          short: 'Bulkhead could not find out whether first-party isolation is on in Firefox, so it cannot finish switching. Restart Firefox.',
+          note: 'Bulkhead could not find out whether first-party isolation is on in Firefox, so it cannot finish switching. Restart Firefox.'
+        }
+      },
+      'tabs-off': {
+        short: 'Container Tabs are off in Firefox, so Bulkhead cannot open its tab. Turn them on, then press Try again.',
+        note: 'Container Tabs are off in Firefox, so Bulkhead cannot open the tab that closes old connections. Turn them on, then press Try again.'
+      }
+    }),
+    other: 'If another extension also sets a proxy here, turn that off first.',
+    again: 'Try again opens a tab here once more, and it closes by itself.',
+    left: 'The exit was removed before Bulkhead finished switching. Open the page again to load it without an exit.'
+  }
+
+  // a number given out twice cannot go back to no exit
+  /** @param {ContainerView} c @param {boolean} [priv] the row is Private windows @param {boolean} [made] @returns {{ pill: string, short: string, note: string, retry: string }} */
+  function closingWords (c, priv, made) {
+    if (c.gate.reason === 'close-failed') {
+      const words = CLOSING.fail[c.closeWhy || ''] || CLOSING.fail.failed
+      const { short, note } = (made && words.made) || words
+      return { pill: CLOSING.failPill, short, note, retry: canRetry(c) ? 'Try again' : '' }
+    }
+    if (c.closeWhy !== 'window') return { pill: CLOSING.pill, ...CLOSING.runs, retry: '' }
+    const short = `Waiting for a ${priv ? 'private' : 'normal'} window. Open one and the rest happens by itself.`
+    return { pill: CLOSING.pill, short, note: `${short} Bulkhead needs it for the tab that closes old connections.`, retry: '' }
+  }
+
+  // stands beside "Try again"
+  /** @param {ContainerView} c @returns {string} */
+  function closingMore (c) {
+    if (closingOf(c) !== 'close-failed' || !canRetry(c)) return ''
+    const known = c.closeWhy !== 'failed' && Object.hasOwn(CLOSING.fail, c.closeWhy || '')
+    return `${known ? '' : `${CLOSING.other} `}${CLOSING.again}`
+  }
+
   /** @param {ContainerView} c @param {StatusContext} x @returns {TorPortView | undefined} */
   function looked (c, x) {
     return x.port && x.port.port === c.port ? x.port : undefined
@@ -387,6 +458,11 @@
     const who = service(c)
 
     switch (why) {
+      case 'closing':
+      case 'close-failed': {
+        const w = closingWords(c, x.priv, x.made)
+        return stopped(why, w.pill, '', w.short, { note: w.note, retry: w.retry, warn: why === 'closing' })
+      }
       case 'proxy-unverified':
         return stopped(why, 'Blocked: checking', last, detail || CHECKING, { note: CHECKING, raw, warn: true })
       case 'tor-checking':
@@ -538,6 +614,51 @@
   /** @param {ContainerConfig} c @returns {string} */
   function onWords (c) {
     return onDirect(c) ? DIRECT.name : c.provider === 'tor' ? 'Tor' : c.provider === 'custom' ? exitName(c) : 'Mullvad'
+  }
+
+  /** @param {string} who @param {ContainerView} c @param {string} short what its status says @returns {string} */
+  function closingSaid (who, c, short) {
+    if (closingOf(c) !== 'closing') return `${who}: still blocked. ${short}`
+    return `${who}: exit set${c.host ? `, ${exitName(c)}` : ''}. ${c.closeWhy ? `Blocked. ${short}` : 'Blocked for a few seconds while old connections are closed.'}`
+  }
+
+  // a step that runs ends by itself, and after these two another try ends the same way
+  /** @param {ContainerView} c @returns {boolean} */
+  function canRetry (c) {
+    return closingOf(c) !== 'closing' && !(closingOf(c) === 'close-failed' && ['isolation', 'unread'].includes(c.closeWhy || ''))
+  }
+
+  // Whether an exit chosen now makes Bulkhead open its tab. The background
+  // judges again and refuses with the code "tell" what this page got wrong.
+  /** @param {{ provider?: unknown, host?: unknown, gate?: { open?: unknown, reason?: unknown } } | undefined} c @param {boolean} [always] every window is always private, so no tab is opened @returns {boolean} */
+  function tellsFirst (c, always) {
+    if (always) return false
+    return !c || !c.host || c.host === 'direct' || closingOf(c) === 'close-failed'
+  }
+
+  /** @param {{ gate?: { open?: unknown, reason?: unknown } } | undefined} c @returns {'closing' | 'close-failed' | ''} */
+  function closingOf (c) {
+    const why = c && c.gate && c.gate.open !== true ? c.gate.reason : ''
+    return why === 'closing' || why === 'close-failed' ? why : ''
+  }
+
+  // Settings can give private windows an exit while none is open
+  /** @param {string} id @param {string} name @param {string} target @param {boolean} inSettings @returns {{ group: string, lead: string, text: string, go: string, stay: string }} */
+  function closeWords (id, name, target, inSettings) {
+    const [lead, whose, blocked] = id === 'firefox-private'
+      ? [inSettings
+          ? 'Bulkhead will open a private tab and close it again, now or when you next open a private window. Private windows then load nothing for about four seconds.'
+          : 'Bulkhead will open a private tab and close it again, and private windows load nothing for about four seconds.', 'they opened before they had an exit', 'they stay']
+      : id.startsWith('firefox-container-')
+        ? ['Bulkhead will open a tab in this container and close it again, and the container loads nothing for about four seconds.', 'the container opened before it had an exit', 'it stays']
+        : ['Bulkhead will open a tab outside containers and close it again, and nothing loads there for about four seconds.', 'opened there before an exit was set', 'tabs there stay']
+    return {
+      group: `Before ${name} uses ${target}`,
+      lead,
+      text: `This closes connections ${whose}. If that fails, ${blocked} blocked until you try again, remove the exit or restart Firefox. A page or download that is still loading finishes without the exit.`,
+      go: `Use ${target}`,
+      stay: 'Cancel'
+    }
   }
 
   const REMOVE = 'Remove exit'
@@ -727,6 +848,8 @@
     { pill: 'Sent to Tor', look: 'neutral tor', tor: true, text: 'Traffic is sent to the port where something answers like Tor. That Tor is checked on this computer only, so nothing outside it is asked. "Sent to port" and a number means Bulkhead has not asked that port, or could not.' },
     { pill: 'On Tor', look: 'neutral tor seen', tor: true, text: 'The check you chose for that Tor has passed. Until it does, the container reads "Blocked: checking". Tor picks the exit and changes it by itself.' },
     { pill: 'Blocked', look: 'down', text: 'Bulkhead sends nothing from this container. The words after it say why.' },
+    { pill: CLOSING.pill, look: 'unknown', text: 'The container had no exit and was just given one. Bulkhead opens a tab in it and closes it again, to close connections the container opened before.' },
+    { pill: CLOSING.failPill, look: 'down', text: 'Bulkhead could not finish that, so the container stays blocked. The line under it says what to do.' },
     { pill: 'Not protected', look: 'off', text: `No exit is set. Traffic uses ${ORDINARY}.` },
     { pill: DIRECT.pill, look: 'direct', text: 'Force direct is on. Traffic skips any proxy set in Firefox or by another extension and uses your ordinary connection.' }
   ]
@@ -924,7 +1047,7 @@
   }
 
   // reasons that clear by themselves, so a page opened on one loads when it does
-  const WAITING = new Set(['not-ready', 'assignments-damaged', 'proxy-unverified', 'check-taken', 'tor-checking', 'tor-webrtc', 'tor-prefetch'])
+  const WAITING = new Set(['not-ready', 'assignments-damaged', 'closing', 'close-failed', 'proxy-unverified', 'check-taken', 'tor-checking', 'tor-webrtc', 'tor-prefetch'])
 
   // What a blocked page does with a fresh snapshot. A page opened while the
   // gate was only waiting -- on its settings, or on a check -- follows the
@@ -976,8 +1099,9 @@
     if (open) return { next: waiting ? 'go' : 'back', show: '' }
     // A takeover page whose exit has since failed says so, rather than going
     // on calling the server fine. So does any page once another proxy holds
-    // the checks: its own advice no longer fits.
-    if (!waiting && reason !== 'rerouted' && shown !== 'rerouted' && why !== 'check-taken') return { next: 'wait', show: '' }
+    // the checks, or its row is given a first exit: its own advice no longer
+    // fits.
+    if (!waiting && reason !== 'rerouted' && shown !== 'rerouted' && !['check-taken', 'closing', 'close-failed'].includes(why)) return { next: 'wait', show: '' }
     return { next: 'wait', show: why }
   }
 
@@ -1161,6 +1285,7 @@
     if (st.look === 'direct') return DIRECT.saidOn(who)
     if (!c) return `${who}: not protected. No exit is set.`
     if (st.reason === 'rerouted') return `${who}: blocked, another proxy tried to take this tab's traffic.`
+    if (closingOf(c)) return closingSaid(who, c, st.short)
     if (st.reason) return `${who}. ${st.pill}. ${NO_FALLBACK}`
     if (c.provider !== 'tor') return `${who}: ${st.pill.toLowerCase().replace(':', ',')}, ${exitName(c)}.`
     return `${who}: ${st.pill[0].toLowerCase()}${st.pill.slice(1)}${st.pill.includes('port') ? '' : `, port ${c.port}`}.`
@@ -1210,6 +1335,8 @@
   /** @type {Record<string, string>} */
   const EXPLAIN = Object.assign(Object.create(null), {
     'proxy-unverified': 'Nothing to do. The page loads by itself once the check on this container\'s exit passes, usually within a second or two. This is normal right after Firefox starts or Mullvad reconnects.',
+    'closing': 'Nothing to do. The page loads by itself in a few seconds. Bulkhead is closing connections opened here before an exit was set.',
+    'close-failed': CLOSING.fail.failed.note,
     'proxy-down': 'Check that this container\'s exit is running, then press Re-check and retry. For a Mullvad server, check the Mullvad app is connected. Mullvad servers also go quiet for a few seconds on every reconnect, so this often clears by itself.',
     'misrouted': 'Press Re-check and retry. If it keeps happening, choose a different exit in Settings. The last check came out somewhere other than this container\'s exit.',
     'rerouted': 'Turn off the other proxy for this container, then press Try again. Another proxy, most likely another extension, took this request off this container\'s exit, so Bulkhead stopped it. The exit is fine. To use the other proxy here instead, remove this container\'s exit in Bulkhead.',
@@ -1240,8 +1367,8 @@
     'no-exit-since-reset': 'Open the page again. This request had no container, so there is no exit to choose for it.'
   }
   // a page opened on one of these loads by itself, so its box is no alarm
-  const AMBER = new Set(['proxy-unverified', 'tor-checking', 'no-exit-since-reset'])
-  const TRY_AGAIN = new Set(['rerouted', 'tor-not-exit', 'pages-failing'])
+  const AMBER = new Set(['closing', 'proxy-unverified', 'tor-checking', 'no-exit-since-reset'])
+  const TRY_AGAIN = new Set(['rerouted', 'close-failed', 'tor-not-exit', 'pages-failing'])
 
   // the reason is whatever the page's address says, so a detail is taken from
   // the container only where it is on that kind of exit now
@@ -1282,7 +1409,7 @@
   /**
    * @param {string} reason
    * @param {ContainerView | undefined} c
-   * @param {{ container: boolean, port?: TorPortView, via?: string, target?: boolean, heldDirect?: boolean }} x
+   * @param {{ container: boolean, port?: TorPortView, via?: string, target?: boolean, priv?: boolean, made?: boolean, heldDirect?: boolean, unset?: boolean }} x
    * @returns {{ label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }}
    */
   function blockedWords (reason, c, x) {
@@ -1290,9 +1417,13 @@
     const damaged = reason === 'assignments-damaged'
     const gone = reason === 'container-gone'
     const freed = reason === 'container-freed' || reason === 'container-direct'
-    const retry = reset || damaged || gone || freed || reason === 'container-held' ? '' : TRY_AGAIN.has(reason) ? 'Try again' : 'Re-check and retry'
-    const own = exitAdvice(reason, c, x.port)
+    const step = c && c.gate && c.gate.reason === reason && (reason === 'close-failed' || c.closeWhy === 'window') ? closingWords(c, x.priv, x.made) : undefined
+    const left = x.unset === true && (reason === 'closing' || reason === 'close-failed')
+    const stuck = left || (reason === 'close-failed' && step !== undefined && !step.retry)
+    const retry = reset || damaged || gone || freed || stuck || reason === 'container-held' ? '' : TRY_AGAIN.has(reason) ? 'Try again' : 'Re-check and retry'
+    const own = left ? CLOSING.left : step ? step.note : exitAdvice(reason, c, x.port)
     let advice = own === undefined ? EXPLAIN[reason] || UNRECORDED : own || `Press ${retry}.`
+    if (reason === 'close-failed' && retry) advice += ` ${(c && closingMore(c)) || CLOSING.again}`
     if (reason === 'rerouted' && onDirect(c)) advice = DIRECT_REROUTED
     if (reason === 'container-held' && x.heldDirect) advice = HELD_DIRECT
     if (reset) advice = x.container ? AFTER_RESET : AFTER_RESET_BARE
@@ -1430,7 +1561,7 @@
     return Object.fromEntries([...assigned].map(([host, ids]) => [host, ids.map(id => names[id] || 'another container')]))
   }
 
-  const api = { DIRECT, noExitName, directAllowWords, onDirect, briefly, mayDirect, wordFor, asksDirect, mayPress, plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
+  const api = { DIRECT, CLOSING, closeWords, tellsFirst, closingOf, closingWords, closingSaid, closingMore, canRetry, noExitName, directAllowWords, onDirect, briefly, mayDirect, wordFor, asksDirect, mayPress, plain, shown, likeBuiltin, knownReason, refusal, failed, REMOVE, NO_FALLBACK, STRIPS, GONE, HELD, FULL, UNSAID, LISTED, CHANGED, MADE, OTHER_EXIT, UNSAVED, allowWords, rowOffers, heldWords, storedWords, tableRows, frontClock, pressHeld, bounced, BOUNCE_MS, STARTING, MOVED, HTTPS_ONLY, MULLVAD_CHECK, DAMAGE, damageKind, damageFailed, damageDetails, damagePopup, noExitWords, providerRows, liveLine, cardHead, cardCheck, torLabel, blockedWords, blockedExit, stillBlocked, ORDINARY, STOP_TIP, MUTE, MULLVAD_FIXED, ALL_MULLVAD_DOWN, LEGEND, timeAgo, status, stopWords, cookieWords, nowWords, onWords, checksCell, checkWords, circuitWords, circuitsAsked, mullvadAllDown, lockWords, explainDetail, rawDetail, reasonLabel, rerouteText, REROUTED_PILL, webrtcState, prefetchState, flagSrc, relayTags, exitName, torName, service, atStart, sharedNote, sharedLines, tunnelSuspect, tunnelHint, blockedNext, nameList, usedBy, goneName, inUseWords, checkedNow, otherExit }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

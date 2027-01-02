@@ -8783,6 +8783,1653 @@ test('the router keeps to Force direct for a page load whose tab has moved by th
   assert.deepEqual(both(w, w.request({ cookieStoreId: SIX, type: 'main_frame', tabId: -1 })), ['nowhere', 'nowhere'])
 })
 
+const fs = require('node:fs')
+const path = require('node:path')
+const NO_BOX = 'firefox-default'
+const PRIVATE = 'firefox-private'
+const SETTLES = 3500
+const TRIES = 5000
+const TELL_FIRST = 'tell'
+
+// Tabs as Firefox has them: a load is asked about at the router and a moment
+// later at the gate, and a reload takes the place of one still on its way.
+// `lines` are connections by label, for a forced reload to close.
+/** @param {Record<string, unknown>} [storage] @param {{ windows?: any[], create?: number, load?: number, rig?: (b: any) => void }} [o] */
+const onClock = async (storage = {}, o = {}) => {
+  const w = world({ customExits: [EXIT, SPARE], ...storage }, [], o.rig, true)
+  Object.assign(w, { createTakes: o.create ?? 3, loadTakes: o.load ?? 2, open: o.windows || [{ id: 1, type: 'normal', incognito: false, focused: true }], made: 0, lines: [], loads: [], calls: [], running: new Map(), writes: [], isolation: async () => ({ value: false }) })
+  const b = w.ctx.browser
+  const timer = w.ctx.setTimeout
+  let last = 0
+  w.ctx.setTimeout = (/** @type {Function} */ fn, ms = 0) => {
+    const id = ++last
+    // other things wait as long as a try does
+    if (/settled|closeFailed/.test(String(fn))) w.running.set(id, ms)
+    else w.running.set(id, 0)
+    timer(() => {
+      if (w.running.delete(id)) fn()
+    }, ms)
+    return id
+  }
+  w.ctx.clearTimeout = (/** @type {number} */ id) => w.running.delete(id)
+  const wait = (/** @type {number} */ ms) => new Promise(resolve => timer(resolve, ms))
+  const find = (/** @type {number} */ id) => w.helpers.find((/** @type {any} */ h) => h.id === id && !h.gone)
+  const load = async (/** @type {any} */ tab, /** @type {string} */ kind) => {
+    const turn = tab.turn = (tab.turn || 0) + 1
+    const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: tab.cookieStoreId })
+    const via = w.via(await w.routed(d))
+    await wait(w.loadTakes)
+    if (tab.turn !== turn) return
+    w.loads.push(`${kind} ${w.now - w.t0}`)
+    if (kind === 'forced' && via && via.host === 'bulkhead.invalid') {
+      for (const c of w.lines) if (c.label === tab.cookieStoreId && !c.closed && w.now >= (c.up || 0)) c.closed = w.now
+    }
+    assert.deepEqual(w.gate({ ...d, proxyInfo: via }), { cancel: true })
+  }
+  b.windows.getAll = async () => w.open.map((/** @type {any} */ x) => ({ ...x }))
+  b.privacy.websites.firstPartyIsolate.get = () => w.isolation()
+  b.tabs.create = async (/** @type {any} */ o) => {
+    w.calls.push(`create ${w.now - w.t0}`)
+    if (w.refuses) throw new Error(w.refuses)
+    const tab = { ...o, id: 9000 + w.made++, gone: false }
+    await wait(w.createTakes)
+    w.helpers.push(tab)
+    load(tab, 'first')
+    return { id: tab.id }
+  }
+  b.tabs.reload = async (/** @type {number} */ id, /** @type {any} */ how) => {
+    w.calls.push(`reload ${id} ${how && how.bypassCache === true ? 'forced' : 'plain'} ${w.now - w.t0}`)
+    const tab = find(id)
+    if (!tab) throw new Error(`Invalid tab ID: ${id}`)
+    if (!w.mute) load(tab, how && how.bypassCache === true ? 'forced' : 'plain')
+  }
+  b.tabs.remove = async (/** @type {number} */ id) => {
+    w.calls.push(`remove ${id}`)
+    const tab = find(id)
+    if (!tab) throw new Error(`Invalid tab ID: ${id}`)
+    tab.gone = true
+    tab.turn++
+  }
+  const { set, remove } = b.storage.local
+  b.storage.local.set = async (/** @type {any} */ x) => {
+    if (w.failWrites) throw new Error('storage took nothing')
+    w.writes.push(Object.keys(x))
+    return set(x)
+  }
+  b.storage.local.remove = async (/** @type {string} */ k) => {
+    if (w.failWrites) throw new Error('storage took nothing')
+    w.writes.push([`- ${k}`])
+    return remove(k)
+  }
+  w.t0 = w.now
+  await w.advance(50)
+  w.t0 = w.now
+  return w
+}
+
+/** @param {any} w @param {string} [id] @returns {string} the step of a row, its cause and nothing else */
+const stepOf = (w, id = ID) => w.eval(`(() => { const s = state.toClose.get('${id}'); return s ? s.why ? s.word + ' ' + s.why : s.word : 'none' })()`)
+// where a request goes, and whether the gate lets it
+/** @param {any} w @param {Record<string, unknown>} [over] @returns {string} */
+const goes = (w, over = {}) => {
+  const d = w.request({ type: 'xmlhttprequest', ...over })
+  const a = w.route(d)
+  const out = w.gate({ ...d, proxyInfo: w.via(a) })
+  w.eval('blockLog').splice(0)
+  return `${says(a)}${out.cancel ? ' blocked' : ''}`
+}
+const HELD_SHUT = 'nowhere blocked'
+const firstExit = (over = {}) => ({ cmd: 'assign', cookieStoreId: ID, host: `custom:${EXIT.id}`, told: true, ...over })
+const helpersLeft = (/** @type {any} */ w) => w.helpers.filter((/** @type {any} */ h) => !h.gone).length
+// the two waits of a step, which nothing may leave running once it is over
+const waitsLeft = (/** @type {any} */ w) => [...w.running.values()].filter(ms => ms > 0).length
+const asPage = async (/** @type {any} */ w, id = ID) => {
+  const c = (await w.message({ cmd: 'getState' }, SETTINGS)).containers[id]
+  return c && [c.gate.open, c.gate.reason, c.closeWhy]
+}
+const opened = async (/** @type {any} */ w, id = ID, where = EXIT.host) => {
+  assert.deepStrictEqual([stepOf(w, id), goes(w, { cookieStoreId: id }), helpersLeft(w), waitsLeft(w), 'toClose' in w.store], ['none', where, 0, 0, false])
+}
+const shutFor = (/** @type {any} */ w, /** @type {string} */ why, id = ID) => {
+  assert.deepStrictEqual([stepOf(w, id), goes(w, { cookieStoreId: id }), goes(w, { cookieStoreId: id, type: 'main_frame' })], [why, HELD_SHUT, HELD_SHUT])
+}
+
+// every state a row can be in with no exit in force
+/** @type {Record<string, [string, () => Record<string, unknown>]>} */
+const WITHOUT = {
+  'no entry': [ID, () => ({})],
+  'an entry beside it': [ID, () => ({ containers: { [OTHER]: ON_EXIT } })],
+  'allowed without an exit': [ID, () => ({ containers: { [ID]: MARK }, nameSalt: SALT, kept: { [ID]: by({ ask: [], now: ID, bare: 'yes', was: [] }) } })],
+  'on Force direct': [ID, () => ({ containers: { [ID]: FORCED }, nameSalt: SALT, kept: { [ID]: chose('only', ID) } })],
+  'a blocked number': [ID, () => ({ containers: { [ID]: MARK } })],
+  'a blocked number with its exit stored': [ID, () => ({ containers: { [ID]: ON_SPARE }, nameSalt: SALT, kept: { [ID]: by({ ask: [], now: 'Old', was: [] }) } })],
+  'an entry nothing can route': [ID, () => ({ containers: { [ID]: { provider: 'ivpn', ip: '10.0.0.1', port: 1080, host: 'x' } } })],
+  'No container': [NO_BOX, () => ({})],
+  'Private windows': [PRIVATE, () => ({})]
+}
+const EITHER = [`custom:${EXIT.id}`, 'tor:tor']
+const ALL_WINDOWS = () => [{ id: 1, type: 'normal', incognito: false, focused: true }, { id: 5, type: 'normal', incognito: true, focused: false }]
+
+test('a row without an exit that gets one stays blocked until the closing step is done, from every state and through both presses', LIMIT, async () => {
+  for (const [name, [id, store]] of Object.entries(WITHOUT)) {
+    for (const host of EITHER) {
+      const w = await onClock(store(), { windows: ALL_WINDOWS() })
+      const what = `${name}, ${host}`
+      assert.deepEqual({ ...await w.message(firstExit({ cookieStoreId: id, host })) }, { ok: true }, what)
+      assert.equal(stepOf(w, id), 'closing', what)
+      assert.deepStrictEqual(w.store.toClose, [id], what)
+      for (const [ms, tabs] of [[0, 0], [100, 1], [SETTLES - 102, 1]]) {
+        await w.advance(ms)
+        assert.equal(goes(w, { cookieStoreId: id }), HELD_SHUT, `${what} at ${w.now - w.t0}`)
+        assert.equal(helpersLeft(w), tabs, `${what} at ${w.now - w.t0}`)
+      }
+      await w.advance(10)
+      await opened(w, id, host === 'tor:tor' ? '127.0.0.1' : EXIT.host)
+      const [tab] = w.helpers
+      assert.deepEqual([w.helpers.length, tab.cookieStoreId, tab.windowId, tab.active, tab.index > 9999], [1, id, id === PRIVATE ? 5 : 1, false, true], what)
+      assert.deepEqual(w.calls.map((/** @type {string} */ c) => c.replace(/ \d+$/, '')), ['create', 'reload 9000 forced', 'reload 9000 forced', 'remove'], what)
+    }
+  }
+})
+
+test('from one exit to another there is no closing step, no tab and no mark to give, in any health', LIMIT, async () => {
+  for (const id of [ID, NO_BOX, PRIVATE]) {
+    for (const check of ['off', 'reach', 'ipify']) {
+      for (const health of ['up', 'reachable', 'unchecked', 'unknown', 'down', 'misrouted', 'taken', 'checkfail', 'pagesfail']) {
+        const w = await onClock({ containers: { [id]: ON_EXIT }, customExits: [{ ...EXIT, check }, SPARE] })
+        w.eval(`state.containers['${id}'].health = '${health}'`)
+        assert.deepEqual({ ...await w.message(firstExit({ cookieStoreId: id, host: `custom:${SPARE.id}`, told: undefined })) }, { ok: true })
+        assert.deepEqual([stepOf(w, id), goes(w, { cookieStoreId: id }), w.calls, 'toClose' in w.store], ['none', SPARE.host, [], false], `${id} ${check} ${health}`)
+      }
+    }
+  }
+})
+
+test('before the first read the stored entry says whether a row has an exit', LIMIT, async () => {
+  for (const [entry, steps] of /** @type {[any, boolean][]} */ ([[ON_SPARE, false], [undefined, true], [{ provider: 'ivpn' }, true]])) {
+    const w = await onClock({ containers: entry ? { [ID]: entry } : {} }, { rig: (b) => {
+      const { get } = b.storage.local
+      let first = true
+      b.storage.local.get = async (/** @type {any} */ k) => {
+        if (first && Array.isArray(k) && k.includes('hardening')) {
+          first = false
+          throw new Error('storage did not answer')
+        }
+        return get(k)
+      }
+    } })
+    assert.equal(w.eval('listTaken'), false)
+    if (steps) {
+      const out = await w.message(firstExit({ told: undefined }))
+      assert.deepEqual([out.code, w.writes], [TELL_FIRST, []])
+    }
+    const said = w.message(firstExit(steps ? {} : { told: undefined }))
+    await w.advance(20)
+    assert.equal((await said).ok, true)
+    assert.deepStrictEqual([stepOf(w), w.store.toClose], steps ? ['closing', [ID]] : ['none', undefined])
+    await w.advance(5000)
+    await opened(w)
+  }
+})
+
+test('a press that opens a tab says the user was told, or it changes nothing', LIMIT, async () => {
+  for (const [name, [id, store]] of Object.entries(WITHOUT)) {
+    for (const host of [...EITHER, 'tor:gone']) {
+      for (const mark of [undefined, false, null, 1, 'true', {}]) {
+        const w = await onClock(store(), { windows: ALL_WINDOWS() })
+        const before = JSON.stringify([w.store, w.webrtc, w.prediction, await w.message({ cmd: 'getState' }, SETTINGS)])
+        const was = goes(w, { cookieStoreId: id })
+        const out = await w.message(firstExit({ cookieStoreId: id, host, told: mark }))
+        assert.deepEqual([out.ok, out.code], [false, TELL_FIRST], `${name} ${host} ${mark}`)
+        await w.advance(10)
+        assert.equal(JSON.stringify([w.store, w.webrtc, w.prediction, await w.message({ cmd: 'getState' }, SETTINGS)]), before, name)
+        assert.deepEqual([w.writes, w.calls, stepOf(w, id), goes(w, { cookieStoreId: id })], [[], [], 'none', was], name)
+      }
+    }
+  }
+})
+
+test('a call from inside that forgets to say so is refused too', LIMIT, async () => {
+  const w = await onClock()
+  for (const host of EITHER) assert.equal((await w.eval(`assign('${ID}', '${host}')`)).code, TELL_FIRST)
+  assert.deepEqual([w.writes, w.calls], [[], []])
+  assert.equal((await w.eval(`assign('${ID}', '${EITHER[0]}', undefined, true)`)).ok, true)
+  assert.equal(stepOf(w), 'closing')
+})
+
+test('damaged settings, an early press and a container that is gone are told ahead of the mark', LIMIT, async () => {
+  const damaged = await onClock({ containers: 'junk' })
+  assert.equal((await damaged.message(firstExit({ told: undefined }))).code, 'damaged')
+  const early = await onClock({ containers: { [ID]: MARK }, nameSalt: SALT, kept: { [ID]: by({ ask: [], now: ID, bare: 'yes', was: [] }) } }, { rig: (b) => {
+    const { get } = b.storage.local
+    b.storage.local.get = async (/** @type {any} */ k) => {
+      if (Array.isArray(k) && k.includes('hardening')) throw new Error('storage did not answer')
+      return get(k)
+    }
+  } })
+  assert.equal((await early.message(firstExit({ told: undefined }))).code, 'starting')
+  const w = await onClock()
+  assert.equal((await w.message(firstExit({ cookieStoreId: 'firefox-container-77', told: undefined }))).code, 'gone')
+})
+
+test('while a step runs another exit needs no mark and does not open the row, and after a failed one it does', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(1000)
+  assert.deepEqual({ ...await w.message(firstExit({ host: `custom:${SPARE.id}`, told: undefined })) }, { ok: true })
+  assert.deepEqual([stepOf(w), goes(w), w.helpers.length], ['closing', HELD_SHUT, 1])
+  await w.advance(2600)
+  await opened(w, ID, SPARE.host)
+  assert.equal(w.helpers.length, 1)
+
+  const x = await onClock()
+  await x.message(firstExit())
+  await x.advance(100)
+  await x.ctx.browser.tabs.remove(9000)
+  await x.advance(4000)
+  shutFor(x, 'close-failed closed')
+  const other = { host: `custom:${SPARE.id}` }
+  assert.equal((await x.message(firstExit({ ...other, told: undefined }))).code, TELL_FIRST)
+  shutFor(x, 'close-failed closed')
+  assert.equal((await x.message(firstExit(other))).ok, true)
+  assert.equal(stepOf(x), 'closing')
+  await x.advance(20)
+  await opened(x, ID, SPARE.host)
+})
+
+test('at each turn of a first exit the row goes nowhere from the write on, and the list is in the same write as the exit', LIMIT, async () => {
+  for (const [name, [id, store]] of Object.entries(WITHOUT)) {
+    for (const host of EITHER) {
+      const w = await onClock(store(), { windows: ALL_WINDOWS() })
+      const was = goes(w, { cookieStoreId: id })
+      let stored = false
+      const { set } = w.ctx.browser.storage.local
+      w.ctx.browser.storage.local.set = async (/** @type {any} */ x) => {
+        if (x.containers && !stored) {
+          assert.deepStrictEqual([...x.toClose], [id], name)
+          await set(x)
+          stored = true
+          return
+        }
+        await set(x)
+      }
+      let answered = false
+      w.message(firstExit({ cookieStoreId: id, host })).then(() => {
+        answered = true
+      })
+      let after = 0
+      for (let i = 0; i < 4000 && !answered; i++) {
+        await null
+        const now = goes(w, { cookieStoreId: id })
+        const label = goes(w, { cookieStoreId: id, type: 'speculative' })
+        // one turn is Firefox's own, between storage's word and Bulkhead's
+        if (stored) after++
+        if (after > 3) assert.deepEqual([now, label], [HELD_SHUT, HELD_SHUT], `${name} ${host} turn ${i}`)
+        else assert.ok(now === was || now === HELD_SHUT, `${name} ${now}`)
+        if (i % 50 === 49) await new Promise(resolve => setImmediate(resolve))
+      }
+      assert.ok(answered && after > 3, `${name} ${host}`)
+      await w.advance(SETTLES - 50)
+      assert.equal(goes(w, { cookieStoreId: id }), HELD_SHUT)
+    }
+  }
+})
+
+test('the hold puts nothing in the list of exits, and the listener last in line moves at the read of a first exit', LIMIT, async () => {
+  const w = await onClock()
+  const tries = () => w.logs.filter((/** @type {string} */ l) => l.includes('tail frame failed')).length
+  const before = tries()
+  const { get } = w.ctx.browser.storage.local
+  let go = () => {}
+  const hangs = new Promise((resolve) => {
+    go = () => resolve(undefined)
+  })
+  w.ctx.browser.storage.local.get = async (/** @type {any} */ k) => {
+    if (Array.isArray(k) && k.includes('hardening')) await hangs
+    return get(k)
+  }
+  const said = w.message(firstExit())
+  await w.advance(SETTLES + 100)
+  assert.deepEqual([w.eval('Object.keys(state.containers).length'), tries(), stepOf(w)], [0, before, 'closing'])
+  // seen at the gate and gone, with the exit still unread
+  assert.equal(helpersLeft(w), 0)
+  assert.equal(goes(w), HELD_SHUT)
+  for (const cookieStoreId of [OTHER, NO_BOX]) for (const type of ['image', 'speculative']) assert.equal(goes(w, { cookieStoreId, type }), type === 'image' ? 'direct' : 'direct blocked')
+  assert.equal((await w.message({ cmd: 'probe', cookieStoreId: ID })).ok, true)
+  await w.advance(9000)
+  assert.deepEqual([w.helpers.length, stepOf(w), goes(w)], [1, 'closing', HELD_SHUT])
+  go()
+  const seen = new Set()
+  for (let i = 0; i < 1000; i++) {
+    await null
+    seen.add(`${w.eval(`'${ID}' in state.containers`)} ${stepOf(w)}`)
+    if (i % 50 === 49) await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.deepEqual([...seen], ['false closing', 'true none'])
+  assert.equal((await said).ok, true)
+  assert.equal(tries(), before + 1)
+  await opened(w)
+})
+
+test('a row whose exit could not be read, or whose settings were found damaged, is released all the same', LIMIT, async () => {
+  for (const how of ['fails', 'damaged']) {
+    for (const late of [false, true]) {
+      const w = await onClock({ containers: { [OTHER]: ON_EXIT } })
+      const { get } = w.ctx.browser.storage.local
+      let bad = true
+      w.ctx.browser.storage.local.get = async (/** @type {any} */ k) => {
+        if (!bad || !Array.isArray(k) || !k.includes('hardening')) return get(k)
+        if (late) await new Promise(resolve => w.ctx.setTimeout(resolve, SETTLES + 200))
+        if (how === 'fails') throw new Error('storage did not answer')
+        return { ...await get(k), containers: 'junk' }
+      }
+      const said = w.message(firstExit())
+      await w.advance(late ? SETTLES + 100 : 50)
+      shutFor(w, 'closing')
+      // the change of storage starts a read of its own ahead of the press's
+      await w.advance(2 * SETTLES + 2000)
+      assert.deepEqual([(await said).ok, stepOf(w), helpersLeft(w), goes(w, { cookieStoreId: OTHER })], [how === 'fails', 'none', 0, EXIT.host], `${how} ${late}`)
+      assert.equal(goes(w), how === 'fails' ? HELD_SHUT : 'direct', `${how} ${late}`)
+      bad = false
+      await w.set({ containers: { [ID]: ON_EXIT, [OTHER]: ON_EXIT } })
+      if (how === 'fails') {
+        await w.advance(60_000)
+        await opened(w)
+      }
+    }
+  }
+})
+
+test('the two forced reloads come at once and when the wait is over, whatever the opening of the tab takes', LIMIT, async () => {
+  for (const [create, calls] of /** @type {[number, string[]][]} */ ([
+    [3, ['create 0', 'reload 9000 forced 3', 'reload 9000 forced 3500']],
+    [2000, ['create 0', 'reload 9000 forced 2000', 'reload 9000 forced 3500']],
+    [4000, ['create 0', 'reload 9000 forced 4000']],
+    [8000, ['create 0', 'reload 9000 forced 8000']]
+  ])) {
+    const w = await onClock({}, { create })
+    const early = { label: ID, up: 0 }
+    const late = { label: ID, up: w.now + 3400 }
+    const others = [{ label: OTHER, up: 0 }, { label: NO_BOX, up: 0 }]
+    w.lines.push(early, late, ...others)
+    await w.message(firstExit())
+    await w.advance(SETTLES - 1)
+    assert.equal(w.calls.filter((/** @type {string} */ c) => c.startsWith('reload')).length, create < SETTLES ? 1 : 0)
+    shutFor(w, 'closing')
+    await w.advance(create + 100)
+    assert.deepEqual(w.calls.filter((/** @type {string} */ c) => !c.startsWith('remove')), calls)
+    await opened(w)
+    for (const c of /** @type {any[]} */ ([early, late])) assert.ok(c.closed > 0)
+    for (const c of /** @type {any[]} */ (others)) assert.equal(c.closed, undefined)
+  }
+})
+
+test('no clock is read for the wait: one that is behind, stands still or jumps opens the row all the same', LIMIT, async () => {
+  for (const lag of [1, 5000, -3_600_000]) {
+    const w = await onClock()
+    w.lag = lag
+    await w.message(firstExit())
+    await w.advance(SETTLES + 10)
+    await opened(w)
+  }
+  const w = await onClock()
+  await w.message(firstExit())
+  const still = w.now
+  w.ctx.__now = () => still
+  await w.advance(SETTLES + 10)
+  await opened(w)
+})
+
+test('a try ends for want of a proof five seconds after its last reload, and not before', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  w.mute = true
+  await w.advance(SETTLES + TRIES - 101)
+  shutFor(w, 'closing')
+  await w.advance(1)
+  shutFor(w, 'close-failed failed')
+  assert.deepEqual([helpersLeft(w), waitsLeft(w), w.helpers.length], [0, 0, 1])
+  // by itself it tries no second time
+  await w.advance(60_000)
+  assert.equal(w.helpers.length, 1)
+  w.mute = false
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(10)
+  await opened(w)
+
+  // both waits overdue at once, as after a sleep
+  const x = await onClock()
+  await x.message(firstExit())
+  await x.advance(10)
+  x.loadTakes = TRIES - 1
+  await x.advance(SETTLES + TRIES - 20)
+  shutFor(x, 'closing')
+  await x.advance(20)
+  await opened(x)
+})
+
+test('the end of an earlier try does not end the one after it', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES + 1)
+  // its last reload is called, and the tab is unloaded
+  assert.equal(stepOf(w), 'closing')
+  const [tab] = w.helpers
+  w.listeners.tabUpdated[0](tab.id, { discarded: true }, { id: tab.id, cookieStoreId: ID })
+  shutFor(w, 'close-failed failed')
+  w.loadTakes = 4900
+  await w.advance(2000)
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(4000)
+  shutFor(w, 'closing')
+  await w.advance(1000)
+  await opened(w)
+})
+
+test('the helper\'s address goes nowhere under every label, before, during and after the step', LIMIT, async () => {
+  const w = await onClock({ containers: { [SIX]: FORCED, [OTHER]: ON_EXIT }, nameSalt: SALT, kept: { [SIX]: chose('only', SIX) }, strict: false })
+  const { create } = w.ctx.browser.tabs
+  const everywhere = (/** @type {string} */ url) => {
+    for (const cookieStoreId of [ID, OTHER, SIX, NO_BOX, PRIVATE, undefined]) {
+      for (const type of ['main_frame', 'speculative']) {
+        const d = w.request({ url, type, cookieStoreId, tabId: type === 'speculative' ? -1 : 4 })
+        assert.deepEqual([says(w.route(d)), says(lastAnswer(w, d))], ['nowhere', 'nowhere'], `${cookieStoreId} ${type}`)
+        // the first read is over long since, so nothing here waits
+        assert.deepEqual(w.gate({ ...d, proxyInfo: null }), { cancel: true })
+      }
+      const image = w.request({ url, type: 'image', cookieStoreId })
+      const plain = w.request({ url: 'https://bulkhead.invalid/', type: 'image', cookieStoreId })
+      assert.equal(says(w.route(image)), says(w.route(plain)))
+    }
+  }
+  let asked = ''
+  w.ctx.browser.tabs.create = (/** @type {any} */ o) => {
+    // Firefox can ask about the address before tabs.create answers
+    asked = o.url
+    everywhere(o.url)
+    return create(o)
+  }
+  const moved = []
+  w.ctx.browser.tabs.update = async (/** @type {any[]} */ ...a) => moved.push(a)
+  await w.message(firstExit())
+  await w.advance(10)
+  assert.match(asked, /^https:\/\/bulkhead\.invalid\/[0-9a-f]{32}$/)
+  everywhere(asked)
+  await w.advance(SETTLES)
+  assert.equal(stepOf(w), 'none')
+  everywhere(asked)
+  assert.deepEqual([moved, w.eval('blockLog.length'), w.eval('rerouted.size')], [[], 0, 0])
+
+  // a page asking for an address like it is routed as usual
+  for (const url of ['https://bulkhead.invalid/', `https://bulkhead.invalid/${'0a'.repeat(16)}`, `${asked}/`, `${asked}?x`]) {
+    assert.deepEqual([OTHER, SIX, NO_BOX].map(cookieStoreId => says(w.route(w.request({ url, cookieStoreId })))), [EXIT.host, 'null', 'direct'], url)
+  }
+  const again = await onClock(w.store)
+  assert.deepEqual([OTHER, SIX, NO_BOX].map(cookieStoreId => says(again.route(again.request({ url: asked, cookieStoreId })))), [EXIT.host, 'null', 'direct'])
+  await w.message(firstExit({ cookieStoreId: 'firefox-container-3' }))
+  await w.advance(10)
+  assert.notEqual(w.helpers[1].url, w.helpers[0].url)
+})
+
+test('no tab is reloaded, closed or believed but the one the step opened', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  const [tab] = w.helpers
+  // the same address in tabs of the user's and in a copy another add-on made
+  for (const [tabId, cookieStoreId] of /** @type {[number, string][]} */ ([[4, ID], [77, ID], [78, NO_BOX]])) {
+    for (let i = 0; i < 2; i++) {
+      const d = w.request({ url: tab.url, tabId, cookieStoreId })
+      assert.deepEqual(w.gate({ ...d, proxyInfo: w.via(w.route(d)) }), { cancel: true })
+    }
+  }
+  await w.advance(102)
+  for (const tabId of [4, 77]) {
+    for (let i = 0; i < 2; i++) {
+      const d = w.request({ url: tab.url, tabId, cookieStoreId: ID })
+      w.gate({ ...d, proxyInfo: w.via(w.route(d)) })
+    }
+  }
+  assert.equal(stepOf(w), 'none', 'its own load had come by then')
+  for (const c of w.calls.slice(1)) assert.match(c, /^(reload|remove) 9000/)
+})
+
+// what is no proof, each beside the load that would be one
+/** @type {[string, (w: any, ask: (over?: object, proxy?: any) => void) => void][]} */
+const NO_PROOF = [
+  ['no proxy on it', (w, ask) => ask({}, null)],
+  ['another proxy on it', (w, ask) => ask({}, FOREIGN)],
+  ['another tab', (w, ask) => ask({ tabId: 4 })],
+  ['another row', (w, ask) => ask({ cookieStoreId: OTHER })],
+  ['no page load', (w, ask) => ask({ type: 'sub_frame' })],
+  ['another address of the same host', (w, ask) => ask({ url: 'https://bulkhead.invalid/x' })]
+]
+test('the closing is believed only from a later load of its own tab that went nowhere', LIMIT, async () => {
+  for (const [name, tries] of [...NO_PROOF, /** @type {[string, any]} */ (['a proof', (/** @type {any} */ w, /** @type {any} */ ask) => ask()])]) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(100)
+    w.mute = true
+    await w.advance(SETTLES)
+    const [tab] = w.helpers
+    const ask = (over = {}, /** @type {any} */ proxy = undefined) => {
+      const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID, ...over })
+      const via = w.via(w.route(d))
+      assert.equal(w.gate({ ...d, proxyInfo: proxy === undefined ? via : proxy }).cancel, true)
+    }
+    tries(w, ask)
+    if (name === 'a proof') {
+      await w.advance(1)
+      await opened(w)
+      continue
+    }
+    // a second one of its kind is no proof either
+    tries(w, ask)
+    assert.match(stepOf(w), /^clos/, name)
+    assert.equal(goes(w), HELD_SHUT, name)
+    await w.advance(TRIES)
+    shutFor(w, 'close-failed failed')
+    // and a load that comes once the time is up
+    ask()
+    assert.equal(goes(w), HELD_SHUT, name)
+  }
+})
+
+test('the first load of the tab does not count, whenever it comes, nor does one asked about before the last reload', LIMIT, async () => {
+  // a tab made late, whose first load is all there is after the only reload
+  for (const [name, loads, opens] of /** @type {[string, string[], boolean][]} */ ([
+    ['the first load alone', ['a>', '>a'], false],
+    ['the first load after another was asked about', ['a>', 'b>', '>a'], false],
+    ['a later one', ['a>', 'b>', '>b'], true]
+  ])) {
+    const w = await onClock({}, { create: 4000 })
+    await w.message(firstExit())
+    w.mute = true
+    await w.advance(3999)
+    // the rig asks about nothing by itself here
+    w.routed = async () => undefined
+    await w.advance(1)
+    const [tab] = w.helpers
+    /** @type {Record<string, any>} */
+    const seen = {}
+    for (const l of loads) {
+      const k = l.replace('>', '')
+      if (l.endsWith('>')) {
+        seen[k] = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+        w.route(seen[k])
+      } else w.gate({ ...seen[k], proxyInfo: w.via([{ type: 'socks', host: 'bulkhead.invalid', port: 1 }, null]) })
+    }
+    await w.advance(1)
+    assert.equal(stepOf(w), opens ? 'none' : 'closing', name)
+    assert.equal(goes(w), opens ? EXIT.host : HELD_SHUT, name)
+  }
+
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  const [tab] = w.helpers
+  const old = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+  const via = w.via(w.route(old))
+  w.mute = true
+  await w.advance(SETTLES)
+  // asked about again on its way, which makes it no newer
+  w.route(old)
+  w.gate({ ...old, proxyInfo: via })
+  shutFor(w, 'closing')
+})
+
+test('the first forced reload opens nothing, and a load of a step that was replaced opens nothing either', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(1000)
+  assert.deepEqual([w.loads, stepOf(w)], [['forced 5'], 'closing'])
+  const [tab] = w.helpers
+  await w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host })
+  assert.deepEqual([stepOf(w), goes(w)], ['none', 'direct'])
+  await w.message(firstExit())
+  await w.advance(SETTLES - 500)
+  for (let i = 0; i < 2; i++) {
+    const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+    w.gate({ ...d, proxyInfo: w.via(w.route(d)) })
+  }
+  shutFor(w, 'closing')
+  await w.advance(600)
+  await opened(w)
+})
+
+test('a row that goes back to no exit is let go in the turn its exit is', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  let answered = false
+  w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host }).then(() => {
+    answered = true
+  })
+  const seen = new Set()
+  for (let i = 0; i < 2000 && !answered; i++) {
+    await null
+    seen.add(`${w.eval(`'${ID}' in state.containers`)} ${stepOf(w)}`)
+    if (i % 50 === 49) await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.deepEqual([...seen], ['true closing', 'false none'])
+})
+
+test('a tab that is unloaded or taken to another address ends the try, and one taken away is left to who has it', LIMIT, async () => {
+  for (const when of [100, SETTLES + 1]) {
+    for (const how of ['unloaded', 'taken', 'closed']) {
+      const w = await onClock()
+      await w.message(firstExit())
+      await w.advance(when)
+      const [tab] = w.helpers
+      if (how === 'unloaded') {
+        w.listeners.tabUpdated[0](4, { discarded: true }, { id: 4, cookieStoreId: ID })
+        w.listeners.tabUpdated[0](tab.id, { discarded: false }, { id: tab.id, cookieStoreId: ID })
+        w.listeners.tabUpdated[0](tab.id, { status: 'complete' }, { id: tab.id, cookieStoreId: ID })
+        assert.equal(stepOf(w), 'closing')
+        w.listeners.tabUpdated[0](tab.id, { discarded: true }, { id: tab.id, cookieStoreId: ID })
+      } else if (how === 'taken') {
+        goes(w, { type: 'image', tabId: tab.id, url: 'https://a.example/' })
+        goes(w, { type: 'main_frame', tabId: 4, url: 'https://a.example/' })
+        assert.equal(stepOf(w), 'closing')
+        assert.equal(goes(w, { type: 'main_frame', tabId: tab.id, url: 'https://a.example/' }), HELD_SHUT)
+      } else {
+        tab.gone = true
+        tab.turn++
+        await w.advance(how === 'closed' && when === 100 ? SETTLES : TRIES)
+      }
+      const why = how === 'closed' && when === 100 ? 'closed' : 'failed'
+      shutFor(w, `close-failed ${why}`)
+      assert.deepEqual(await asPage(w), [false, 'close-failed', why])
+      const taken = w.calls.length
+      await w.advance(20_000)
+      assert.deepEqual([w.calls.length, waitsLeft(w), helpersLeft(w)], [taken, 0, how === 'taken' ? 1 : 0], how)
+      if (how === 'taken') assert.ok(!w.calls.some((/** @type {string} */ c) => c.startsWith('remove')))
+      await w.message({ cmd: 'probe', cookieStoreId: ID })
+      await w.advance(10)
+      assert.deepEqual([stepOf(w), goes(w)], ['none', EXIT.host])
+    }
+  }
+})
+
+test('with first-party isolation on or unreadable no tab is opened, and that stands until Bulkhead starts again', LIMIT, async () => {
+  for (const [answers, why] of /** @type {[() => Promise<any>, string][]} */ ([
+    [async () => ({ value: true }), 'isolation'],
+    [async () => {
+      throw new Error('no')
+    }, 'unread'],
+    [async () => undefined, 'unread'],
+    [async () => ({ value: 'x' }), 'unread']
+  ])) {
+    const w = await onClock()
+    w.isolation = answers
+    assert.equal((await w.message(firstExit())).ok, true)
+    await w.advance(1)
+    shutFor(w, `close-failed ${why}`)
+    w.isolation = async () => ({ value: false })
+    await w.message({ cmd: 'probe', cookieStoreId: ID })
+    await w.advance(9000)
+    shutFor(w, `close-failed ${why}`)
+    assert.equal((await w.message(firstExit({ host: `custom:${SPARE.id}` }))).ok, true)
+    await w.advance(9000)
+    shutFor(w, `close-failed ${why}`)
+    assert.equal((await w.message(firstExit({ cookieStoreId: OTHER }))).ok, true)
+    await w.advance(9000)
+    shutFor(w, `close-failed ${why}`, OTHER)
+    assert.deepEqual(await asPage(w), [false, 'close-failed', why])
+    assert.deepEqual([w.calls, waitsLeft(w)], [[], 0])
+    await w.message({ cmd: 'unassign', cookieStoreId: ID, host: `custom:${SPARE.id}` })
+    assert.deepEqual([stepOf(w), goes(w)], ['none', 'direct'])
+    const again = await onClock(w.store)
+    await again.advance(SETTLES + 20)
+    await opened(again, OTHER)
+  }
+  // what is seen too late for its own try counts for the next
+  const w = await onClock()
+  w.isolation = () => new Promise(resolve => w.ctx.setTimeout(() => resolve({ value: true }), 20_000))
+  await w.message(firstExit())
+  await w.advance(SETTLES + TRIES)
+  shutFor(w, 'close-failed failed')
+  await w.advance(20_000)
+  w.isolation = async () => ({ value: false })
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(100)
+  shutFor(w, 'close-failed isolation')
+})
+
+test('with Container Tabs off a container says so, and any other refusal of the tab is a plain failure', LIMIT, async () => {
+  for (const [id, off, why] of /** @type {[string, boolean, string][]} */ ([[ID, true, 'tabs-off'], [ID, false, 'failed'], [NO_BOX, true, 'failed']])) {
+    const w = await onClock()
+    w.refuses = 'Contextual identities are currently disabled'
+    if (off) w.identities = null
+    assert.equal((await w.message(firstExit({ cookieStoreId: id }))).ok, true)
+    await w.advance(10)
+    shutFor(w, `close-failed ${why}`, id)
+    await w.advance(20_000)
+    assert.equal(w.calls.length, 1)
+    w.refuses = ''
+    w.identities = [ID]
+    await w.message({ cmd: 'probe', cookieStoreId: id })
+    await w.advance(20)
+    await opened(w, id)
+  }
+})
+
+const NORMAL = { id: 1, type: 'normal', incognito: false, focused: false }
+const SECRET = { id: 5, type: 'normal', incognito: true, focused: true }
+test('the tab opens in a window of the row\'s kind, the one in front if it is of that kind', LIMIT, async () => {
+  const front = { ...NORMAL, id: 2, focused: true }
+  for (const [windows, box, secret] of /** @type {[any[], number | null, number | null][]} */ ([
+    [[SECRET, NORMAL], 1, 5],
+    [[NORMAL, front], 2, null],
+    [[{ ...NORMAL, id: 3, type: 'popup', focused: true }, NORMAL], 1, null],
+    [[{ ...SECRET, id: 6, focused: false }, NORMAL, SECRET], 1, 5],
+    [[{ ...NORMAL, id: 3, type: 'popup' }], null, null],
+    [[SECRET], null, 5],
+    [[], null, null]
+  ])) {
+    for (const [id, want] of /** @type {[string, number | null][]} */ ([[ID, box], [NO_BOX, box], [PRIVATE, secret]])) {
+      const w = await onClock({}, { windows })
+      await w.message(firstExit({ cookieStoreId: id }))
+      await w.advance(10)
+      assert.deepEqual(w.helpers.map((/** @type {any} */ h) => h.windowId), want === null ? [] : [want], `${id} ${JSON.stringify(windows)}`)
+      assert.equal(stepOf(w, id), want === null ? 'closing window' : 'closing')
+    }
+  }
+})
+
+test('a row with no window of its kind waits for one, blocked, and goes on by itself when it opens', LIMIT, async () => {
+  for (const [id, there, wrong, right] of /** @type {[string, any[], any, any][]} */ ([
+    [PRIVATE, [NORMAL], { ...NORMAL, id: 8 }, SECRET],
+    [NO_BOX, [SECRET], { ...SECRET, id: 8 }, NORMAL],
+    [ID, [SECRET], { ...SECRET, id: 8 }, NORMAL],
+    [ID, [], { ...NORMAL, id: 8, type: 'popup' }, NORMAL]
+  ])) {
+    const w = await onClock({}, { windows: there })
+    await w.message(firstExit({ cookieStoreId: id }))
+    await w.advance(120_000)
+    shutFor(w, 'closing window', id)
+    assert.deepEqual(await asPage(w, id), [false, 'closing', 'window'])
+    assert.deepEqual([w.calls, waitsLeft(w), w.store.toClose], [[], 0, [id]])
+    // the same exit again, or a look for a window that is not there
+    assert.equal((await w.message(firstExit({ cookieStoreId: id, told: undefined }))).ok, true)
+    await w.message({ cmd: 'probe', cookieStoreId: id })
+    const open = async (/** @type {any} */ x) => {
+      w.open.push(x)
+      for (const fn of w.listeners.windowCreated) fn(x)
+      await w.advance(20)
+    }
+    await open(wrong)
+    shutFor(w, 'closing window', id)
+    await open(right)
+    assert.deepEqual(w.calls.map((/** @type {string} */ c) => c.replace(/ \d+$/, '')), ['create', 'reload 9000 forced', 'remove'])
+    await opened(w, id)
+  }
+})
+
+test('a window that opens while the step looks for one is not missed, and "Try again" finds one nobody reported', LIMIT, async () => {
+  const w = await onClock({}, { windows: [] })
+  const { getAll } = w.ctx.browser.windows
+  let opens = false
+  w.ctx.browser.windows.getAll = async () => {
+    const seen = await getAll()
+    if (opens) {
+      opens = false
+      w.open.push(NORMAL)
+      for (const fn of w.listeners.windowCreated) fn(NORMAL)
+    }
+    return seen
+  }
+  await w.message(firstExit())
+  await w.advance(SETTLES + 10)
+  shutFor(w, 'closing window')
+  opens = true
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(10)
+  await opened(w)
+
+  const x = await onClock({}, { windows: [] })
+  await x.message(firstExit())
+  await x.advance(10)
+  x.open.push(NORMAL)
+  await x.advance(10_000)
+  shutFor(x, 'closing window')
+  await x.message({ cmd: 'probe', cookieStoreId: ID })
+  await x.advance(10)
+  await opened(x)
+})
+
+test('"Try again" leaves a running step alone, and so does "Re-check all" a failed one', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  for (const ms of [0, 1, 100, 3000]) {
+    await w.advance(ms)
+    await w.message({ cmd: 'probe', cookieStoreId: ID })
+  }
+  assert.equal(w.helpers.length, 1)
+  await w.advance(500)
+  await opened(w)
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(500)
+  assert.equal(w.helpers.length, 1)
+
+  const x = await onClock()
+  await x.message(firstExit())
+  await x.advance(10)
+  x.helpers[0].gone = true
+  await x.advance(SETTLES)
+  shutFor(x, 'close-failed closed')
+  await x.message({ cmd: 'probeAll' })
+  await x.advance(100)
+  assert.equal(x.helpers.length, 1)
+  const y = await onClock({ customExits: [{ ...EXIT, check: 'ipify' }, SPARE] })
+  await y.message(firstExit())
+  await y.advance(10)
+  y.helpers[0].gone = true
+  await y.advance(SETTLES)
+  y.fetches.length = 0
+  await y.message({ cmd: 'probeAll' })
+  assert.deepEqual([y.fetches.length, y.helpers.length, stepOf(y)], [1, 1, 'close-failed closed'])
+  // the blocked page in the row's own tab may ask, one in another tab may not
+  const page = (/** @type {string} */ id) => ({ id: 'bulkhead@test', url: `${BASE}blocked/blocked.html?x`, tab: { id: 4, cookieStoreId: id } })
+  assert.equal((await x.message({ cmd: 'probe', cookieStoreId: ID }, page(OTHER))).ok, false)
+  shutFor(x, 'close-failed closed')
+  const own = await x.message({ cmd: 'getState' }, page(ID))
+  assert.deepEqual([own.containers[ID].gate.reason, own.containers[ID].closeWhy], ['close-failed', 'closed'])
+  assert.equal((await x.message({ cmd: 'probe', cookieStoreId: ID }, page(ID))).ok, true)
+  await x.advance(20)
+  await opened(x)
+})
+
+test('however a step ends its tab goes and nothing of it goes on', LIMIT, async () => {
+  const off = (/** @type {any} */ w) => w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host })
+  /** @type {Record<string, [(w: any) => any, string]>} */
+  const ends = {
+    'no exit': [off, 'direct'],
+    'Force direct': [async w => w.set({ containers: { [ID]: FORCED }, nameSalt: SALT, kept: { [ID]: chose('only', ID) } }).then(() => w.eval(`kept['${ID}'] = ${JSON.stringify(chose('only', ID))}; judged.add('${ID}'); called.set('${ID}', kept['${ID}'].now)`)), 'null'],
+    'a reset': [async (w) => {
+      await w.set({ containers: 'junk' })
+      await w.advance(10)
+      await w.message({ cmd: 'resetAssignments' }, SETTINGS)
+    }, 'direct']
+  }
+  for (const [name, [end, where]] of Object.entries(ends)) {
+    for (const when of [0, 1, 100, SETTLES + 1]) {
+      for (const create of [3, 4000]) {
+        const w = await onClock({}, { create })
+        await w.message(firstExit())
+        await w.advance(when)
+        assert.equal(stepOf(w), 'closing')
+        await end(w)
+        await w.advance(1)
+        assert.deepEqual([stepOf(w), goes(w)], ['none', where], `${name} ${when} ${create}`)
+        assert.equal(waitsLeft(w), 0, `${name} ${when}`)
+        await w.advance(20_000)
+        assert.deepEqual([helpersLeft(w), stepOf(w), goes(w), 'toClose' in w.store], [0, 'none', where, false], `${name} ${when} ${create}`)
+        assert.ok(w.calls.filter((/** @type {string} */ c) => c.startsWith('reload')).length <= 2)
+      }
+    }
+  }
+})
+
+test('a write that fails starts nothing, and a press that is undone puts the list back as it was', LIMIT, async () => {
+  const w = await onClock()
+  w.failWrites = true
+  await assert.rejects(w.message(firstExit()))
+  await w.advance(9000)
+  assert.deepEqual([stepOf(w), goes(w), w.calls, 'toClose' in w.store], ['none', 'direct', [], false])
+  w.failWrites = false
+
+  for (const owed of [false, true]) {
+    for (const host of EITHER) {
+      const x = await onClock({ containers: { [ID]: MARK } }, { windows: [SECRET] })
+      if (owed) await x.message(firstExit({ cookieStoreId: OTHER }))
+      const { set } = x.ctx.browser.storage.local
+      let once = true
+      let undone = 0
+      x.ctx.browser.storage.local.set = async (/** @type {any} */ o) => {
+        await set(o)
+        if (!o.containers) return
+        if (!once) {
+          assert.deepStrictEqual(o.toClose && [...o.toClose], owed ? [OTHER] : undefined)
+          undone = x.writes.length
+          return
+        }
+        once = false
+        // Firefox gives the number to another container meanwhile
+        x.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: ID } })
+      }
+      assert.equal((await x.message(firstExit({ host }))).code, 'gone')
+      if (!owed) assert.deepEqual(x.writes[undone], ['- toClose'])
+      await x.advance(10)
+      assert.deepEqual([stepOf(x), goes(x), x.store.toClose], ['none', HELD_SHUT, owed ? [OTHER] : undefined], `${owed} ${host}`)
+      if (owed) shutFor(x, 'closing window', OTHER)
+    }
+  }
+})
+
+test('a release that storage does not take is tried again, with the row open', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  w.failWrites = true
+  await w.advance(200)
+  assert.deepEqual([stepOf(w), goes(w), w.store.toClose], ['none', EXIT.host, [ID]])
+  w.failWrites = false
+  await w.advance(5000)
+  await opened(w)
+})
+
+test('Bulkhead started again closes from the beginning, and a start of Firefox has nothing to close', LIMIT, async () => {
+  for (const [name, [id, store]] of Object.entries(WITHOUT)) {
+    for (const when of [0, 5, 1000, SETTLES + 1, SETTLES + 3 + TRIES]) {
+      const w = await onClock(store(), { windows: ALL_WINDOWS() })
+      w.loadTakes = when > SETTLES + 3 ? 99_999 : 2
+      await w.message(firstExit({ cookieStoreId: id }))
+      await w.advance(when)
+      assert.match(stepOf(w, id), when > SETTLES + 3 ? /^close-failed/ : /^closing/, name)
+      const again = await onClock(w.store, { windows: ALL_WINDOWS() })
+      assert.deepEqual([stepOf(again, id), goes(again, { cookieStoreId: id })], ['closing', HELD_SHUT], `${name} ${when}`)
+      await again.advance(SETTLES - 100)
+      assert.equal(goes(again, { cookieStoreId: id }), HELD_SHUT)
+      await again.advance(200)
+      await opened(again, id)
+
+      for (const late of [false, true]) {
+        const next = world(JSON.parse(JSON.stringify(w.store)), [], undefined, true)
+        if (!late) next.fire('startup')
+        await next.advance(2)
+        if (late) {
+          assert.equal(goes(next, { cookieStoreId: id }), HELD_SHUT)
+          next.fire('startup')
+        }
+        assert.deepEqual([stepOf(next, id), goes(next, { cookieStoreId: id })], ['none', EXIT.host], `${name} late ${late}`)
+        await next.advance(20)
+        assert.deepEqual(['toClose' in next.store, next.helpers.filter((/** @type {any} */ h) => !h.gone).length], [false, 0])
+      }
+    }
+  }
+})
+
+test('a row pressed since Firefox started stays when the start is reported late', LIMIT, async () => {
+  const w = await onClock({ containers: { [OTHER]: ON_EXIT }, toClose: [OTHER] })
+  await w.message(firstExit())
+  w.fire('startup')
+  assert.deepEqual([stepOf(w), stepOf(w, OTHER), goes(w), goes(w, { cookieStoreId: OTHER })], ['closing', 'none', HELD_SHUT, EXIT.host])
+  await w.advance(10)
+  assert.deepEqual(w.store.toClose, [ID])
+  await w.advance(SETTLES)
+  await opened(w)
+})
+
+test('a list of rows to close that cannot be read counts for every row with an exit', LIMIT, async () => {
+  const exits = { [ID]: ON_EXIT, [OTHER]: ON_SPARE, [NO_BOX]: ON_EXIT }
+  const extra = { [SIX]: FORCED, 'firefox-container-8': MARK }
+  for (const toClose of [5, 'x', null, {}, [5], [ID, 'junk'], [ID, null], [[ID]]]) {
+    const w = await onClock({ containers: { ...exits, ...extra }, nameSalt: SALT, kept: { [SIX]: chose('only', SIX) }, toClose })
+    for (const id of Object.keys(exits)) shutFor(w, 'closing', id)
+    assert.deepEqual([stepOf(w, SIX), goes(w, { cookieStoreId: SIX }), w.helpers.length], ['none', 'null', 3], JSON.stringify(toClose))
+    await w.advance(SETTLES + 10)
+    for (const id of Object.keys(exits)) assert.equal(stepOf(w, id), 'none')
+    await opened(w)
+  }
+  for (const toClose of [[], undefined, [SIX], ['firefox-container-9']]) {
+    const w = await onClock({ containers: { ...exits, ...extra }, nameSalt: SALT, kept: { [SIX]: chose('only', SIX) }, ...(toClose ? { toClose } : {}) })
+    await w.advance(5)
+    assert.equal(w.calls.length, 0, JSON.stringify(toClose))
+    await opened(w)
+  }
+  // a press ahead of the first read adds to what storage held
+  for (const [toClose, want] of /** @type {[any, string[]][]} */ ([[[OTHER], [OTHER, ID]], ['junk', [OTHER, ID]]])) {
+    const w = await onClock({ containers: { [OTHER]: ON_EXIT }, toClose }, { rig: (b) => {
+      const { get } = b.storage.local
+      let first = true
+      b.storage.local.get = async (/** @type {any} */ k) => {
+        if (first && Array.isArray(k) && k.includes('hardening')) {
+          first = false
+          throw new Error('storage did not answer')
+        }
+        return get(k)
+      }
+    } })
+    const said = w.message(firstExit())
+    await w.advance(5)
+    assert.equal((await said).ok, true)
+    assert.deepEqual([...w.store.toClose].sort(), want.sort())
+    await w.advance(20)
+    for (const id of [ID, OTHER]) assert.equal(goes(w, { cookieStoreId: id }), HELD_SHUT)
+    await w.advance(5000)
+    await opened(w)
+    await opened(w, OTHER)
+  }
+})
+
+test('a row whose number is blocked keeps its place, and is closed first once the number is free', LIMIT, async () => {
+  const store = { containers: { [SIX]: ON_EXIT }, customExits: [EXIT, SPARE], nameSalt: SALT, kept: { [SIX]: by({ ask: [], now: SIX, was: [] }) }, toClose: [SIX] }
+  let lists = false
+  const w = await onClock(store, { rig: (b) => {
+    const { query } = b.contextualIdentities
+    b.contextualIdentities.query = async () => {
+      if (!lists) throw new Error('not yet')
+      return query()
+    }
+  } })
+  assert.deepEqual([w.eval(`removed.has('${SIX}')`), goes(w, { cookieStoreId: SIX }), w.calls, w.store.toClose], [true, HELD_SHUT, [], [SIX]])
+  lists = true
+  await w.advance(2000)
+  assert.deepEqual([w.eval(`removed.has('${SIX}')`), stepOf(w, SIX), goes(w, { cookieStoreId: SIX })], [false, 'closing', HELD_SHUT])
+  await w.advance(SETTLES + 10)
+  await opened(w, SIX)
+
+  // a deleted container says so and not that it waits
+  const x = await onClock()
+  await x.message(firstExit())
+  await x.advance(10)
+  x.identities = x.identities.filter((/** @type {string} */ i) => i !== ID)
+  x.fire('identityRemoved', { contextualIdentity: { cookieStoreId: ID, name: ID } })
+  const { said } = gateOn(x)(x.request({ type: 'image' }))
+  assert.equal(said, 'block no-proxy')
+  await x.advance(SETTLES + 10)
+  assert.deepEqual([goes(x), helpersLeft(x)], [HELD_SHUT, 0])
+
+  // what was open under the number since then is closed in a step of its own
+  for (const windows of [[NORMAL], []]) {
+    const y = await onClock({ containers: { [SIX]: ON_EXIT }, nameSalt: SALT, kept: { [SIX]: by({ ask: [], now: SIX, was: [] }) }, toClose: [SIX] }, { windows })
+    y.fire('identityCreated', { contextualIdentity: { cookieStoreId: SIX, name: SIX } })
+    await y.advance(1000)
+    const other = { cookieStoreId: SIX, host: `custom:${SPARE.id}` }
+    assert.equal((await y.message(firstExit({ ...other, told: undefined }))).code, TELL_FIRST)
+    y.open = [NORMAL]
+    assert.equal((await y.message(firstExit(other))).ok, true)
+    const began = y.now
+    await y.advance(SETTLES - 100)
+    shutFor(y, 'closing', SIX)
+    assert.equal(helpersLeft(y), 1)
+    await y.advance(110)
+    assert.ok(y.now - began > SETTLES)
+    await opened(y, SIX, SPARE.host)
+  }
+})
+
+test('a window that opened while the number of a waiting row was blocked is found once it is free', LIMIT, async () => {
+  const w = await onClock({ containers: { [SIX]: ON_EXIT }, nameSalt: SALT, kept: { [SIX]: by({ ask: [], now: SIX, was: [] }) }, toClose: [SIX] }, { windows: [] })
+  shutFor(w, 'closing window', SIX)
+  w.eval(`removed.add('${SIX}')`)
+  w.open.push(NORMAL)
+  for (const fn of w.listeners.windowCreated) fn(NORMAL)
+  await w.advance(SETTLES)
+  assert.equal(w.helpers.length, 0)
+  w.eval(`removed.delete('${SIX}')`)
+  await w.set({ strict: false })
+  await w.advance(20)
+  await opened(w, SIX)
+})
+
+test('damaged settings leave a step to end in memory, and a save stores what is still to close', LIMIT, async () => {
+  const w = await onClock({}, { windows: [SECRET] })
+  await w.message(firstExit())
+  await w.set({ containers: 'junk' })
+  await w.advance(10)
+  shutFor(w, 'closing window')
+  w.open.push(NORMAL)
+  for (const fn of w.listeners.windowCreated) fn(NORMAL)
+  const before = w.writes.length
+  await w.advance(SETTLES + 100)
+  assert.deepEqual([stepOf(w), goes(w), w.writes.length, w.store.toClose], ['none', EXIT.host, before, [ID]])
+  assert.equal((await w.message({ cmd: 'saveAssignments' }, SETTINGS)).ok, true)
+  await w.advance(10)
+  await opened(w)
+})
+
+test('a save after everything stored was lost keeps the word that a row still has to be closed', LIMIT, async () => {
+  for (const lost of ['the list', 'everything']) {
+    const w = await onClock()
+    w.isolation = async () => ({ value: true })
+    await w.message(firstExit())
+    await w.advance(10)
+    shutFor(w, 'close-failed isolation')
+    for (const k of Object.keys(w.store)) if (lost === 'everything' || k === 'containers') delete w.store[k]
+    assert.equal((await w.message({ cmd: 'setStrict', on: true }, SETTINGS)).damaged, true)
+    assert.deepEqual(await w.message({ cmd: 'saveAssignments' }, SETTINGS), { ok: true })
+    await w.advance(10)
+    shutFor(w, 'close-failed isolation')
+    assert.deepStrictEqual([Object.keys(w.store.containers), w.store.toClose], [[ID], [ID]], lost)
+    const again = await onClock(w.store)
+    shutFor(again, 'closing')
+    await again.advance(SETTLES + 100)
+    assert.deepEqual([stepOf(again), again.calls.length > 0], ['none', true], lost)
+  }
+})
+
+test('rows are closed side by side, and one that fails holds up none', LIMIT, async () => {
+  const w = await onClock()
+  const ids = Array.from({ length: 5 }, (_, i) => `firefox-container-${i + 1}`)
+  const answers = await Promise.all(ids.map(cookieStoreId => w.message(firstExit({ cookieStoreId }))))
+  assert.ok(answers.every((/** @type {any} */ a) => a.ok))
+  await w.advance(20)
+  assert.equal(w.helpers.length, 5)
+  w.helpers.find((/** @type {any} */ h) => h.cookieStoreId === ids[2]).gone = true
+  await w.advance(SETTLES)
+  shutFor(w, 'close-failed closed', ids[2])
+  assert.deepEqual(w.store.toClose, [ids[2]])
+  for (const id of ids.filter(i => i !== ids[2])) assert.deepEqual([stepOf(w, id), goes(w, { cookieStoreId: id })], ['none', EXIT.host])
+  for (let i = 0; i < 20; i++) {
+    const cookieStoreId = `firefox-container-${6 + i % 10}`
+    assert.equal((await w.message(firstExit({ cookieStoreId }))).ok, true)
+    await w.advance(SETTLES + 10)
+    assert.deepEqual([stepOf(w, cookieStoreId), goes(w, { cookieStoreId })], ['none', EXIT.host])
+    await w.message({ cmd: 'unassign', cookieStoreId, host: ON_EXIT.host })
+  }
+  assert.equal(helpersLeft(w), 0)
+})
+
+test('while No container waits Bulkhead\'s own fetches fail quietly, and the checks of other exits go on', LIMIT, async () => {
+  const w = await onClock({ containers: { [OTHER]: { ...ON_EXIT, host: `custom:${EXIT.id}` } }, customExits: [{ ...EXIT, check: 'ipify' }, SPARE] })
+  await w.message(firstExit({ cookieStoreId: NO_BOX, host: `custom:${SPARE.id}` }))
+  w.fetches.length = 0
+  await w.eval('refreshRelays(true)').catch(() => null)
+  assert.deepEqual(w.fetches.map((/** @type {any} */ f) => f.gate), ['cancelled'])
+  w.fetches.length = 0
+  w.answer = () => ({ status: 200, body: '{"ip":"198.51.100.4"}' })
+  await w.eval(`probe('${OTHER}', { asked: true })`)
+  assert.deepEqual(w.fetches.map((/** @type {any} */ f) => [f.via, f.gate]), [[`${EXIT.host}:1080`, 'allowed']])
+  shutFor(w, 'closing', NO_BOX)
+})
+
+test('a waiting row lists no blocks and loads its blocked page, a failed one lists them', LIMIT, async () => {
+  const w = await onClock({ allowLocal: true })
+  /** @type {any[]} */
+  const moved = []
+  w.ctx.browser.tabs.update = async (/** @type {number} */ id, /** @type {any} */ to) => {
+    moved.push([id, new URL(to.url).searchParams.get('reason')])
+  }
+  const meet = (over = {}) => {
+    const d = w.request(over)
+    return w.gate({ ...d, proxyInfo: w.via(w.route(d)) })
+  }
+  await w.message(firstExit())
+  await w.advance(10)
+  assert.deepEqual([meet(), meet({ type: 'image' }), w.eval('blockLog.length'), moved], [{ cancel: true }, { cancel: true }, 0, [[4, 'closing']]])
+  // this computer stays open to it, as to any blocked container
+  assert.deepEqual(meet({ type: 'image', url: LOCAL }), {})
+  w.helpers[0].gone = true
+  await w.advance(SETTLES)
+  meet()
+  assert.deepEqual([w.eval('blockLog.map(b => b.reason)').join(), moved.at(-1)], ['close-failed', [4, 'close-failed']])
+})
+
+test('a request sent out before the hold is stopped at the gate during it and after it', LIMIT, async () => {
+  for (const [id, store] of [WITHOUT['no entry'], WITHOUT['on Force direct'], WITHOUT['No container']]) {
+    const w = await onClock(store())
+    const sent = [1, 2].map(() => {
+      const d = w.request({ cookieStoreId: id, type: 'image' })
+      assert.match(says(w.route(d)), /^(direct|null)$/)
+      return d
+    })
+    await w.message(firstExit({ cookieStoreId: id }))
+    const during = w.request({ cookieStoreId: id, type: 'image' })
+    const via = w.via(w.route(during))
+    assert.deepEqual(w.gate({ ...sent[0], proxyInfo: null }), { cancel: true })
+    await w.advance(SETTLES + 10)
+    await opened(w, id)
+    assert.deepEqual(w.gate({ ...sent[1], proxyInfo: null }), { cancel: true })
+    assert.equal(gateOn(w)(during, via).said, 'block not-ready')
+  }
+})
+
+// a random walk on the rig above, so it tests Bulkhead's order and not Firefox
+test('in a walk over the steps no row opens on an exit without a late forced reload of its own tab', LIMIT, async () => {
+  let steps = 0
+  let open = 0
+  for (let seed = 1; seed <= 60; seed++) {
+    let n = seed * 7919
+    const next = (/** @type {number} */ of) => {
+      n = Math.imul(n ^ n >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0
+      return ((n ^ n >>> 12) >>> 0) % of
+    }
+    const rows = [ID, OTHER, NO_BOX, PRIVATE]
+    let w = await onClock({}, { windows: ALL_WINDOWS() })
+    /** @type {Map<string, { at: number, proof: boolean }>} */
+    const since = new Map()
+    const follow = () => {
+      const { reload } = w.ctx.browser.tabs
+      w.ctx.browser.tabs.reload = async (/** @type {number} */ id, /** @type {any} */ how) => {
+        const tab = w.helpers.find((/** @type {any} */ h) => h.id === id && !h.gone)
+        const s = tab && since.get(tab.cookieStoreId)
+        if (s && how.bypassCache === true && w.now - s.at >= SETTLES) s.proof = true
+        return reload(id, how)
+      }
+    }
+    follow()
+    const look = (/** @type {string} */ what) => {
+      for (const id of rows) {
+        const to = goes(w, { cookieStoreId: id })
+        const s = since.get(id)
+        if (to !== EXIT.host && to !== SPARE.host) continue
+        assert.ok(s && s.proof, `seed ${seed} after ${what}: ${id} is open`)
+        open++
+      }
+      steps++
+    }
+    for (let i = 0; i < 40; i++) {
+      const id = rows[next(4)]
+      const what = ['press', 'press', 'off', 'close', 'unload', 'window', 'fail', 'time', 'time', 'time', 'try', 'start'][next(12)]
+      const mine = w.helpers.filter((/** @type {any} */ h) => !h.gone)
+      const tab = mine[next(mine.length || 1)]
+      if (what === 'press') {
+        const had = w.eval(`usableProxy(configOf(state, '${id}'))`)
+        const out = await w.message(firstExit({ cookieStoreId: id, host: `custom:${(next(2) ? EXIT : SPARE).id}` })).catch(() => ({ ok: false }))
+        if (out.ok && !had && !since.has(id)) since.set(id, { at: w.now, proof: false })
+      } else if (what === 'off') {
+        const out = await w.message({ cmd: 'unassign', cookieStoreId: id }).catch(() => ({ ok: false }))
+        if (out.ok && stepOf(w, id) === 'none' && !w.eval(`usableProxy(configOf(state, '${id}'))`)) since.delete(id)
+      } else if (what === 'close' && tab) {
+        tab.gone = true
+        tab.turn++
+      } else if (what === 'unload' && tab) w.listeners.tabUpdated[0](tab.id, { discarded: true }, { id: tab.id, cookieStoreId: tab.cookieStoreId })
+      else if (what === 'window') {
+        w.open = [[], [NORMAL], [SECRET], ALL_WINDOWS()][next(4)]
+        for (const x of w.open) for (const fn of w.listeners.windowCreated) fn(x)
+      } else if (what === 'fail') w[next(2) ? 'failWrites' : 'mute'] = next(3) === 0
+      else if (what === 'time') await w.advance([1, 50, 1000, 3400, 3500, 9000][next(6)])
+      else if (what === 'try') await w.message({ cmd: 'probe', cookieStoreId: id })
+      else if (what === 'start') {
+        w = await onClock(w.store, { windows: w.open })
+        follow()
+        for (const [row, s] of since) if (stepOf(w, row) !== 'none') Object.assign(s, { at: w.now - 50, proof: false })
+      }
+      look(what)
+    }
+  }
+  assert.equal(steps, 60 * 40)
+  assert.ok(open > 500, String(open))
+})
+
+test('first-party isolation that goes on during a step ends the try, and the row stays shut', LIMIT, async () => {
+  const on = async () => ({ value: true })
+  const odd = async () => {
+    throw new Error('no')
+  }
+  for (const [name, at, answers, why] of /** @type {[string, number, () => Promise<any>, string][]} */ ([
+    ['on early', 1000, on, 'isolation'],
+    ['on just before the last reload', SETTLES - 1, on, 'isolation'],
+    ['unreadable', 1000, odd, 'unread']
+  ])) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(at)
+    w.isolation = answers
+    await w.advance(SETTLES)
+    shutFor(w, `close-failed ${why}`)
+    assert.deepEqual([helpersLeft(w), waitsLeft(w)], [0, 0], name)
+    // and it stands, as one seen before a try does
+    w.isolation = async () => ({ value: false })
+    await w.message({ cmd: 'probe', cookieStoreId: ID })
+    await w.advance(9000)
+    shutFor(w, `close-failed ${why}`)
+    assert.equal(w.helpers.length, 1, name)
+  }
+
+  // the one reload of a later try is asked about as well
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  w.helpers[0].gone = true
+  await w.advance(200)
+  shutFor(w, 'close-failed closed')
+  let asked = 0
+  w.isolation = async () => ({ value: ++asked > 1 })
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(100)
+  shutFor(w, 'close-failed isolation')
+  assert.deepEqual([asked, w.helpers.length, helpersLeft(w)], [2, 2, 0])
+})
+
+test('the row opens once isolation was answered as well, and an answer that does not come ends the try', LIMIT, async () => {
+  for (const [takes, opens] of /** @type {[number, boolean][]} */ ([[300, true], [TRIES + 1000, false]])) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(1000)
+    w.isolation = () => new Promise(resolve => w.ctx.setTimeout(() => resolve({ value: false }), takes))
+    await w.advance(SETTLES - 1000 + 200)
+    shutFor(w, 'closing')
+    // its load is through by then, so one more changes nothing
+    await w.ctx.browser.tabs.reload(w.helpers[0].id, {})
+    await w.advance(TRIES)
+    if (opens) await opened(w)
+    else shutFor(w, 'close-failed failed')
+    await w.advance(20_000)
+    assert.deepEqual([stepOf(w), helpersLeft(w)], [opens ? 'none' : 'close-failed failed', 0])
+  }
+})
+
+test('with isolation on after a failed step "Try again" opens no tab', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  w.helpers[0].gone = true
+  await w.advance(SETTLES)
+  shutFor(w, 'close-failed closed')
+  w.isolation = async () => ({ value: true })
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(10)
+  shutFor(w, 'close-failed isolation')
+  assert.equal(w.helpers.length, 1)
+})
+
+test('a last reload that comes to the gate on another route ends the try, and no later load makes up for it', LIMIT, async () => {
+  for (const [name, route] of /** @type {[string, any][]} */ ([
+    ['none', null],
+    ['another proxy', FOREIGN],
+    ['another host, the same port', { ...FOREIGN, port: 1 }],
+    ['the same host by another kind', { ...FOREIGN, type: 'http', host: 'bulkhead.invalid', port: 1 }],
+    ['the same host, another port', { ...FOREIGN, host: 'bulkhead.invalid', port: 2 }]
+  ])) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(SETTLES - 100)
+    const { routed } = w
+    w.routed = async (/** @type {any} */ d) => {
+      await routed(d)
+      return route && [route, null]
+    }
+    await w.advance(110)
+    w.routed = routed
+    // somebody reloads it, with the route it should have
+    const [tab] = w.helpers
+    if (!tab.gone) await w.ctx.browser.tabs.reload(tab.id, {})
+    await w.advance(1000)
+    shutFor(w, 'close-failed failed')
+    assert.deepEqual([helpersLeft(w), waitsLeft(w), w.helpers.length], [0, 0, 1], name)
+    await w.message({ cmd: 'probe', cookieStoreId: ID })
+    await w.advance(10)
+    await opened(w)
+  }
+
+  // the first reload is not the one that counts
+  const w = await onClock()
+  const { routed } = w
+  w.routed = async (/** @type {any} */ d) => void await routed(d)
+  await w.message(firstExit())
+  await w.advance(1000)
+  w.routed = routed
+  shutFor(w, 'closing')
+  await w.advance(SETTLES - 900)
+  await opened(w)
+})
+
+test('only the first load asked about after the last reload can be the proof', LIMIT, async () => {
+  const NOWHERE = [{ type: 'socks', host: 'bulkhead.invalid', port: 1, proxyDNS: true }, null]
+  for (const [name, late, loads, says] of /** @type {[string, boolean, string[], string][]} */ ([
+    ['it alone', false, ['b>', '>b'], 'none'],
+    ['one that took its place', false, ['b>', 'c>', '>c'], 'close-failed failed'],
+    ['under another label', false, ['x>', '>x'], 'close-failed failed'],
+    // here the reload may have done no more than load the tab
+    ['one after the tab\'s first load', true, ['a>', '>a', 'b>', '>b'], 'closing'],
+    ['the same, asked about in time', true, ['a>', 'b>', '>a', '>b'], 'none']
+  ])) {
+    const w = await onClock({}, { create: late ? 4000 : 3 })
+    await w.message(firstExit())
+    await w.advance(100)
+    w.mute = true
+    // no load but those below
+    if (late) Object.assign(w, { loadTakes: 60_000, routed: async () => undefined })
+    await w.advance(late ? 4000 : SETTLES)
+    const [tab] = w.helpers
+    /** @type {Record<string, any>} */
+    const seen = {}
+    for (const l of loads) {
+      const k = l.replace('>', '')
+      if (l.endsWith('>')) {
+        seen[k] = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: k === 'x' ? OTHER : ID })
+        w.route(seen[k])
+      } else w.gate({ ...seen[k], proxyInfo: w.via(NOWHERE) })
+    }
+    await w.advance(1)
+    assert.equal(stepOf(w), says, name)
+    assert.equal(goes(w), says === 'none' ? EXIT.host : HELD_SHUT, name)
+    await w.advance(TRIES)
+    assert.equal(stepOf(w), says === 'none' ? 'none' : 'close-failed failed', name)
+  }
+})
+
+test('the loads of another tab with the address are no proof, however many come', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  const [tab] = w.helpers
+  const ask = () => {
+    const d = w.request({ url: tab.url, tabId: 4, cookieStoreId: ID })
+    w.gate({ ...d, proxyInfo: w.via(w.route(d)) })
+  }
+  ask()
+  w.mute = true
+  await w.advance(SETTLES)
+  ask()
+  ask()
+  await w.advance(1)
+  shutFor(w, 'closing')
+  await w.advance(TRIES)
+  shutFor(w, 'close-failed failed')
+})
+
+test('a tab lost before Firefox has said which it is ends the try', LIMIT, async () => {
+  for (const how of ['unloaded', 'taken', 'unloaded, then taken', 'taken, then unloaded', 'taken after the try was over']) {
+    const w = await onClock({}, { create: 50 })
+    const { create } = w.ctx.browser.tabs
+    /** @type {any} */
+    let tab
+    w.ctx.browser.tabs.create = async (/** @type {any} */ o) => {
+      const out = await create(o)
+      tab = w.helpers.find((/** @type {any} */ h) => h.id === out.id)
+      if (how.endsWith('over')) await w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host })
+      if (how.startsWith('unloaded,')) w.listeners.tabUpdated[0](tab.id, { discarded: true }, { id: tab.id, cookieStoreId: ID })
+      if (how.includes('taken')) goes(w, { type: 'main_frame', tabId: tab.id, url: 'https://a.example/' })
+      if (how.endsWith('unloaded')) w.listeners.tabUpdated[0](tab.id, { discarded: true }, { id: tab.id, cookieStoreId: ID })
+      return out
+    }
+    await w.message(firstExit())
+    await w.advance(1000)
+    const taken = how.includes('taken')
+    assert.equal(stepOf(w), how.endsWith('over') ? 'none' : 'close-failed failed', how)
+    assert.deepEqual([w.calls.filter((/** @type {string} */ c) => c.startsWith('reload')), tab.gone], [[], !taken], how)
+    await w.advance(20_000)
+    assert.deepEqual([w.helpers.length, tab.gone, waitsLeft(w)], [1, !taken, 0], how)
+    // what is remembered of a tab goes with the answer
+    w.ctx.browser.tabs.create = create
+    await w.message(how.endsWith('over') ? firstExit() : { cmd: 'probe', cookieStoreId: ID })
+    await w.advance(SETTLES + 100)
+    assert.deepEqual([stepOf(w), goes(w)], ['none', EXIT.host], how)
+    assert.deepEqual([w.eval('creating'), w.eval('lostTabs.size')], [0, 0], how)
+  }
+})
+
+test('a later try whose tab does not come ends after its five seconds, and a tab that comes then goes', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  w.helpers[0].gone = true
+  await w.advance(SETTLES)
+  shutFor(w, 'close-failed closed')
+  w.createTakes = 20_000
+  await w.message({ cmd: 'probe', cookieStoreId: ID })
+  await w.advance(TRIES - 1)
+  shutFor(w, 'closing')
+  await w.advance(1)
+  shutFor(w, 'close-failed failed')
+  await w.advance(20_000)
+  assert.deepEqual([w.helpers.length, helpersLeft(w), waitsLeft(w)], [2, 0, 0])
+})
+
+test('"Try again" on a step that has not begun begins it with both reloads and an end', LIMIT, async () => {
+  for (const mute of [false, true]) {
+    const w = await onClock({ containers: { [SIX]: ON_EXIT }, nameSalt: SALT, kept: { [SIX]: by({ ask: [], now: 'Old', was: [] }) }, toClose: [SIX] })
+    assert.deepEqual([w.eval(`removed.has('${SIX}')`), stepOf(w, SIX), w.calls], [true, 'closing', []])
+    const { get } = w.ctx.browser.storage.local
+    // the read that would let go of it does not come
+    w.ctx.browser.storage.local.get = async (/** @type {any} */ k) => {
+      if (Array.isArray(k) && k.includes('hardening')) throw new Error('storage did not answer')
+      return get(k)
+    }
+    await w.message({ cmd: 'allowBare', cookieStoreId: SIX, name: SIX }, SETTINGS)
+    assert.equal(w.eval(`removed.has('${SIX}')`), false)
+    w.mute = mute
+    w.t0 = w.now
+    await w.message({ cmd: 'probe', cookieStoreId: SIX })
+    await w.advance(SETTLES - 10)
+    shutFor(w, 'closing', SIX)
+    await w.advance(20)
+    assert.deepEqual(w.calls.filter((/** @type {string} */ c) => c.startsWith('reload')), ['reload 9000 forced 3', `reload 9000 forced ${SETTLES}`])
+    await w.advance(TRIES)
+    assert.deepEqual([stepOf(w, SIX), helpersLeft(w), waitsLeft(w)], [mute ? 'close-failed failed' : 'none', 0, 0])
+    assert.notEqual(goes(w, { cookieStoreId: SIX }), EXIT.host)
+  }
+})
+
+test('the step goes on while the first read still waits, and its tab\'s loads are told apart', LIMIT, async () => {
+  /** @type {(x?: any) => void} */
+  let answer = () => {}
+  // a start of Bulkhead in the middle of a step, with a container on Tor beside it
+  const w = await onClock({ containers: { [ID]: ON_EXIT, [OTHER]: TOR }, toClose: [ID] }, { rig: (b) => {
+    const policy = b.privacy.network.webRTCIPHandlingPolicy
+    const { get } = policy
+    const out = new Promise((resolve) => {
+      answer = resolve
+    })
+    policy.get = async () => out.then(get)
+  } })
+  assert.deepEqual([stepOf(w), w.eval('firstReadOver'), w.loads.length], ['closing', false, 1])
+  const [tab] = w.helpers
+  assert.equal(says(w.route(w.request({ url: tab.url, tabId: 4, cookieStoreId: ID }))), 'nowhere')
+  assert.equal(typeof w.route(w.request()).then, 'function')
+  await w.advance(SETTLES)
+  assert.deepEqual([w.eval('firstReadOver'), stepOf(w), helpersLeft(w), w.loads.length], [false, 'none', 0, 2])
+  answer()
+  await w.advance(10)
+  await opened(w)
+})
+
+test('a write ahead of the first read leaves the rows still to close in storage as they are', LIMIT, async () => {
+  let reads = false
+  const w = await onClock({ containers: { [OTHER]: ON_EXIT, [SIX]: ON_EXIT }, toClose: [OTHER] }, { rig: (b) => {
+    const { get } = b.storage.local
+    b.storage.local.get = async (/** @type {any} */ k) => {
+      if (!reads && Array.isArray(k) && k.includes('hardening')) throw new Error('storage did not answer')
+      return get(k)
+    }
+  } })
+  w.message(firstExit())
+  await w.advance(5)
+  assert.deepEqual([...w.store.toClose].sort(), [ID, OTHER])
+  // from exit to exit, so it owes nothing itself
+  w.message(firstExit({ cookieStoreId: SIX, host: `custom:${SPARE.id}`, told: undefined }))
+  await w.advance(5)
+  assert.equal(w.store.containers[SIX].host, `custom:${SPARE.id}`)
+  assert.deepEqual([...w.store.toClose].sort(), [ID, OTHER])
+  reads = true
+  await w.advance(6000)
+  const [mine] = w.helpers.filter((/** @type {any} */ h) => h.cookieStoreId === OTHER)
+  assert.ok(mine, 'the row from before gets its step')
+  await w.advance(SETTLES)
+  await opened(w, OTHER)
+})
+
+test('a Tor exit after a failed step starts a new one, and one refused for damaged settings holds nothing', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  w.helpers[0].gone = true
+  await w.advance(SETTLES)
+  shutFor(w, 'close-failed closed')
+  assert.equal((await w.message(firstExit({ host: 'tor:tor' }))).ok, true)
+  await w.advance(20)
+  await opened(w, ID, '127.0.0.1')
+
+  const x = await onClock({ containers: { [OTHER]: ON_EXIT } })
+  const { get } = x.ctx.browser.storage.local
+  x.ctx.browser.storage.local.get = async (/** @type {any} */ k) => {
+    const out = await get(k)
+    return Array.isArray(k) && k.includes('hardening') ? { ...out, containers: 'junk' } : out
+  }
+  const said = x.message(firstExit({ host: 'tor:tor' }))
+  await x.advance(SETTLES + 200)
+  assert.deepEqual([(await said).code, stepOf(x), goes(x), helpersLeft(x)], ['damaged', 'none', 'direct', 0])
+})
+
+test('a computer asleep over the wait calls the last reload when it wakes, with its five seconds from there', LIMIT, async () => {
+  for (const create of [3, SETTLES + 61_000]) {
+    const w = await onClock({}, { create })
+    const timer = w.ctx.setTimeout
+    let asleep = false
+    /** @type {Function[]} */
+    const due = []
+    w.ctx.setTimeout = (/** @type {Function} */ fn, /** @type {number} */ ms) => timer(() => asleep ? due.push(fn) : fn(), ms)
+    await w.message(firstExit())
+    await w.advance(1000)
+    asleep = true
+    await w.advance(60_000)
+    asleep = false
+    w.loadTakes = TRIES - 1
+    for (const fn of due.splice(0)) fn()
+    const woke = w.now
+    await w.advance(create > SETTLES ? 3500 : 0)
+    const reloads = w.calls.filter((/** @type {string} */ c) => c.startsWith('reload'))
+    assert.ok(Number(reloads.at(-1).split(' ').at(-1)) >= woke - w.t0, String(reloads))
+    await w.advance(TRIES - 10)
+    shutFor(w, 'closing')
+    await w.advance(20)
+    assert.deepEqual([stepOf(w), goes(w), helpersLeft(w)], ['none', EXIT.host, 0])
+  }
+})
+
+test('the helper\'s load is stopped also when the look at it fails', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  w.mute = true
+  await w.advance(SETTLES)
+  const [tab] = w.helpers
+  const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+  const via = w.via(w.route(d))
+  w.eval(`state.toClose.get('${ID}').loads = null`)
+  assert.deepEqual(w.gate({ ...d, proxyInfo: via }), { cancel: true })
+  shutFor(w, 'closing')
+})
+
+test('the badge of a waiting row says it is blocked, and changes when the row opens', LIMIT, async () => {
+  const w = await onClock()
+  w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+  await w.message(firstExit())
+  await w.advance(1000)
+  const held = { ...w.badges[4] }
+  assert.match(held.title, /block/i)
+  await w.advance(SETTLES)
+  await opened(w)
+  const open = { ...w.badges[4] }
+  assert.doesNotMatch(open.title, /block/i)
+  await w.eval(`updateBadgesFor('${ID}')`)
+  await w.advance(1)
+  assert.deepEqual({ ...w.badges[4] }, open)
+})
+
+test('a press for an exit goes out from one place, and says so only from the button of its warning', LIMIT, () => {
+  const src = path.join(__dirname, '..', '..', 'src')
+  const pages = fs.readdirSync(src, { recursive: true }).map(String).filter(f => /\.js$/.test(f) && !/^(background|decide|providers|relays)\.js$/.test(f))
+  const sends = pages.filter(f => /cmd: 'assign'/.test(fs.readFileSync(path.join(src, f), 'utf8')))
+  assert.deepEqual(sends.map(f => f.replaceAll('\\', '/')), ['ui/parts.js'])
+  const callers = pages.map(f => [f.replaceAll('\\', '/'), (fs.readFileSync(path.join(src, f), 'utf8').match(/parts\.giveExit\(/g) || []).length]).filter(([, n]) => n)
+  assert.deepEqual(callers.sort(), [['options/options.js', 2], ['popup/popup.js', 1], ['ui/provider-picker.js', 1]])
+})
+
+test('the warning goes by what the page shows of the row', LIMIT, () => {
+  const on = (/** @type {string} */ reason, over = {}) => ({ ...ON_EXIT, gate: { open: false, reason }, ...over })
+  for (const [entry, tells] of /** @type {[any, boolean][]} */ ([
+    [undefined, true], [{ ...FORCED_CONFIG, host: 'direct', gate: { open: true, reason: 'forced-direct' } }, true], [{ ...FORCED_CONFIG, gate: { open: false, reason: 'no-proxy' } }, true],
+    [on('close-failed', { closeWhy: 'closed' }), true], [on('closing'), false], [on('closing', { closeWhy: 'window' }), false],
+    [on('proxy-down'), false], [on('proxy-unverified'), false], [on('tor-down'), false], [{ ...ON_EXIT, gate: { open: true, reason: 'unchecked' } }, false]
+  ])) assert.equal(fmt.tellsFirst(entry), tells, JSON.stringify(entry))
+})
+
 test('a reset with a container on Force direct reported meanwhile writes twice, and answers ok when the second fails', LIMIT, async () => {
   for (const failing of [false, true]) {
     const w = await session(onForced(), listsOld())
@@ -8875,7 +10522,7 @@ const WORDS = ['closed', 'none', 'direct', 'unreadable', ON_EXIT.host, RELAY.hos
 
 // answers, storage and what is held, to see that a refusal changed nothing
 /** @param {any} w */
-const allOf = w => JSON.stringify([w.store, sentBy(w), sentBy(w, OTHER), w.webrtc, w.prediction, w.eval('[[...removed], [...letGo], [...made], [...heldExit.keys()]]')])
+const allOf = w => JSON.stringify([w.store, sentBy(w), sentBy(w, OTHER), w.webrtc, w.prediction, w.eval('[[...removed], [...letGo], [...made], [...heldExit.keys()], [...state.toClose.keys()]]')])
 
 test('Force direct is turned on by its press from everything that can stand for a container, in one write with its record', LIMIT, async () => {
   for (const [what, word, store, direct, was] of STANDING) {
@@ -8890,6 +10537,8 @@ test('Force direct is turned on by its press from everything that can stand for 
     assert.ok(sets[0].includes('kept') && (store.nameSalt || sets[0].includes('nameSalt')), what)
     const record = by({ ask: [], now: 'Old', was }, w.store.nameSalt)
     assert.deepStrictEqual([w.store.containers[SIX], w.store.kept[SIX]], [FORCED, { ...record, direct }], what)
+    // no closing step on the way out of the proxies
+    assert.deepStrictEqual([w.helpers, 'toClose' in w.store], [[], false], what)
     assert.deepStrictEqual([...await laterStarts(w, 'Old'), ...await laterStarts(w, 'New')], [...STAYS, ...SHUT], what)
   }
 })
@@ -9122,6 +10771,34 @@ test('Force direct is taken off to no exit only by a page that showed it, or tha
   }
   const w = await session(HAD, listsOld())
   assert.deepStrictEqual([await told(w, off('direct')), fares(w)], [TAKEN_OVER, EXIT.host])
+})
+
+test('from Force direct to an exit the closing step runs, and from an exit or nothing to Force direct none does', LIMIT, async () => {
+  for (const [what, word, store] of STANDING) {
+    const w = await session(store, listsOld())
+    await told(w, turnOn(word))
+    assert.deepStrictEqual([w.helpers.length, w.store.toClose], [0, undefined], what)
+    if (!store.customExits) continue
+    assert.deepStrictEqual(await told(w, { ...TO_EXIT, told: false }), { ok: false, error: 'not told', code: 'tell' }, what)
+    assert.deepStrictEqual(sentBy(w), IN_FORCE, what)
+    assert.deepStrictEqual([await told(w, TO_EXIT), fares(w), w.helpers.map((/** @type {any} */ h) => [h.cookieStoreId, h.forced, h.gone])], [{ ok: true }, SPARE.host, [[SIX, 2, true]]], what)
+  }
+})
+
+test('a row that waits for its closing leaves it for Force direct, and its tab is closed', LIMIT, async () => {
+  for (const failed of [false, true]) {
+    const w = world(JSON.parse(JSON.stringify(ALONE)), [], undefined, true)
+    w.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: SIX, name: 'Old' }]
+    w.answer = named
+    w.isolated = failed
+    await w.advance(50)
+    await told(w, { ...TO_EXIT })
+    await w.advance(100)
+    assert.deepStrictEqual([sentBy(w), w.store.toClose], [STOPPED, [SIX]])
+    assert.deepStrictEqual([await told(w, turnOn(TO_EXIT.host)), sentBy(w)], [{ ok: true }, IN_FORCE])
+    await w.advance(20_000)
+    assert.deepStrictEqual([sentBy(w), w.store.toClose, w.helpers.map((/** @type {any} */ h) => h.gone)], [IN_FORCE, undefined, failed ? [] : [true]])
+  }
 })
 
 test('the listener that stays last is moved when Force direct is the first thing assigned', LIMIT, async () => {
@@ -9630,6 +11307,30 @@ const snapshots = async (w, id, tabId = 4) => {
 const tabIn = (w, id) => {
   w.tabs = [{ id: 4, cookieStoreId: id, url: 'https://example.com/' }]
 }
+const failedFor = {
+  'closed': async (/** @type {any} */ w) => {
+    await w.message(firstExit())
+    await w.advance(10)
+    w.helpers[0].gone = true
+    await w.advance(SETTLES)
+  },
+  'isolation': async (/** @type {any} */ w) => {
+    w.isolation = async () => ({ value: true })
+    await w.message(firstExit())
+    await w.advance(1)
+  },
+  'tabs-off': async (/** @type {any} */ w) => {
+    w.refuses = 'Contextual identities are currently disabled'
+    w.identities = null
+    await w.message(firstExit())
+    await w.advance(10)
+  },
+  'failed': async (/** @type {any} */ w) => {
+    w.mute = true
+    await w.message(firstExit())
+    await w.advance(SETTLES + TRIES + 10)
+  }
+}
 
 test('the pages are told how a row stands in every state it can be in, by the keys agreed on and no other', LIMIT, async () => {
   /** @type {[string, string, () => Promise<any>, { entry?: any[], direct?: boolean, taken?: boolean, closed?: boolean, held?: boolean, made?: boolean, unready?: boolean }][]} */
@@ -9644,6 +11345,28 @@ test('the pages are told how a row stands in every state it can be in, by the ke
       w.eval(`noteReroute({ tabId: 4, type: 'main_frame', cookieStoreId: '${SIX}', proxyInfo: { type: 'socks', host: '192.0.2.1', port: 1080 } })`)
       return w
     }, { direct: true, taken: true }],
+    ['switching', ID, async () => {
+      const w = await onClock()
+      await w.message(firstExit())
+      await w.advance(1000)
+      return w
+    }, { entry: ['custom', ON_EXIT.host, false, 'closing'] }],
+    ['switching from Force direct', ID, async () => {
+      const w = await onClock({ containers: { [ID]: FORCED }, nameSalt: SALT, kept: { [ID]: chose('only', ID) } })
+      await w.message(firstExit())
+      return w
+    }, { entry: ['custom', ON_EXIT.host, false, 'closing'] }],
+    ['waiting for a window', ID, async () => {
+      const w = await onClock({}, { windows: [] })
+      await w.message(firstExit())
+      await w.advance(10)
+      return w
+    }, { entry: ['custom', ON_EXIT.host, false, 'closing', 'window'] }],
+    ...Object.entries(failedFor).map(([why, fail]) => /** @type {[string, string, () => Promise<any>, any]} */ ([`switching failed, ${why}`, ID, async () => {
+      const w = await onClock()
+      await fail(w)
+      return w
+    }, { entry: ['custom', ON_EXIT.host, false, 'close-failed', why] }])),
     ['was on Force direct, renamed', SIX, async () => {
       const list = listsOld()
       const w = await session(onForced(), list)
@@ -9693,8 +11416,8 @@ test('the pages are told how a row stands in every state it can be in, by the ke
       const c = st.containers[id]
       if (is.direct) assert.deepStrictEqual(c, ON_DIRECT, what)
       else if (is.entry) {
-        const [provider, host, open, reason] = is.entry
-        assert.deepStrictEqual([c.provider, c.host, c.gate], [provider, host, { open, reason }], what)
+        const [provider, host, open, reason, why] = is.entry
+        assert.deepStrictEqual([c.provider, c.host, c.gate, c.closeWhy, 'closeWhy' in c], [provider, host, { open, reason }, why, why !== undefined], what)
       } else assert.equal(c, undefined, what)
       assert.deepStrictEqual(Object.keys(st.reroutedTabs), is.taken ? ['4'] : [], what)
     }
@@ -9721,8 +11444,27 @@ test('no other row says that it was on Force direct, and the popup and the block
   assert.deepEqual((await w.message({ cmd: 'getState' }, SETTINGS)).heldDirect, [OTHER])
 })
 
+test('a page is told nothing of the step but its word and its cause', LIMIT, async () => {
+  for (const fail of [async (/** @type {any} */ w) => {
+    await w.message(firstExit())
+    await w.advance(100)
+  }, ...Object.values(failedFor)]) {
+    const w = await onClock({ customExits: [{ ...EXIT, username: 'exit-user', password: 'exit-pass' }, SPARE] })
+    tabIn(w, ID)
+    await fail(w)
+    const all = await snapshots(w, ID)
+    for (const st of all) {
+      const said = JSON.stringify(st)
+      assert.ok(!said.includes('bulkhead.invalid') && !said.includes('exit-pass') && !/toClose|helpers|settled/.test(said), said.slice(0, 200))
+      assert.equal(st.containers[ID].username, st === all[2] ? undefined : 'exit-user')
+    }
+    assert.ok(!JSON.stringify(all[2]).includes('exit-user'))
+  }
+})
+
 const GREY = '#5b6674'
 const RED = '#c50042'
+const YELLOW = '#8f6400'
 const DIRECT_TITLE = 'Not protected: direct, no proxy is used here'
 const BARE_TITLE = 'Not protected: no exit set here'
 /** @param {any} w @param {number} [tab] */
@@ -9774,6 +11516,105 @@ test('the badge of a tab on Force direct is a grey arrow, also when nothing has 
   assert.deepEqual(badgeOf(z), ['\u2192', GREY, DIRECT_TITLE])
 })
 
+// as Firefox answers, which the fake browser does not
+/** @param {any} w */
+const byContainer = (w) => {
+  w.ctx.browser.tabs.query = async (/** @type {{ cookieStoreId?: string }} */ { cookieStoreId }) => w.tabs.filter((/** @type {any} */ t) => !cookieStoreId || t.cookieStoreId === cookieStoreId)
+}
+const SWITCHING = 'Blocked: switching. Closing old connections. A tab opens and closes by itself.'
+test('the badge of a row that is closing is a question mark that no other tab names, and one that could not be closed is named', LIMIT, async () => {
+  const tabs = () => [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }, { id: 5, cookieStoreId: OTHER, url: 'https://example.org/' }]
+  for (const exits of [[EXIT, SPARE], [{ ...EXIT, check: 'ipify' }, SPARE]]) {
+    const w = await onClock({ containers: { [OTHER]: ON_SPARE }, customExits: exits })
+    w.tabs = tabs()
+    byContainer(w)
+    // its exit is dead, and no badge says so while it is closing
+    w.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+    await w.message(firstExit())
+    await w.advance(1000)
+    assert.deepEqual(badgeOf(w), ['?', YELLOW, SWITCHING])
+    assert.doesNotMatch(badgeOf(w, 5)[2], /elsewhere/)
+    w.helpers[0].gone = true
+    await w.advance(SETTLES)
+    assert.equal(stepOf(w), 'close-failed closed')
+    assert.deepEqual(badgeOf(w), ['!', RED, 'Blocked: switching failed. The tab was closed too early, by you or another extension. Press Try again, or restart Firefox.'])
+    assert.match(badgeOf(w, 5)[2], new RegExp(` \u00b7 blocked elsewhere: ${ID}$`))
+    // the way out through no exit clears the other tab as well
+    await w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host })
+    await w.advance(5)
+    assert.deepEqual([badgeOf(w), /elsewhere/.test(badgeOf(w, 5)[2])], [['\u00b7', GREY, BARE_TITLE], false])
+  }
+  // another try takes the name off the other tabs in the same moment
+  const x = await onClock({ containers: { [OTHER]: ON_SPARE } })
+  x.tabs = tabs()
+  byContainer(x)
+  await failedFor.closed(x)
+  assert.match(badgeOf(x, 5)[2], /elsewhere/)
+  x.loadTakes = 50
+  await x.message({ cmd: 'probe', cookieStoreId: ID })
+  await x.advance(5)
+  assert.deepEqual([badgeOf(x), /elsewhere/.test(badgeOf(x, 5)[2])], [['?', YELLOW, SWITCHING], false])
+
+  // an exit that was found dead meanwhile is named once the row is on it
+  const z = await onClock({ containers: { [OTHER]: ON_SPARE }, customExits: [{ ...EXIT, check: 'ipify' }, SPARE] })
+  z.tabs = tabs()
+  byContainer(z)
+  z.answer = () => ({ error: 'NetworkError when attempting to fetch resource.', code: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
+  await z.message(firstExit())
+  await z.advance(SETTLES - 100)
+  assert.deepEqual([stepOf(z), /elsewhere/.test(badgeOf(z, 5)[2])], ['closing', false])
+  await z.advance(200)
+  assert.deepEqual([stepOf(z), badgeOf(z).slice(0, 2), /elsewhere/.test(badgeOf(z, 5)[2])], ['none', ['!', RED], true])
+
+  // a Firefox start reported late clears one that could not be closed
+  const y = await onClock({ containers: { [ID]: ON_EXIT, [OTHER]: ON_SPARE }, toClose: [ID] })
+  y.tabs = tabs()
+  byContainer(y)
+  await y.advance(10)
+  y.helpers[0].gone = true
+  await y.advance(SETTLES)
+  assert.deepEqual([stepOf(y), /elsewhere/.test(badgeOf(y, 5)[2])], ['close-failed closed', true])
+  y.fire('startup')
+  await y.advance(5)
+  assert.deepEqual([stepOf(y), badgeOf(y)[0], /elsewhere/.test(badgeOf(y, 5)[2])], ['none', '', false])
+})
+
+test('the badge says which window a row waits for, and that a row is closing before its exit is read', LIMIT, async () => {
+  for (const [id, kind] of [[ID, 'normal'], [NO_BOX, 'normal'], [PRIVATE, 'private']]) {
+    const w = await onClock({}, { windows: [] })
+    w.tabs = [{ id: 4, cookieStoreId: id, url: 'https://example.com/' }]
+    await w.message(firstExit({ cookieStoreId: id }))
+    await w.advance(10)
+    const waiting = ['?', YELLOW, `Blocked: switching. Waiting for a ${kind} window. Open one and the rest happens by itself.`]
+    assert.deepEqual(badgeOf(w), waiting, id)
+    // drawn once it is known, and not only with the read of the press
+    await w.message({ cmd: 'unassign', cookieStoreId: id, host: ON_EXIT.host })
+    w.ctx.browser.windows.getAll = () => new Promise(resolve => w.ctx.setTimeout(() => resolve([]), 100))
+    await w.message(firstExit({ cookieStoreId: id }))
+    await w.advance(50)
+    assert.deepEqual(badgeOf(w), ['?', YELLOW, SWITCHING], id)
+    await w.advance(60)
+    assert.deepEqual(badgeOf(w), waiting, id)
+  }
+  let hangs = false
+  const w = await onClock({}, { rig: (b) => {
+    const { get } = b.storage.local
+    b.storage.local.get = async (/** @type {any} */ k) => {
+      if (hangs && Array.isArray(k) && k.includes('hardening')) return new Promise(() => {})
+      return get(k)
+    }
+  } })
+  hangs = true
+  w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+  w.message(firstExit())
+  await w.advance(20)
+  assert.deepEqual([stepOf(w), w.eval('Object.keys(state.containers).length')], ['closing', 0])
+  w.badges = {}
+  w.listeners.tabUpdated[0](4, {}, { ...w.tabs[0] })
+  await w.advance(1)
+  assert.deepEqual(badgeOf(w), ['?', YELLOW, SWITCHING])
+})
+
 test('for two days nothing is asked, fetched or announced for a container on Force direct, whatever its pages run into', LIMIT, async () => {
   const w = await session({ containers: { [SIX]: FORCED }, nameSalt: SALT, kept: { [SIX]: chose() }, relayCache: listAged(72) }, listsOld())
   /** @type {string[]} */
@@ -9798,7 +11639,7 @@ test('for two days nothing is asked, fetched or announced for a container on For
   assert.deepStrictEqual((await snapshots(w, SIX))[0].containers, { [SIX]: ON_DIRECT })
 })
 
-test('"Re-check all" counts no container on Force direct', LIMIT, async () => {
+test('"Re-check all" counts no container on Force direct, and leaves a row that is closing or could not be closed as it is', LIMIT, async () => {
   const list = listsOld()
   const w = await session({ ...onForced(), containers: { [SIX]: FORCED, [OTHER]: { ...ON_EXIT, check: 'ipify' } }, customExits: [{ ...EXIT, check: 'ipify' }, SPARE] }, list)
   await w.advance(1000)
@@ -9811,15 +11652,33 @@ test('"Re-check all" counts no container on Force direct', LIMIT, async () => {
   const alone = await session({ containers: { [SIX]: FORCED }, nameSalt: SALT, kept: { [SIX]: chose() } }, listsOld())
   alone.message({ cmd: 'probeAll' }, SETTINGS)
   assert.equal(alone.eval('recheckJob.n'), 0)
+
+  for (const [fail, check] of [undefined, ...Object.values(failedFor)].flatMap(f => /** @type {const} */ ([[f, 'off'], [f, 'ipify']]))) {
+    const x = await onClock({ customExits: [{ ...EXIT, check }, SPARE] })
+    if (fail) await fail(x)
+    else await x.message(firstExit())
+    const was = [stepOf(x), x.calls.length]
+    await x.message({ cmd: 'probeAll' }, SETTINGS)
+    x.fire('alarm', { name: 'tick' })
+    x.fire('alarm', { name: 'slow' })
+    await x.advance(1)
+    assert.equal(stepOf(x), was[0])
+    if (fail) {
+      await x.advance(60_000)
+      assert.deepEqual([stepOf(x), x.calls.length], was)
+    }
+  }
 })
 
 test('a blocked number whose exit is still in memory reads as blocked, for the gate, the pages and the badge', LIMIT, async () => {
   const { gateOf } = require('../../src/decide.js')
   for (const entry of [ON_EXIT, { ...RELAYED, check: 'mullvad', health: 'up' }, { ...TOR, health: 'unchecked' }, FORCED_CONFIG]) {
-    const state = { ready: true, strict: true, self: '', issued: new Map(), locks: { webrtc: true, prefetch: true }, containers: { [SIX]: { health: 'unchecked', ...entry } }, removed: new Set() }
-    const before = gateOf(/** @type {any} */ (state), SIX)
-    state.removed.add(SIX)
-    assert.deepEqual([before.open, gateOf(/** @type {any} */ (state), SIX)], [true, { open: false, reason: 'no-proxy' }], entry.provider)
+    for (const waits of [false, true]) {
+      const state = { ready: true, strict: true, self: '', issued: new Map(), locks: { webrtc: true, prefetch: true }, containers: { [SIX]: { health: 'unchecked', ...entry } }, removed: new Set(), toClose: new Map(waits ? [[SIX, { word: 'closing' }]] : []) }
+      const before = gateOf(/** @type {any} */ (state), SIX)
+      state.removed.add(SIX)
+      assert.deepEqual([before.open, gateOf(/** @type {any} */ (state), SIX)], [!waits || entry === FORCED_CONFIG, { open: false, reason: 'no-proxy' }], entry.provider)
+    }
   }
   for (const store of [HAD, onForced()]) {
     const w = await session(store, listsOld())
@@ -9835,6 +11694,29 @@ test('a blocked number whose exit is still in memory reads as blocked, for the g
   }
 })
 
+test('a closing that failed can be tried again whatever the check of its exit is, and says so to every page', LIMIT, async () => {
+  for (const check of ['off', 'ipify', 'reach']) {
+    for (const [why, fail] of Object.entries(failedFor)) {
+      const w = await onClock({ customExits: [{ ...EXIT, check }, SPARE] })
+      tabIn(w, ID)
+      w.answer = () => ({ status: 200, body: '203.0.113.5' })
+      await fail(w)
+      const all = await snapshots(w, ID)
+      for (const st of all) {
+        const said = fmt.status(st.containers[ID], { now: w.now })
+        assert.deepEqual([said.pill, said.reason, said.retry], ['Blocked: switching failed', 'close-failed', why === 'isolation' ? '' : 'Try again'], `${check} ${why}`)
+      }
+      assert.deepEqual(fmt.blockedNext('close-failed', all[2], ID, true, 4, 'close-failed', false), { next: 'wait', show: 'close-failed' })
+      Object.assign(w, { mute: false, refuses: '', identities: [ID] })
+      const sender = check === 'off' ? SETTINGS : check === 'ipify' ? POPUP : blockedIn(ID)
+      w.message({ cmd: 'probe', cookieStoreId: ID }, sender)
+      await w.advance(SETTLES + 200)
+      if (why === 'isolation') shutFor(w, 'close-failed isolation')
+      else assert.deepEqual([stepOf(w), helpersLeft(w), waitsLeft(w), (await asPage(w) || [])[1] === 'close-failed'], ['none', 0, 0, false], `${check} ${why}`)
+    }
+  }
+})
+
 test('the line under the WebRTC switch does not count Force direct as an exit', LIMIT, async () => {
   const assigned = async (/** @type {any} */ store) => (await (await session(store, listsOld())).message({ cmd: 'getHardening' }, SETTINGS)).webRTC.assigned
   assert.deepEqual([
@@ -9844,6 +11726,226 @@ test('the line under the WebRTC switch does not count Force direct as an exit', 
     await assigned({ ...HAD, containers: { [SIX]: {} } }),
     await assigned({ containers: {} })
   ], [false, true, true, true, false])
+})
+
+const OFF = async () => ({ value: false })
+const TURNED_ON = async () => ({ value: true })
+
+test('first-party isolation that goes on before the last reload is at the gate ends the try, and only what is asked after that load opens the row', LIMIT, async () => {
+  const unreadable = async () => {
+    throw new Error('no')
+  }
+  for (const [name, at, answers, why] of /** @type {[string, number, () => Promise<any>, string][]} */ ([
+    ['on', 20, TURNED_ON, 'isolation'],
+    ['on just before the gate', 149, TURNED_ON, 'isolation'],
+    ['unreadable', 20, unreadable, 'unread'],
+    ['no answer', 20, () => new Promise(() => {}), 'failed']
+  ])) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(100)
+    w.loadTakes = 150
+    await w.advance(SETTLES - 100 + at)
+    w.isolation = answers
+    await w.advance(200 - at)
+    assert.equal(w.loads.at(-1), `forced ${SETTLES + 150}`, name)
+    shutFor(w, name === 'no answer' ? 'closing' : `close-failed ${why}`)
+    await w.advance(TRIES)
+    shutFor(w, `close-failed ${why}`)
+    assert.deepEqual([helpersLeft(w), waitsLeft(w)], [0, 0], name)
+  }
+
+  // asked once before that load and once after it, answered in either order
+  for (const [before, after, second, says] of /** @type {[number, number, boolean, [number, string][]][]} */ ([
+    [300, 300, true, [[310, 'closing'], [460, 'close-failed isolation']]],
+    [300, 300, false, [[310, 'closing'], [460, 'none']]],
+    [600, 100, false, [[260, 'closing'], [610, 'none']]],
+    [600, 100, true, [[260, 'close-failed isolation'], [610, 'close-failed isolation']]]
+  ])) {
+    const w = await onClock()
+    await w.message(firstExit())
+    await w.advance(100)
+    w.loadTakes = 150
+    let asked = 0
+    w.isolation = () => {
+      const late = asked++ > 0
+      return new Promise(resolve => w.ctx.setTimeout(() => resolve({ value: late && second }), late ? after : before))
+    }
+    await w.advance(SETTLES - 100)
+    let past = 0
+    for (const [ms, step] of says) {
+      await w.advance(ms - past)
+      past = ms
+      if (step === 'none') await opened(w)
+      else shutFor(w, step)
+    }
+    assert.equal(asked, 2)
+  }
+})
+
+test('first-party isolation that is on when the last reload is called ends the try, also where it is off again at the gate', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  w.loadTakes = 150
+  const { reload } = w.ctx.browser.tabs
+  w.ctx.browser.tabs.reload = (/** @type {number} */ id, /** @type {any} */ how) => {
+    w.isolation = TURNED_ON
+    w.ctx.setTimeout(() => {
+      w.isolation = OFF
+    }, 20)
+    return reload(id, how)
+  }
+  await w.advance(300)
+  shutFor(w, 'close-failed isolation')
+})
+
+test('first-party isolation seen by the step of another row holds a row whose own look found it off', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  w.loadTakes = 150
+  await w.advance(110)
+  w.isolation = TURNED_ON
+  await w.message(firstExit({ cookieStoreId: OTHER }))
+  await w.advance(10)
+  shutFor(w, 'close-failed isolation', OTHER)
+  shutFor(w, 'closing')
+  w.isolation = OFF
+  await w.advance(200)
+  shutFor(w, 'close-failed isolation')
+})
+
+test('first-party isolation seen by a try that was replaced meanwhile counts for the next one', LIMIT, async () => {
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(SETTLES - 100)
+  w.isolation = () => new Promise(resolve => w.ctx.setTimeout(() => resolve({ value: true }), 100))
+  await w.advance(110)
+  await w.message({ cmd: 'unassign', cookieStoreId: ID, host: ON_EXIT.host })
+  w.isolation = OFF
+  await w.message(firstExit())
+  await w.advance(20)
+  shutFor(w, 'closing')
+  await w.advance(SETTLES + 100)
+  shutFor(w, 'close-failed isolation')
+})
+
+test('a load that the router has no note of in that tab is no proof and ends the try', LIMIT, async () => {
+  const NOWHERE = [{ type: 'socks', host: 'bulkhead.invalid', port: 1, proxyDNS: true }, null]
+  // late: the tab comes when the wait is over, so its first load can pass for the reload's
+  for (const late of [false, true]) {
+    for (const noted of [false, true]) {
+      const at = `${late ? 'the first load' : 'a later load'}, ${noted ? 'noted under no tab' : 'not noted'}`
+      const w = await onClock({}, { create: late ? 4000 : 3 })
+      await w.message(firstExit())
+      await w.advance(100)
+      w.mute = true
+      if (late) Object.assign(w, { loadTakes: 60_000, routed: async () => undefined })
+      await w.advance(late ? 4000 : SETTLES)
+      const [tab] = w.helpers
+      const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+      if (noted) w.route({ ...d, tabId: -1 })
+      w.gate({ ...d, proxyInfo: w.via(NOWHERE) })
+      await w.advance(1)
+      assert.deepEqual([stepOf(w), goes(w), helpersLeft(w)], ['close-failed failed', HELD_SHUT, 0], at)
+    }
+  }
+})
+
+test('the first load of the tab ends nothing when it is at the gate after the last reload but was asked about before', LIMIT, async () => {
+  const w = await onClock({}, { load: SETTLES + 20 })
+  w.mute = true
+  await w.message(firstExit())
+  await w.advance(SETTLES + 50)
+  assert.deepEqual(w.loads, [`first ${SETTLES + 23}`])
+  shutFor(w, 'closing')
+  const [tab] = w.helpers
+  const d = w.request({ url: tab.url, tabId: tab.id, cookieStoreId: ID })
+  w.gate({ ...d, proxyInfo: w.via(w.route(d)) })
+  await w.advance(1)
+  await opened(w)
+})
+
+test('the pages are told that a row is closing from the write of its exit on, and its blocked page goes on waiting', LIMIT, async () => {
+  for (const [id, windows] of /** @type {[string, any[]][]} */ ([[ID, [NORMAL]], [NO_BOX, [NORMAL]], [PRIVATE, [SECRET]], [ID, []]])) {
+    const at = `${id}, ${windows.length}`
+    let holds = false
+    /** @type {() => void} */
+    let release = () => {}
+    const w = await onClock({ containers: { [OTHER]: ON_SPARE } }, { windows, rig: (b) => {
+      const { get } = b.storage.local
+      b.storage.local.get = async (/** @type {any} */ k) => {
+        const out = await get(k)
+        if (holds && Array.isArray(k) && k.includes('hardening')) {
+          await new Promise((resolve) => {
+            release = () => resolve(undefined)
+          })
+        }
+        return out
+      }
+    } })
+    tabIn(w, id)
+    assert.ok((await snapshots(w, id)).every(st => !(id in st.containers)), at)
+    holds = true
+    const said = w.message(firstExit({ cookieStoreId: id }))
+    await w.advance(20)
+    assert.deepEqual([w.eval('Object.keys(state.containers)').join(), stepOf(w, id)], [OTHER, windows.length ? 'closing' : 'closing window'], at)
+    const all = await snapshots(w, id)
+    const why = windows.length ? undefined : 'window'
+    for (const st of all) {
+      const c = st.containers[id]
+      assert.deepStrictEqual([c && c.gate, c && c.closeWhy], [{ open: false, reason: 'closing' }, why], at)
+    }
+    // shown, and still no exit to the other rows
+    assert.equal(w.eval('Object.keys(state.containers)').join(), OTHER, at)
+    const [, popup, page] = all
+    assert.deepEqual([Object.keys(page.containers), Object.keys(popup.containers).sort()], [[id], [id, OTHER].sort()], at)
+    for (const reason of ['closing', 'close-failed', 'not-ready', 'proxy-down']) {
+      for (const managed of [false, true]) assert.deepEqual(fmt.blockedNext(reason, page, id, managed, 4, reason, false), { next: 'wait', show: 'closing' }, `${at} ${reason}`)
+    }
+    holds = false
+    release()
+    assert.deepEqual((await said).ok, true, at)
+    for (const st of await snapshots(w, id)) assert.equal(st.containers[id].host, ON_EXIT.host, at)
+    // off again in the same turn
+    await w.message({ cmd: 'unassign', cookieStoreId: id, host: ON_EXIT.host })
+    for (const st of await snapshots(w, id)) assert.equal(id in st.containers, false, at)
+  }
+  // a deleted one keeps its place among the rows to close, and has no entry
+  const w = await onClock()
+  await w.message(firstExit())
+  await w.advance(100)
+  report(w, 'identityRemoved', ID, ID)
+  await w.advance(1)
+  assert.deepEqual([w.eval('toClose.size'), w.eval(`removed.has('${ID}')`)], [1, true])
+  for (const st of await snapshots(w, ID)) assert.equal(ID in st.containers, false)
+})
+
+test('a tab another proxy took is named nowhere while its row is closing, and no exit shows on the other tabs before one is read', LIMIT, async () => {
+  const tabs = () => [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }, { id: 5, cookieStoreId: OTHER, url: 'https://example.org/' }]
+  const w = await onClock({ containers: { [OTHER]: ON_SPARE } })
+  w.tabs = tabs()
+  byContainer(w)
+  await w.message(firstExit())
+  await w.advance(1000)
+  w.eval(`noteReroute({ tabId: 4, type: 'main_frame', cookieStoreId: '${ID}', proxyInfo: { type: 'socks', host: '192.0.2.1', port: 1080 } })`)
+  await w.eval('updateAllBadges()')
+  await w.advance(1)
+  assert.deepEqual([w.eval('rerouted.size'), badgeOf(w), /elsewhere/.test(badgeOf(w, 5)[2])], [1, ['?', YELLOW, SWITCHING], false])
+
+  let hangs = false
+  const x = await onClock({}, { rig: (b) => {
+    const { get } = b.storage.local
+    b.storage.local.get = async (/** @type {any} */ k) => hangs && Array.isArray(k) && k.includes('hardening') ? new Promise(() => {}) : get(k)
+  } })
+  x.tabs = tabs()
+  hangs = true
+  x.message(firstExit())
+  await x.advance(20)
+  x.eval('updateAllBadges()')
+  await x.advance(1)
+  assert.deepEqual([badgeOf(x), badgeOf(x, 5)], [['?', YELLOW, SWITCHING], ['', '', 'Bulkhead']])
 })
 
 test('an error clears what was noted of its request on Force direct too, and one on an entry nothing can use is looked into', LIMIT, async () => {
@@ -9951,5 +12053,31 @@ test('a container is known again at a start by the name Firefox has, whatever of
     assert.equal(w.store.kept[SIX].now, hashed(name, w.store.nameSalt), name)
     assert.deepStrictEqual(await laterStarts(w, name), STAYS, name)
     if (fmt.shown(name) !== name) assert.deepStrictEqual(await laterStarts(w, fmt.shown(name)), SHUT, name)
+  }
+})
+
+test('the badge of a row whose number was given out twice does not offer to remove its exit, which is refused', LIMIT, async () => {
+  for (const [value, says] of /** @type {[any, string][]} */ ([
+    [true, 'First-party isolation was on in Firefox, so Bulkhead cannot finish switching. Restart Firefox'],
+    ['x', 'Bulkhead could not find out whether first-party isolation is on in Firefox, so it cannot finish switching. Restart Firefox']
+  ])) {
+    for (const twice of [false, true]) {
+      const w = await onClock()
+      w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+      if (twice) {
+        await w.message(firstExit())
+        await w.advance(SETTLES + 20)
+        await opened(w)
+        w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: ID } })
+        await w.advance(20)
+      }
+      w.isolation = async () => ({ value })
+      assert.equal((await w.message(firstExit())).ok, true)
+      await w.advance(20)
+      assert.equal(w.eval(`made.has('${ID}')`), twice)
+      assert.equal(w.badges[4].title, `Blocked: switching failed. ${says}${twice ? '.' : ', or remove the exit.'}`)
+      const out = await w.message({ cmd: 'unassign', cookieStoreId: ID, name: ID, gone: false, host: firstExit().host })
+      assert.deepEqual([out.ok, out.code], twice ? [false, 'made'] : [true, undefined])
+    }
   }
 })

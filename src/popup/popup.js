@@ -5,7 +5,7 @@
 /* global fmt, parts, providers, createProviderPicker */
 
 ;(() => {
-  const { h, put, redraw, mark, pill, nameTag, labelRow, circQuestion, muteBox, glyph, directRows, directFacts, CIRCUITS } = parts
+  const { h, put, redraw, mark, pill, nameTag, labelRow, circQuestion, muteBox, closeNote, settle, glyph, directRows, directFacts, CIRCUITS } = parts
   const { DIRECT } = fmt
   const view = /** @type {HTMLElement} */ (document.getElementById('view'))
   const said = /** @type {HTMLElement} */ (document.getElementById('said'))
@@ -27,6 +27,8 @@
   let snapshot = null
   /** @type {number | undefined} */
   let refreshTimer
+  /** @type {number | undefined} */
+  let soon
   /** @type {{ webRTC: { on: boolean } } | null} */
   let hardening = null
   /** @type {{ el: HTMLElement, open(): void, update(): void, close(): void } | null} */
@@ -41,6 +43,10 @@
   const ui = {
     stopAsk: false,
     stopMute: false,
+    // the warning before the tunnel button gives a first exit
+    noteAsk: false,
+    /** @type {number | null} */
+    noteAt: null,
     askedAt: 0,
     // the exit shown when the question was asked
     askedOn: '',
@@ -123,10 +129,13 @@
       picker.close()
       picker = null
     }
-    if (st.damaged) Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false })
+    if (st.damaged) Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false, noteAsk: false })
     if (!picker) renderMain()
     else if (was && was.torEnabled !== st.torEnabled) picker.update()
     announce()
+    // closing takes about four seconds, and the timer is nearly as long
+    if (soon) window.clearTimeout(soon)
+    if (fmt.closingOf(own()) === 'closing') soon = window.setTimeout(() => refresh().catch(lost), 1000)
   }
 
   const who = () => gone && !here ? fmt.GONE.name : identity ? identity.name : contextLabel()
@@ -162,6 +171,8 @@
     return fmt.status(c, {
       now: Date.now(),
       takeover: c && reroutedHere(c),
+      priv: cookieStoreId === 'firefox-private',
+      made: Boolean(snapshot && snapshot.made.includes(cookieStoreId)),
       port: snapshot ? providers.torPortOf(c, snapshot.torPorts) : undefined,
       perSite: snapshot ? snapshot.torPerSite : undefined,
       forSite: Boolean(snapshot && snapshot.tab && snapshot.tab.forSite)
@@ -201,9 +212,12 @@
     const active = /** @type {HTMLElement | null} */ (document.activeElement)
     const kept = active && view.contains(active) ? active.dataset.k || '' : ''
     document.body.classList.remove('picking')
-    document.body.classList.toggle('asking', ui.stopAsk && Boolean(own()))
+    if (ui.noteAsk && own()) ui.noteAsk = false
+    document.body.classList.toggle('asking', (ui.stopAsk && Boolean(own())) || ui.noteAsk)
     redraw(view, [...put(h('div'), build()).children])
     fit()
+    const said = ui.noteAsk && byKey('close-note')
+    if (said) settle(said, ui.noteAt, POPUP_MAX)
     if (kept) focusOn(kept, 'change', 'recheck', 'prow:mullvad', 'to-settings')
   }
 
@@ -263,7 +277,7 @@
   function strips () {
     const st0 = /** @type {StateSnapshot} */ (snapshot)
     // the question is the tallest thing the popup shows, and has the room to itself
-    if (ui.stopAsk && own()) return []
+    if ((ui.stopAsk && own()) || ui.noteAsk) return []
     /** @type {[string, string, () => void][]} */
     const all = []
     const settings = () => {
@@ -396,20 +410,55 @@
       errorLine(),
       identity
         ? null
-        : h('div', { class: 'row wrap' }, h('button', { type: 'button', dataK: 'tunnel', dataPress: 'acts', title: TUNNEL_TIP, ariaDisabled: ui.busy ? 'true' : null, text: 'Use the Mullvad tunnel exit', onclick: useTunnel }))
+        : ui.noteAsk
+          ? closeNote(fmt.closeWords(cookieStoreId, who(), 'the Mullvad tunnel exit', false), {
+              look: 'banner warn',
+              busy: ui.busy,
+              go: (e) => {
+                if (ui.busy || fmt.bounced(e.detail, ui.askedAt, performance.now())) return
+                assignTunnel(e)
+              },
+              back: () => {
+                ui.noteAsk = false
+                renderMain()
+                focusOn('tunnel')
+              }
+            })
+          : h('div', { class: 'row wrap' }, h('button', { type: 'button', dataK: 'tunnel', dataPress: 'acts', title: TUNNEL_TIP, ariaDisabled: ui.busy ? 'true' : null, text: 'Use the Mullvad tunnel exit', onclick: useTunnel }))
     ]
   }
 
-  async function useTunnel () {
+  /** @param {MouseEvent} e */
+  function useTunnel (e) {
+    if (ui.busy || !snapshot) return
+    if (snapshot.alwaysPrivate) {
+      assignTunnel(e)
+      return
+    }
+    Object.assign(ui, { noteAsk: true, noteAt: e.detail > 0 ? e.clientY : null, askedAt: performance.now() })
+    renderMain()
+    byKey('close-note')?.focus({ preventScroll: true })
+  }
+
+  /** @param {MouseEvent} event */
+  async function assignTunnel (event) {
     if (ui.busy) return
     ui.busy = true
     ui.error = ''
     say('')
     renderMain()
-    const out = await send({ cmd: 'assign', cookieStoreId, host: 'mullvad-direct' })
-    ui.busy = false
+    const out = await parts.giveExit({ entry: own(), id: cookieStoreId, host: 'mullvad-direct', always: snapshot?.alwaysPrivate, send, ...(ui.noteAsk ? { warned: { event, at: ui.askedAt } } : {}) })
+    if (out && out.left) {
+      ui.busy = false
+      return renderMain()
+    }
+    ui.noteAsk = false
     if (!out || !out.ok) refused(out, 'assign')
-    await refresh()
+    // its button is on screen until the state is there
+    await refresh().finally(() => {
+      ui.busy = false
+    })
+    renderMain()
     focusOn('change', 'tunnel')
   }
 
@@ -442,7 +491,7 @@
       h('div', { class: 'exit-wrap' },
         Object.hasOwn(NAME, c.provider) ? h('span', { class: 'pstub' }, mark(c.provider, 18, true), h('span', { text: NAME[c.provider] })) : null,
         card),
-      ui.stopAsk ? null : note(st),
+      ui.stopAsk ? null : note(st, fmt.closingMore(c)),
       ui.stopAsk || !reroute ? null : rerouteNote(reroute),
       errorLine(),
       fixed() ? h('p', { class: 'sub', text: fmt.MADE.line }) : null,
@@ -450,11 +499,11 @@
     ]
   }
 
-  /** @param {Status} st */
-  function note (st) {
+  /** @param {Status} st @param {string} [more] */
+  function note (st, more) {
     if (!st.note) return null
     return h('div', { class: `banner ${st.warn ? 'warn' : 'danger'}` },
-      h('div', { text: st.note }),
+      h('div', { text: more ? `${st.note} ${more}` : st.note }),
       st.raw && !st.warn ? h('div', { class: 'sub mono', text: st.raw }) : null)
   }
 
@@ -557,7 +606,7 @@
 
   /** @param {ContainerView} c @param {Status} st @param {boolean} locked */
   function buttons (c, st, locked) {
-    const unasked = c.provider === 'custom' && c.check === 'off' && !st.retry
+    const unasked = !fmt.canRetry(c) || (c.provider === 'custom' && c.check === 'off' && !st.retry)
     return h('div', { class: 'row wrap' },
       unasked ? null : h('button', { type: 'button', dataK: 'recheck', ariaDisabled: ui.busy ? 'true' : null, text: ui.busy ? 'Checking…' : st.retry || 'Re-check', onclick: recheck }),
       locked || left ? null : h('button', { type: 'button', dataK: 'change', text: 'Change exit', onclick: () => openPicker('') }),
@@ -634,7 +683,7 @@
   /** @param {string} tab */
   function openPicker (tab) {
     if (!snapshot || snapshot.damaged || picker || gone) return
-    Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false, error: '' })
+    Object.assign(ui, { stopAsk: false, stopMute: false, circAsk: false, noteAsk: false, error: '' })
     say('')
     document.body.classList.remove('asking', 'tight')
     document.body.classList.add('picking')

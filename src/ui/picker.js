@@ -36,6 +36,8 @@
     // it back: a rebuilt list starts at the top, so there is nothing to keep.
     /** @type {{ row: HTMLButtonElement, block: HTMLElement, origin: 'row' | 'search', openedAt: number } | null} */
     let pending = null
+    /** @type {{ row: HTMLElement, wrap: Element, box: HTMLElement, was: boolean } | null} */
+    let told = null
 
     const filterDefs = /** @type {const} */ ([
       ['Mullvad-owned', () => { filters.ownedOnly = !filters.ownedOnly }, () => filters.ownedOnly]
@@ -116,8 +118,9 @@
 
     /** @param {HTMLButtonElement} b @param {string} host @param {MouseEvent} e */
     function pick (b, host, e) {
+      if (told && told.row === b) return
       const users = confirmable(host)
-      if (!users) opts.onPick(host)
+      if (!users) opts.onPick(host, b, e)
       else if (!pending || pending.row !== b) openConfirm(b, host, users, 'row')
       else if (!bounce(e)) closeConfirm()
     }
@@ -150,7 +153,7 @@
       share.dataset.press = 'takes'
       share.setAttribute('aria-describedby', why.id)
       share.addEventListener('click', (e) => {
-        if (!bounce(e)) opts.onPick(host)
+        if (!bounce(e)) opts.onPick(host, row, e)
       })
       const actions = document.createElement('div')
       actions.className = 'row'
@@ -174,6 +177,29 @@
       row.setAttribute('aria-expanded', 'false')
       row.removeAttribute('aria-controls')
       pending = null
+    }
+
+    // The warning before a first exit stands under its row, like the question above
+    /** @param {HTMLElement} row @param {HTMLElement} box */
+    function tell (row, box) {
+      closeConfirm()
+      untell()
+      const wrap = row.closest('.picker-rowwrap') || row
+      wrap.after(box)
+      wrap.classList.add('open')
+      row.setAttribute('aria-expanded', 'true')
+      told = { row, wrap, box, was: row.classList.contains('picker-tunnel') || !confirmable(row.dataset.host || '') }
+    }
+
+    function untell () {
+      if (!told) return
+      const { row, wrap, box, was } = told
+      told = null
+      box.remove()
+      wrap.classList.remove('open')
+      if (was) row.removeAttribute('aria-expanded')
+      else row.setAttribute('aria-expanded', 'false')
+      list.style.maxHeight = ''
     }
 
     // A row is a button plus a sibling star, never a button inside a button:
@@ -250,6 +276,10 @@
 
     function renderList () {
       closeConfirm()
+      if (told) {
+        untell()
+        opts.onDrop()
+      }
       renderAlso()
       const q = search.value
       const matches = relaylib.searchRelays(opts.relays, q, filters)
@@ -282,7 +312,7 @@
         sub.textContent = 'follows the app’s server'
         sub.title = 'Routes through 10.64.0.1, the SOCKS endpoint of whatever server the Mullvad app is connected to. When the app is off it cannot be reached, so traffic is blocked.'
         md.append(name, sub)
-        md.addEventListener('click', () => opts.onPick('mullvad-direct'))
+        md.addEventListener('click', e => opts.onPick('mullvad-direct', md, e))
         frag.append(md)
         const quick = [...new Set([...favorites, ...opts.recents])]
           .map(h => matches.find(r => r.host === h))
@@ -349,7 +379,7 @@
         const host = first.dataset.host
         const users = confirmable(host)
         if (users) openConfirm(first, host, users, 'search')
-        else opts.onPick(host)
+        else opts.onPick(host, first)
       }
     })
 
@@ -378,7 +408,7 @@
     renderChips()
     renderList()
     el.append(search, chips, also, list)
-    return { el, focus: () => search.focus() }
+    return { el, list, tell, untell, focus: () => search.focus() }
   }
 
   globalThis.createPicker = createPicker

@@ -14,7 +14,7 @@
   const safeTarget = /^https?:\/\//i.test(url) ? url : ''
 
   // states that are no failed check, or where no check comes by itself
-  const QUIET = new Set(['container-direct', 'proxy-unverified', 'check-taken', 'tor-checking', 'assignments-damaged', 'tor-webrtc', 'tor-prefetch', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'pages-failing', 'unknown'])
+  const QUIET = new Set(['closing', 'close-failed', 'container-direct', 'proxy-unverified', 'check-taken', 'tor-checking', 'assignments-damaged', 'tor-webrtc', 'tor-prefetch', 'tor-down', 'tor-not-exit', 'tor-check-failed', 'pages-failing', 'unknown'])
   let early = reason === 'not-ready' || reason === 'assignments-damaged'
 
   const HINT = 'If the Mullvad app is connected and this keeps failing, close Firefox completely and open it yourself. None of your Mullvad servers is answering, which is what a Firefox outside the tunnel looks like: one opened by an app that Mullvad\'s split tunnelling excludes (a link clicked in Steam, say). Tabs with no exit set are then on your real connection.'
@@ -66,7 +66,10 @@
       port,
       via: shown === 'rerouted' ? via : undefined,
       target: safeTarget !== '',
-      heldDirect: Boolean(last && last.heldDirect && last.heldDirect.includes(container))
+      priv: container === 'firefox-private',
+      made: Boolean(last && last.made && last.made.includes(container)),
+      heldDirect: Boolean(last && last.heldDirect && last.heldDirect.includes(container)),
+      unset: Boolean(last && last.ready && !last.removed && !c)
     })
     // keep the slug for bug reports, but it is not an explanation
     write($('reason'), words.label)

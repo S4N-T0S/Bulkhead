@@ -108,7 +108,10 @@
       return
     }
 
-    const out = await assign('firefox-default', TEST_RELAY)
+    // as the pages give an exit, then wait for its closing step
+    const out = await assign('firefox-default', TEST_RELAY, undefined, true)
+    const waits = () => /** @type {Map<string, { word: string, why: string }>} */ (state.toClose).get('firefox-default')
+    if (out.ok && !await waitFor(() => !waits(), 60000)) t(`FAIL closing step of firefox-default: ${JSON.stringify(waits())}`)
     if (!out.ok) {
       t(`FAIL assign: ${out.error}`)
       t('done')

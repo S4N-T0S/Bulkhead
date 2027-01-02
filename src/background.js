@@ -3,7 +3,7 @@
 // re-implement one; this file's job is state, I/O, health and what the user
 // sees. relays.js owns the relay-list logic.
 
-/* global decide, configOf, forcedDirect, hasExit, exitState, gateState, gateOf, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, refusesPasskeyLookup, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
+/* global decide, configOf, forcedDirect, hasExit, isHelper, waitsForClose, closesFirst, exitState, gateState, gateOf, webrtcLocked, prefetchOff, opensWith, startingHealth, OPEN_REASONS, refusesRoute, limitsWebRTC, removedHold, refusesPreview, refusesStatus, refusesPasskeyLookup, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, probeTraversed, usableProxy, R, PROBE_MARKER, TOR_USERNAME, relaylib, providers, fmt */
 
 // Any extension can open this page's address in a tab. That copy's router
 // would register after the real one and win, from state of its own. First
@@ -38,6 +38,11 @@ const CHECK_ERROR_WAIT_MS = 250
 // re-run once a moment later, past FAILOVER_SECONDS, before any verdict.
 // Only a mis-carry that repeats is evidence worth convicting on.
 const RECHECK_DELAY_MS = FAILOVER_SECONDS * 1000 + 1000
+// so a connection still being set up is there to be closed
+const CLOSE_SETTLE_MS = 3500
+const CLOSE_TRY_MS = 5000
+// past the last tab, or the user's settings may put it beside the active one
+const LAST_TAB = 1e6
 const RELAY_TTL_MS = 24 * 60 * 60 * 1000
 // the servers may really be gone, so don't refuse a short list forever
 const RELAY_SHRINK_WAIT_MS = 7 * 24 * 60 * 60 * 1000
@@ -105,7 +110,9 @@ const state = {
   removedOn: new Map(),
   heldExit: new Map(),
   self: location.href,
-  issued: new Map()
+  issued: new Map(),
+  toClose: new Map(),
+  helpers: new Set()
 }
 
 const removed = /** @type {Set<string>} */ (state.removed)
@@ -137,6 +144,20 @@ let madeStored = ''
 let madeRetry = 0
 let listTaken = false
 let appStarted = false
+const toClose = /** @type {Map<string, ClosingStep>} */ (state.toClose)
+const helpers = /** @type {Set<string>} */ (state.helpers)
+let toCloseStored = ''
+// why no try can succeed before Bulkhead restarts
+let neverCloses = ''
+let windowsOpened = 0
+// the background page is private and no normal window was seen, so there is no closing step
+let alwaysPrivate = false
+let modeRead = false
+let normalSeen = false
+// how many tabs.create have not answered, and tabs lost meanwhile
+let creating = 0
+/** @type {Map<number, 'taken' | 'unloaded'>} */
+const lostTabs = new Map()
 // what Firefox reported before the first read
 /** @type {['made' | 'gone' | 'renamed', string, unknown][]} */
 let early = []
@@ -284,10 +305,44 @@ function serialize (fn) {
   return next
 }
 
+function seeNormal () {
+  if (normalSeen) return
+  normalSeen = true
+  alwaysPrivate = false
+  // outlives a stop of Bulkhead's process, not Bulkhead being switched off
+  const note = () => {
+    browser.storage.session.set({ normalSeen }).catch(() => null)
+  }
+  if (state.ready) note()
+  else afterRead.push(note)
+}
+
+// The background page is private where Firefox never remembers history. That
+// can be switched on with normal windows open, so none may have been seen.
+/** @returns {Promise<void> | null} */
+function readMode () {
+  modeRead = true
+  try {
+    if (browser.extension.inIncognitoContext === true) return onlyPrivate()
+  } catch {}
+  seeNormal()
+  return null
+}
+
+async function onlyPrivate () {
+  try {
+    const [open, s] = await Promise.all([browser.windows.getAll(), browser.storage.session.get('normalSeen')])
+    alwaysPrivate = !normalSeen && !s.normalSeen && open.every(w => w.incognito)
+  } catch {}
+  if (!alwaysPrivate) seeNormal()
+}
+
 /** @param {any[]} [given] a list to judge by */
 async function hydrate (given) {
   return serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening', 'madeOn', 'kept', 'nameSalt'])
+    const asked = modeRead ? null : readMode()
+    if (asked) await asked
+    const s = await browser.storage.local.get(['containers', 'customExits', 'torPorts', 'torEnabled', 'torPerSite', 'strict', 'allowLocal', 'limitWebRTC', 'hardening', 'madeOn', 'kept', 'nameSalt', 'toClose'])
     const list = given || await listToJudge(s.kept)
     // Read as none, every container that had an exit would go direct. A list
     // that reads again after damage was put there by something else.
@@ -305,7 +360,10 @@ async function hydrate (given) {
     const { containers, stale } = relaylib.mergeAssignments(state.containers, readContainers(s), startingHealth)
     const marks = Object.keys(reads).filter(id => marked(id, reads[id]))
     marksRead = new Set(marks)
-    if (!listTaken) takeMade(s, reads)
+    if (!listTaken) {
+      takeToClose(s.toClose, reads)
+      takeMade(s, reads)
+    }
     judge(list, reads)
     // only the first clean read says what a container removed before it had
     const settle = () => {
@@ -331,6 +389,7 @@ async function hydrate (given) {
     const wasInert = !Object.keys(state.containers).length
     state.containers = containers
     seenOnExits()
+    readToClose()
     // The timer leaves it alone while nothing is assigned, so it can be far back.
     if (wasInert && Object.keys(containers).length) moveTail()
     for (const id of Object.keys(renamed)) {
@@ -662,6 +721,10 @@ const GO_DIRECT = Object.freeze({})
 // invalid return here means a direct connection, so it only ever assigns.
 /** @param {browser.proxy._OnRequestDetails} d @param {boolean} [note] @returns {unknown} */
 function route (d, note = true) {
+  if (isHelper(state, d)) {
+    if (note) helperRouted(d)
+    return [UNROUTABLE, null]
+  }
   // Firefox waits for the promise before it goes on to the gate
   if (!firstReadOver) return firstRead.then(() => route(d, note))
   if (d.type === 'main_frame' && d.tabId >= 0) noteId(tabbed, d.requestId)
@@ -724,6 +787,7 @@ function exitFor (d, note) {
     // its label can be another container's, see refusesPreconnect
     if (forced && d.type === 'speculative') return [UNROUTABLE, null]
     if (state.allowLocal && isLoopbackUrl(d.url)) return forced ? GO_DIRECT : c ? null : { type: 'direct' }
+    if (waitsForClose(state, id)) return [UNROUTABLE, null]
     if (!id || !c) return { type: 'direct' }
     if (forced) return GO_DIRECT
     // Same validity test the gate uses. If these two ever disagree, a config
@@ -1010,6 +1074,15 @@ function socksInfo (c, cookieStoreId, site, tabId, alone) {
 const BLOCKED_PAGE = browser.runtime.getURL('blocked/blocked.html')
 
 browser.webRequest.onBeforeRequest.addListener((d) => {
+  // ahead of the log and the blocked page, neither of which is for this tab
+  if (isHelper(state, d)) {
+    try {
+      helperAtGate(d)
+    } catch (e) {
+      log('[bulkhead] closing step threw:', String(e))
+    }
+    return { cancel: true }
+  }
   const live = issuedFor(state.issued, d.url)
   // only this page's own request with an unspent token is a check or a look,
   // so a lookalike can't change a verdict
@@ -1053,6 +1126,7 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   }
   // read once, a later hop is routed anew or comes from cache
   bareAt.delete(d.requestId)
+  if (d.type === 'main_frame') helperTaken(d.tabId)
   const on = d.cookieStoreId ? state.containers[d.cookieStoreId] : undefined
   if (d.type === 'main_frame' && on && on.provider === 'tor') watchLocks()
   if (out.verdict === 'allow') {
@@ -1081,8 +1155,10 @@ browser.webRequest.onBeforeRequest.addListener((d) => {
   if (out.reason === R.PRE_ROUTE || out.reason === R.THUMBNAIL) return { cancel: true }
   // a taken check already shows on its container, and one every 30 s would
   // push real blocks out of the list
-  if (!live || !mine) recordBlock(d, out.reason)
-  else if (probing && out.reason === R.REROUTED) probeStopped.add(live.token)
+  if (!live || !mine) {
+    // over in seconds, and a page asks for a lot in that time
+    if (out.reason !== R.CLOSING) recordBlock(d, out.reason)
+  } else if (probing && out.reason === R.REROUTED) probeStopped.add(live.token)
   if (out.reason === R.REROUTED) noteReroute(d)
   if (out.reason === R.TOR_DOWN && d.type === 'main_frame' && d.tabId >= 0) lookAfterBlock(d.cookieStoreId)
 
@@ -1867,6 +1943,12 @@ function failing (c) {
   return convicted(c) || exitState(c).reason === R.CHECK_TAKEN
 }
 
+// the same for a row, whose exit does not count before it is in use
+/** @param {string} id @returns {boolean} */
+function rowFailing (id) {
+  return waitsForClose(state, id) ? gateOf(state, id).reason === R.CLOSE_FAILED : failing(configOf(state, id))
+}
+
 /** @returns {boolean} */
 function relayStillDown () {
   return Object.values(state.containers).some(o => Boolean(o.socksHost) && convicted(o))
@@ -2018,7 +2100,8 @@ async function updateAllBadges () {
 /** @param {browser.tabs.Tab} tab */
 function badgeTab (tab) {
   if (tab.id === undefined) return
-  const c = tab.cookieStoreId ? configOf(state, tab.cookieStoreId) : undefined
+  const waits = waitsForClose(state, tab.cookieStoreId)
+  const c = tab.cookieStoreId ? configOf(state, tab.cookieStoreId) || (waits ? NO_EXIT : undefined) : undefined
   const managing = hasExit(state)
   let text = ''
   let color = '#5b6674'
@@ -2047,9 +2130,11 @@ function badgeTab (tab) {
   // the same words the pill has, so the two can't disagree
   const tor = c && c.provider === 'tor' ? c : undefined
   const site = tor && state.torPerSite === true ? providers.pageSite(tab.url, BLOCKED_PAGE) : ''
-  const st = fmt.status(c && { ...c, gate }, {
+  const st = fmt.status(c && { ...c, gate, ...(waits ? closeWhy(/** @type {string} */ (tab.cookieStoreId)) : {}) }, {
     now: Date.now(),
     takeover: reroute,
+    priv: tab.cookieStoreId === 'firefox-private',
+    made: made.has(/** @type {string} */ (tab.cookieStoreId)),
     port: tor && portView(tor),
     perSite: state.torPerSite === true,
     forSite: site !== '' && seenFor.get(/** @type {string} */ (tab.cookieStoreId)) === site
@@ -2069,10 +2154,10 @@ function badgeTab (tab) {
   // The badge is per tab, so a container whose only tab is in the background
   // would fail without a trace. Every other tab names it instead.
   const elsewhere = Object.keys(state.containers).filter((id) => {
-    const o = state.containers[id]
-    return id !== tab.cookieStoreId && (failing(o) || ((exitState(o).open || forcedDirect(state, id)) && reroutedIn(id) !== undefined))
+    if (id === tab.cookieStoreId) return false
+    return rowFailing(id) || (!waitsForClose(state, id) && (exitState(state.containers[id]).open || forcedDirect(state, id)) && reroutedIn(id) !== undefined)
   })
-  if (elsewhere.length && !(c && (failing(c) || reroute))) {
+  if (elsewhere.length && !(c && tab.cookieStoreId && (rowFailing(tab.cookieStoreId) || reroute))) {
     const isGone = (/** @type {string} */ id) => unlisted.has(id) && names.get(id) === fmt.GONE.name
     // deleted containers share one name, so it's listed once
     const said = elsewhere.filter((id, i) => !isGone(id) || elsewhere.findIndex(isGone) === i).map(id => fmt.shown(names.get(id) || id))
@@ -2084,7 +2169,8 @@ function badgeTab (tab) {
 }
 
 browser.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (Object.keys(state.containers).length || removed.size || state.damaged) badgeTab(tab)
+  if (info.discarded === true) helperUnloaded(tabId)
+  if (Object.keys(state.containers).length || removed.size || toClose.size || state.damaged) badgeTab(tab)
   if (tab.cookieStoreId && removed.has(tab.cookieStoreId) && !reused.has(tab.cookieStoreId)) retitle()
 })
 
@@ -2422,25 +2508,36 @@ function takeEarly (assigned) {
 function storeNotes () {
   if (!listTaken) return
   // damaged settings are left alone until a reset or a save has written
-  serialize(async () => state.damaged && !mended ? undefined : setNoted({})).catch(() => {
-    clearTimeout(madeRetry)
-    madeRetry = setTimeout(storeNotes, 5000)
-  })
+  serialize(async () => state.damaged && !mended ? undefined : setNoted({})).catch(storeNotesLater)
 }
 
-// one write, so an exit is never stored without the record of whose it is
-/** @param {Record<string, unknown>} items @param {Record<string, KeptRecord>} [records] */
-async function setNoted (items, records = kept) {
+function storeNotesLater () {
+  clearTimeout(madeRetry)
+  madeRetry = setTimeout(storeNotes, 5000)
+}
+
+// one write, so an exit is never stored without the record of whose it is, or
+// a first exit without the note that its row still has to be closed
+/** @param {Record<string, unknown>} items @param {Record<string, KeptRecord>} [records] @param {string[]} [owed] rows to close, those in memory if not given */
+async function setNoted (items, records = kept, owed) {
   const madeOn = [...made]
   const text = JSON.stringify(records)
   const all = { ...items }
   if (listTaken && String(madeOn) !== madeStored) all.madeOn = madeOn
   if (listTaken && text !== keptStored) all.kept = JSON.parse(text)
   if (all.kept) all.nameSalt = text === '{}' ? '' : nameSalt
-  if (!Object.keys(all).length) return
-  await browser.storage.local.set(all)
+  // before the first read storage can hold more than is known here
+  const rows = owed || (listTaken ? [...toClose.keys()] : undefined)
+  const rowsText = rows && rows.length ? JSON.stringify(rows) : ''
+  if (rowsText && rowsText !== toCloseStored) all.toClose = rows
+  if (Object.keys(all).length) await browser.storage.local.set(all)
   if (all.madeOn) madeStored = String(madeOn)
   if (all.kept) keptStored = text
+  if (all.toClose) toCloseStored = rowsText
+  if (!rows || rowsText || !toCloseStored) return
+  await browser.storage.local.remove('toClose').then(() => {
+    toCloseStored = ''
+  }, storeNotesLater)
 }
 
 /** @param {string} id @returns {boolean} */
@@ -2517,10 +2614,326 @@ function leaveDirect (id, toExit = false) {
   updateBadgesFor(id)
 }
 
+// A row that had no exit and is given one stays blocked until connections it
+// opened before are closed. A forced reload of a tab in that row closes them,
+// at once and again once CLOSE_SETTLE_MS are over. Going past the gate, the
+// later one says it was done. No proof, no opening.
+
+/** @typedef {{ came: boolean, off: number }} ClosingTry its last reload was seen at the gate, and how often isolation was off since that was called */
+
+/** @param {string} id @returns {ClosingStep} */
+function holdForClosing (id) {
+  dropStep(id)
+  /** @type {ClosingStep} */
+  const step = { word: 'closing', why: '', run: null, idle: true, stored: false, settled: false, last: false, proved: false, reading: false, url: '', tab: undefined, loads: new Map(), wait: 0, limit: 0 }
+  toClose.set(id, step)
+  return step
+}
+
+/** @param {string} id @param {ClosingStep} step */
+function startClosing (id, step) {
+  step.idle = false
+  step.wait = setTimeout(() => {
+    if (toClose.get(id) !== step) return
+    step.settled = true
+    if (!step.run) return
+    if (step.tab === undefined) limitTry(id, step)
+    else reloadHelper(id, step)
+  }, CLOSE_SETTLE_MS)
+  tryClosing(id, step)
+}
+
+/** @param {string} id @param {ClosingStep} step */
+async function tryClosing (id, step) {
+  /** @type {ClosingTry} */
+  const run = { came: false, off: 0 }
+  const failed = step.word === 'close-failed'
+  Object.assign(step, { run, word: 'closing', why: '', last: false, tab: undefined, url: '' })
+  step.loads.clear()
+  if (step.settled) limitTry(id, step)
+  if (failed) updateAllBadges()
+  else updateBadgesFor(id)
+  const on = () => step.run === run
+  try {
+    const seen = await isolated()
+    neverCloses = neverCloses || seen
+    if (!on()) return
+    if (neverCloses) {
+      closeFailed(id, step, neverCloses)
+      return
+    }
+    let opened
+    let at
+    do {
+      opened = windowsOpened
+      at = await windowFor(id)
+      if (!on()) return
+    } while (!at && opened !== windowsOpened)
+    if (!at) {
+      endTry(step)
+      step.why = 'window'
+      updateBadgesFor(id)
+      return
+    }
+    const url = `https://${UNROUTABLE_HOST}/${randomToken()}`
+    step.url = url
+    // Firefox asks about a connection to it before the tab is there
+    helpers.add(url)
+    if (!creating++) lostTabs.clear()
+    let tab
+    try {
+      tab = await browser.tabs.create({ url, cookieStoreId: id, windowId: at.id, index: LAST_TAB, active: false })
+    } finally {
+      creating--
+    }
+    const lost = lostTabs.get(/** @type {number} */ (tab.id))
+    const tabId = lost === 'taken' ? undefined : tab.id
+    if (!on()) {
+      closeTab(tabId)
+      return
+    }
+    step.tab = tabId
+    if (lost) closeFailed(id, step, 'failed')
+    else reloadHelper(id, step)
+  } catch (e) {
+    log(`[bulkhead] ${id}: closing step failed:`, String(e))
+    const off = CONTAINER_ID.test(id) && await browser.contextualIdentities.query({}).then(() => false, () => true)
+    if (on()) closeFailed(id, step, off ? 'tabs-off' : 'failed')
+  }
+}
+
+// with first-party isolation on, the reload is no proof
+/** @returns {Promise<string>} */
+async function isolated () {
+  try {
+    const { value } = await browser.privacy.websites.firstPartyIsolate.get({})
+    return value === false ? '' : value === true ? 'isolation' : 'unread'
+  } catch {
+    return 'unread'
+  }
+}
+
+/** @param {string} id @returns {Promise<browser.windows.Window | undefined>} */
+async function windowFor (id) {
+  const open = (await browser.windows.getAll()).filter(w => w.type === 'normal' && w.incognito === (id === 'firefox-private'))
+  return open.find(w => w.focused) || open[0]
+}
+
+/** @param {string} id @param {ClosingStep} step */
+function reloadHelper (id, step) {
+  const { tab } = step
+  const run = /** @type {ClosingTry} */ (step.run)
+  const last = step.last = step.settled
+  if (last) limitTry(id, step)
+  browser.tabs.reload(/** @type {number} */ (tab), { bypassCache: true }).then(() => {
+    if (last) openIfOff(id, step, run)
+  }, () => {
+    if (step.run === run) closeFailed(id, step, 'closed')
+  })
+}
+
+// isolation can be switched on after the try began, so it is read again when
+// the last reload is called and when that reload is at the gate
+/** @param {string} id @param {ClosingStep} step @param {ClosingTry} run */
+async function openIfOff (id, step, run) {
+  const seen = await isolated()
+  neverCloses = neverCloses || seen
+  if (step.run !== run) return
+  if (neverCloses) closeFailed(id, step, neverCloses)
+  else if (++run.off === 2) closingDone(id, step)
+}
+
+/** @param {string} id @param {ClosingStep} step */
+function closingDone (id, step) {
+  step.proved = true
+  endTry(step)
+  if (!step.reading) letGoOf(id)
+}
+
+/** @param {string} id @param {ClosingStep} step */
+function limitTry (id, step) {
+  const { run } = step
+  clearTimeout(step.limit)
+  const limit = step.limit = setTimeout(() => {
+    if (step.run === run && step.limit === limit) closeFailed(id, step, 'failed')
+  }, CLOSE_TRY_MS)
+}
+
+/** @param {number | undefined} tabId */
+function closeTab (tabId) {
+  if (tabId !== undefined) browser.tabs.remove(tabId).catch(() => null)
+}
+
+/** @param {ClosingStep} step */
+function endTry (step) {
+  const { tab } = step
+  step.run = null
+  step.tab = undefined
+  clearTimeout(step.limit)
+  closeTab(tab)
+}
+
+/** @param {string} id @param {ClosingStep} step @param {string} why */
+function closeFailed (id, step, why) {
+  endTry(step)
+  step.word = 'close-failed'
+  step.why = why
+  log(`[bulkhead] ${id}: closing step failed (${why}), still blocked`)
+  updateAllBadges()
+}
+
+/** @param {string} id */
+function dropStep (id) {
+  const step = toClose.get(id)
+  if (!step) return
+  clearTimeout(step.wait)
+  endTry(step)
+  toClose.delete(id)
+}
+
+/** @param {string} id */
+function letGoOf (id) {
+  const was = rowFailing(id)
+  dropStep(id)
+  storeNotes()
+  if (was !== rowFailing(id)) updateAllBadges()
+  else updateBadgesFor(id)
+}
+
+/** @param {(step: ClosingStep) => boolean} test @returns {[string, ClosingStep] | undefined} */
+function runningStep (test) {
+  for (const [id, step] of toClose) if (step.run && test(step)) return [id, step]
+}
+
+// a load asked about again on its way is no newer, so it keeps its first note
+/** @param {browser.proxy._OnRequestDetails} d */
+function helperRouted (d) {
+  if (d.type !== 'main_frame') return
+  const at = runningStep(step => step.url === d.url)
+  if (at && !at[1].loads.has(d.requestId)) at[1].loads.set(d.requestId, { tab: d.tabId, last: at[1].last })
+}
+
+// The first load of the tab does not count, since a reload can come before it.
+// Of the later ones only the first asked about after the last reload does.
+/** @param {{ url: string, type: string, tabId: number, requestId: string, cookieStoreId?: string, proxyInfo?: RouteInfo | null }} d */
+function helperAtGate (d) {
+  if (d.type !== 'main_frame') return
+  const at = runningStep(step => step.url === d.url)
+  if (!at) return
+  const [id, step] = at
+  const run = /** @type {ClosingTry} */ (step.run)
+  if (d.tabId !== step.tab || !step.last || run.came) return
+  const ofTab = [...step.loads].filter(([, load]) => load.tab === d.tabId)
+  const n = ofTab.findIndex(([requestId]) => requestId === d.requestId)
+  if (n === 0) {
+    // the last reload may have done no more than load it, so none after it counts
+    if (ofTab[0][1].last && ofTab.length === 1) step.last = false
+    return
+  }
+  if (n > 0 && !ofTab[n][1].last) return
+  const via = d.proxyInfo
+  const kept = via && via.type === UNROUTABLE.type && via.host === UNROUTABLE.host && via.port === UNROUTABLE.port
+  if (n < 0 || n !== ofTab.findIndex(([, load], i) => i > 0 && load.last) || d.cookieStoreId !== id || !kept) {
+    closeFailed(id, step, 'failed')
+    return
+  }
+  run.came = true
+  openIfOff(id, step, run)
+}
+
+// whoever took the tab somewhere else keeps it
+/** @param {number} tabId */
+function helperTaken (tabId) {
+  if (creating) lostTabs.set(tabId, 'taken')
+  const at = tabId >= 0 ? runningStep(step => step.tab === tabId) : undefined
+  if (!at) return
+  at[1].tab = undefined
+  closeFailed(at[0], at[1], 'failed')
+}
+
+// a reload only wakes an unloaded tab
+/** @param {number} tabId */
+function helperUnloaded (tabId) {
+  if (creating && !lostTabs.has(tabId)) lostTabs.set(tabId, 'unloaded')
+  const at = runningStep(step => step.tab === tabId)
+  if (at) closeFailed(at[0], at[1], 'failed')
+}
+
+const TELL = Object.freeze({ ok: false, error: 'not told', code: 'tell' })
+
+// What a press for an exit owes, null for nothing. Asked before anything is changed.
+/** @param {string} id @param {unknown} told @param {unknown} stored toClose in storage @param {Record<string, unknown>} containers @returns {{ told: boolean, fresh: boolean, before: string[], rows: string[] } | null} */
+function owes (id, told, stored, containers) {
+  if (alwaysPrivate) return null
+  const inForce = listTaken || toClose.has(id) ? !closesFirst(state, id) : usableProxy(providers.readContainer(containers[id]))
+  if (inForce) return null
+  const step = waitsForClose(state, id) ? toClose.get(id) : undefined
+  const before = [...new Set([...(listTaken ? [] : rowsToClose(stored, containers)), ...toClose.keys()])]
+  return { told: told === true || (step !== undefined && step.word === 'closing'), fresh: !step, before, rows: [...new Set([...before, id])] }
+}
+
+// in the turn the write is done
+/** @param {string} id @param {{ told: boolean, fresh: boolean }} owed @param {unknown} told */
+function closeBefore (id, owed, told) {
+  const step = owed.fresh ? holdForClosing(id) : toClose.get(id)
+  // opened during the write, on the exit it had
+  if (!step) return
+  step.reading = true
+  if (owed.fresh) startClosing(id, step)
+  else if (step.word === 'close-failed' && told === true) tryClosing(id, step)
+}
+
+// the read after a press is over, whatever came of it
+/** @param {string} id */
+function readOver (id) {
+  const step = toClose.get(id)
+  if (!step) return
+  step.reading = false
+  if (step.proved) letGoOf(id)
+}
+
+/** @param {string} id */
+function closeAgain (id) {
+  const step = waitsForClose(state, id) ? toClose.get(id) : undefined
+  if (!step || step.run || step.proved) return
+  if (step.idle) startClosing(id, step)
+  else tryClosing(id, step)
+}
+
+// a list that cannot be read counts for every row with an exit
+/** @param {unknown} raw @param {Record<string, unknown>} containers as stored @returns {string[]} */
+function rowsToClose (raw, containers) {
+  if (raw === undefined) return []
+  if (Array.isArray(raw) && raw.every(id => assignable(id))) return raw
+  return Object.keys(containers).filter(id => assignable(id) && !marked(id, containers[id]) && usableProxy(providers.readContainer(containers[id])))
+}
+
+/** @param {unknown} raw @param {Record<string, unknown>} containers as stored */
+function takeToClose (raw, containers) {
+  toCloseStored = raw === undefined ? '' : JSON.stringify(raw)
+  // a restart of Firefox leaves nothing to close
+  if (appStarted || alwaysPrivate) return
+  for (const id of rowsToClose(raw, containers)) if (!toClose.has(id)) holdForClosing(id).stored = true
+}
+
+// in the turn a new list is in force. A blocked number keeps its place.
+function readToClose () {
+  for (const [id, step] of toClose) {
+    step.reading = false
+    if (removed.has(id)) continue
+    const c = state.containers[id]
+    if (step.proved || !c || c.provider === 'direct') letGoOf(id)
+    else if (step.idle) startClosing(id, step)
+    // a window can have opened while the number was blocked
+    else if (step.why === 'window') closeAgain(id)
+  }
+}
+
 // doesn't fire when only Bulkhead reloads
 browser.runtime.onStartup.addListener(() => {
   appStarted = true
   for (const id of made) if (!madeNow.has(id)) made.delete(id)
+  for (const [id, step] of toClose) if (step.stored) letGoOf(id)
   storeNotes()
 })
 
@@ -2838,8 +3251,8 @@ async function listed (id) {
   }
 }
 
-/** @param {string} cookieStoreId @param {string} host @param {unknown} [shown] the name the page showed @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
-async function assign (cookieStoreId, host, shown) {
+/** @param {string} cookieStoreId @param {string} host @param {unknown} [shown] the name the page showed @param {unknown} [told] true once the page has said that a first exit opens a tab @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function assign (cookieStoreId, host, shown, told) {
   const closed = usedNumber(cookieStoreId)
   // listed() answers yes when Firefox won't say, too lax for a used number
   const here = assignable(cookieStoreId) && typeof host === 'string' && await (closed ? firefoxLists : listed)(cookieStoreId)
@@ -2866,7 +3279,7 @@ async function assign (cookieStoreId, host, shown) {
       cc: ''
     }
   } else if (host.startsWith('tor:')) {
-    return assignTor(cookieStoreId, host, shown, since)
+    return assignTor(cookieStoreId, host, shown, told, since)
   } else if (host.startsWith('custom:')) {
     const s = await browser.storage.local.get('customExits')
     const exit = storedExits(s.customExits).find(e => `custom:${e.id}` === host)
@@ -2934,12 +3347,14 @@ async function assign (cookieStoreId, host, shown) {
   if (!usableProxy(config)) return { ok: false, error: 'Refused an unroutable proxy configuration.' }
 
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'recents', 'madeOn', 'kept', 'nameSalt'])
+    const s = await browser.storage.local.get(['containers', 'recents', 'madeOn', 'kept', 'nameSalt', 'toClose'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     const unread = tooEarly(cookieStoreId, s, containers)
     if (unread) return unread
     if (usedNumber(cookieStoreId) && !since) return NOT_THERE
+    const owed = owes(cookieStoreId, told, s.toClose, containers)
+    if (owed && !owed.told) return TELL
     /** @type {KeptRecord | null | undefined} */
     let record
     if (since) {
@@ -2958,17 +3373,21 @@ async function assign (cookieStoreId, host, shown) {
     await setNoted({
       containers,
       recents: listed ? [config.host, ...recents.filter(h => h !== config.host)].slice(0, 6) : recents
-    }, keptWith(cookieStoreId, record))
+    }, keptWith(cookieStoreId, record), owed ? owed.rows : undefined)
     leaveDirect(cookieStoreId, true)
     if (since && openable.get(cookieStoreId) !== since) {
-      await setNoted({ containers: was, recents })
+      await setNoted({ containers: was, recents }, kept, owed ? owed.before : undefined)
       return NOT_THERE
     }
     if (record !== undefined) take(cookieStoreId, record)
     if (closed) reopen(cookieStoreId)
+    if (owed) closeBefore(cookieStoreId, owed, told)
     return { ok: true }
   })
-  return out.ok ? inForce(out, cookieStoreId) : out
+  if (!out.ok) return out
+  const said = await inForce(out, cookieStoreId)
+  readOver(cookieStoreId)
+  return said
 }
 
 // A page asks how things stand as soon as its change is answered, so the
@@ -3028,18 +3447,20 @@ const PREFETCH_HELD = 'Another extension or a policy keeps prefetching on here, 
 // Tor carries no UDP, so a call from such a container would leave beside it.
 // The WebRTC policy has to be in force before the container routes anything,
 // and where something else holds it the container is not put on Tor.
-/** @param {string} cookieStoreId @param {string} host @param {unknown} shown @param {object} [since] only for a closed id @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
-async function assignTor (cookieStoreId, host, shown, since) {
+/** @param {string} cookieStoreId @param {string} host @param {unknown} shown @param {unknown} told @param {object} [since] only for a closed id @returns {Promise<{ ok: boolean, error?: string, code?: string }>} */
+async function assignTor (cookieStoreId, host, shown, told, since) {
   /** @type {Promise<boolean> | undefined} */
   let read
   // read inside the queue, so "Offer Tor" going off in another page can't race this
   const out = await serialize(async () => {
-    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled', 'limitWebRTC', 'torNoticeDone', 'madeOn', 'kept', 'nameSalt'])
+    const s = await browser.storage.local.get(['containers', 'torPorts', 'torEnabled', 'limitWebRTC', 'torNoticeDone', 'madeOn', 'kept', 'nameSalt', 'toClose'])
     const containers = storedAssignments(s.containers)
     if (!containers) return refusedDamaged()
     const unread = tooEarly(cookieStoreId, s, containers)
     if (unread) return unread
     if (usedNumber(cookieStoreId) && !since) return NOT_THERE
+    const owed = owes(cookieStoreId, told, s.toClose, containers)
+    if (owed && !owed.told) return TELL
     if (s.torEnabled === false) return { ok: false, error: TOR_OFF }
     const port = providers.torPorts(s.torPorts).find(p => `tor:${p.id}` === host)
     if (!port) return { ok: false, error: PORT_GONE }
@@ -3065,15 +3486,16 @@ async function assignTor (cookieStoreId, host, shown, since) {
       const record = since ? answered(cookieStoreId, name, containers[cookieStoreId], config.host) : undefined
       const was = { ...containers }
       containers[cookieStoreId] = config
-      await setNoted({ containers, limitWebRTC: true, torNoticeDone: true }, keptWith(cookieStoreId, record))
+      await setNoted({ containers, limitWebRTC: true, torNoticeDone: true }, keptWith(cookieStoreId, record), owed ? owed.rows : undefined)
       leaveDirect(cookieStoreId, true)
       if (since && openable.get(cookieStoreId) !== since) {
-        await setNoted({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true })
+        await setNoted({ containers: was, limitWebRTC: s.limitWebRTC !== false, torNoticeDone: s.torNoticeDone === true }, kept, owed ? owed.before : undefined)
         return NOT_THERE
       }
       stored = true
       if (record !== undefined) take(cookieStoreId, record)
       if (since) reopen(cookieStoreId)
+      if (owed) closeBefore(cookieStoreId, owed, told)
       return { ok: true }
     } finally {
       const release = () => {
@@ -3095,9 +3517,10 @@ async function assignTor (cookieStoreId, host, shown, since) {
     }
   })
   const took = await read
-  if (out.ok && state.damaged) return refusedDamaged()
-  if (out.ok && took === false) holdShut(cookieStoreId)
-  return out
+  if (!out.ok) return out
+  if (!state.damaged && took === false) holdShut(cookieStoreId)
+  readOver(cookieStoreId)
+  return state.damaged ? refusedDamaged() : out
 }
 
 // An empty map written over what could not be read would turn "everything
@@ -3822,6 +4245,9 @@ function endPrivateSession () {
 
 try {
   browser.windows.onCreated.addListener((w) => {
+    windowsOpened++
+    for (const [id, step] of toClose) if (step.why === 'window') closeAgain(id)
+    if (!w.incognito) seeNormal()
     if (!w.incognito || w.id === undefined) return
     if (privateWindows.size === 0) endPrivateSession()
     privateWindows.add(w.id)
@@ -3918,11 +4344,24 @@ function portView (c) {
   return seen ? { ...port, found: seen.found, askedAt: seen.at } : { ...port }
 }
 
+/** @param {string} id @returns {{ closeWhy?: string }} */
+function closeWhy (id) {
+  const step = waitsForClose(state, id) ? toClose.get(id) : undefined
+  return step && step.why ? { closeWhy: step.why } : {}
+}
+
+// a row that waits has no entry between the write of its exit and the read
+/** @param {string} id @returns {ContainerConfig | undefined} */
+function shownFor (id) {
+  if (Object.hasOwn(state.containers, id)) return state.containers[id]
+  return waitsForClose(state, id) ? NO_EXIT : undefined
+}
+
 /** @param {string} id @param {ContainerConfig} c */
 function containerView (id, c) {
   const gate = gateOf(state, id)
   if (c.provider === 'direct') return { ...NO_EXIT, provider: c.provider, host: hostOf(c), gate }
-  return { ...c, password: undefined, gate, slow: providers.hiddenNet(providers.checkAddress(c)) !== '' }
+  return { ...c, password: undefined, gate, ...closeWhy(id), slow: providers.hiddenNet(providers.checkAddress(c)) !== '' }
 }
 
 // blocked numbers whose last container was on Force direct, so that no page
@@ -3948,7 +4387,7 @@ function portSeen (p) {
 /** @param {{ id?: number, cookieStoreId?: string } | undefined} tab @returns {PageSnapshot} */
 function pageState (tab) {
   const id = tab && typeof tab.cookieStoreId === 'string' ? tab.cookieStoreId : ''
-  const c = id && Object.hasOwn(state.containers, id) ? state.containers[id] : undefined
+  const c = id ? shownFor(id) : undefined
   const own = c && typeof c === 'object' ? c : undefined
   const held = tab && typeof tab.id === 'number' ? rerouted.get(tab.id) : undefined
   return {
@@ -3967,7 +4406,8 @@ function pageState (tab) {
     torPerSite: state.torPerSite !== false,
     torPorts: own && own.provider === 'tor' ? torPortList.filter(p => p.port === own.port).map(portSeen) : [],
     removed: removed.has(id),
-    ...(heldDirect().includes(id) ? { heldDirect: [id] } : {})
+    ...(heldDirect().includes(id) ? { heldDirect: [id] } : {}),
+    ...(toClose.has(id) && made.has(id) ? { made: [id] } : {})
   }
 }
 
@@ -4011,9 +4451,11 @@ async function getState (tabId, settings = false) {
     // A custom exit's config carries its credentials, for ProxyInfo. The
     // pages that render one need a name and an address and nothing else,
     // and blocked.html asks for this snapshot from inside a container.
-    containers: Object.fromEntries(Object.entries(state.containers)
-      .filter(([, c]) => c && typeof c === 'object')
-      .map(([id, c]) => [id, containerView(id, c)])),
+    containers: Object.fromEntries([...new Set([...Object.keys(state.containers), ...toClose.keys()])]
+      .flatMap((id) => {
+        const c = shownFor(id)
+        return c && typeof c === 'object' ? [[id, containerView(id, c)]] : []
+      })),
     blockLog: blockLog.slice(0, 50),
     relays: {
       ts: relayMemo.ts,
@@ -4022,6 +4464,7 @@ async function getState (tabId, settings = false) {
       notices: relayNotices
     },
     privateAllowed,
+    ...(alwaysPrivate ? { alwaysPrivate } : {}),
     renamed: { ...renamed },
     // per container for the settings page, per tab for the popup and the
     // blocked page
@@ -4184,6 +4627,7 @@ async function saveAssignments () {
     mended = true
     // the records may be damaged too
     if (Object.keys(kept).length) keptStored = ''
+    if (toClose.size) toCloseStored = ''
     try {
       await setNoted({ containers })
     } catch (e) {
@@ -4243,7 +4687,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
       return { relays: memo.relays, ts: memo.ts }
     }
     case 'assign':
-      return assign(msg.cookieStoreId, msg.host, msg.name)
+      return assign(msg.cookieStoreId, msg.host, msg.name, msg.told)
     case 'unassign':
       return takeOff(msg.cookieStoreId, msg.gone === true, msg.name, msg.host)
     case 'allowBare':
@@ -4253,6 +4697,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     // A passing check leaves the takeover flags alone: it carries no tab, so
     // it cannot see a takeover. A page loading on the exit clears them.
     case 'probe':
+      closeAgain(msg.cookieStoreId)
       await checkNow(msg.cookieStoreId, tabId)
       return { ok: true }
     case 'probeAll':

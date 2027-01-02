@@ -109,12 +109,12 @@ footer {
 
 .banner > .mute { margin-top: 6px; }
 .asks { margin-top: 8px; gap: 6px; }
-.asks button { font-size: 12px; padding: 3px 10px; white-space: normal; text-align: left; }
+:is(.asks, .closenote) button { font-size: 12px; padding: 3px 10px; white-space: normal; text-align: left; }
 
 main > p { margin: 0; }
 
 /* Firefox caps a popup at 600px, so the footer gives way to the picker, to "Remove exit?" and to a view that would pass it */
-body.picking > main { padding-bottom: 8px; }
+body.picking > main, body.asking:has(.closenote) > main { padding-bottom: 8px; }
 body:is(.picking, .asking, .tight) > footer { display: none; }
 body.picking:has(.factsbox.direct) > footer { display: flex; }
 body.picking:has(.factsbox.direct) > main { padding-bottom: 12px; }

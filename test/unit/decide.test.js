@@ -2466,3 +2466,69 @@ test('the entry of a blocked number is passed over only when it is the exact one
     assert.deepEqual([removedHold(s), limitsWebRTC(s)], [{ any: true, tor: false }, true], JSON.stringify(over))
   }
 })
+
+const { isHelper, waitsForClose, closesFirst } = require('../../src/decide.js')
+
+const HELPER_AT = `https://bulkhead.invalid/${'ab'.repeat(16)}`
+const CLOSING_FOR = (/** @type {string} */ word, id = X) => new Map([[id, { word, why: '' }]])
+
+test('a helper\'s address is known by the whole of it, for page loads and preconnects, under every label', () => {
+  const s = st({ helpers: new Set([HELPER_AT]) })
+  for (const cookieStoreId of [X, Y, 'firefox-default', 'firefox-private', undefined]) {
+    for (const type of ['main_frame', 'speculative']) assert.equal(isHelper(s, rq({ url: HELPER_AT, type, cookieStoreId })), true)
+    for (const type of ['image', 'sub_frame', 'xmlhttprequest', 'websocket', 'other', undefined]) assert.equal(isHelper(s, rq({ url: HELPER_AT, type, cookieStoreId })), false)
+  }
+  for (const url of ['https://bulkhead.invalid/', `${HELPER_AT}/`, `${HELPER_AT}?a`, `${HELPER_AT}#a`, HELPER_AT.replace('https', 'http'), `https://bulkhead.invalid/${'ba'.repeat(16)}`, undefined]) assert.equal(isHelper(s, rq({ url, type: 'main_frame' })), false, url)
+  for (const helpers of [undefined, null, [HELPER_AT], { has: () => true }]) assert.equal(isHelper(st({ helpers }), rq({ url: HELPER_AT, type: 'main_frame' })), false)
+})
+
+test('the gate stops a helper\'s address ahead of every other rule', () => {
+  const helpers = new Set([HELPER_AT])
+  for (const over of [{ ready: false }, { ready: false, damaged: 'x' }, { containers: { [X]: DIRECT } }, { containers: { [X]: UP } }, { containers: {} }, { removed: new Set([X]) }, { toClose: CLOSING_FOR('closing') }]) {
+    for (const proxyInfo of [NOWHERE, null, FOREIGN, routeOf(UP, X)]) {
+      for (const from of [{}, { tabId: -1 }, OURS]) assert.deepEqual(decide(st({ helpers, ...over }), rq({ url: HELPER_AT, type: 'main_frame', cookieStoreId: X, proxyInfo, ...from })), block('helper'))
+    }
+  }
+})
+
+test('a row waits for its closing whatever its entry says, unless it is blocked or on Force direct', () => {
+  for (const id of [X, 'firefox-default', 'firefox-private']) {
+    for (const entry of [undefined, UP, DOWN, UNREADABLE, null]) assert.equal(waitsForClose(st({ toClose: CLOSING_FOR('closing', id), containers: entry === undefined ? {} : { [id]: entry } }), id), true)
+    assert.equal(waitsForClose(st({ toClose: CLOSING_FOR('closing', Y), containers: {} }), id), false)
+  }
+  assert.equal(waitsForClose(st({ toClose: CLOSING_FOR('closing'), containers: { [X]: DIRECT } }), X), false)
+  assert.equal(waitsForClose(st({ toClose: CLOSING_FOR('closing'), ...held() }), X), false)
+  for (const toClose of [undefined, null, new Set([X]), [X]]) assert.equal(waitsForClose(st({ toClose }), X), false)
+})
+
+test('a row is closed first when it has no exit in force, and only then', () => {
+  for (const id of [X, 'firefox-default', 'firefox-private']) {
+    for (const entry of [undefined, UNREADABLE, { ...UP, ip: '' }, { ...UP, port: 0 }]) assert.equal(closesFirst(st({ containers: entry ? { [id]: entry } : {} }), id), true)
+    for (const entry of [UP, DOWN, UNKNOWN, MISROUTED, TAKEN, CUSTOM_DOWN, TOR_LOCAL]) assert.equal(closesFirst(st({ containers: { [id]: entry } }), id), false)
+    assert.equal(closesFirst(st({ containers: { [id]: UP }, toClose: CLOSING_FOR('close-failed', id) }), id), true)
+  }
+  assert.equal(closesFirst(st({ containers: { [X]: DIRECT } }), X), true)
+  assert.equal(closesFirst(st({ containers: {}, ...held() }), X), true)
+})
+
+test('the gate and the pages say that a row waits ahead of its exit\'s own state, and stop everything but loopback', () => {
+  for (const word of ['closing', 'close-failed']) {
+    for (const id of [X, 'firefox-default', 'firefox-private']) {
+      for (const entry of [undefined, UP, DOWN, UNKNOWN, UNREADABLE, { ...TOR_LOCAL }]) {
+        const s = st({ containers: { ...(entry ? { [id]: entry } : {}), [Y]: UP }, toClose: CLOSING_FOR(word, id), issued: new Map() })
+        assert.deepEqual(gateOf(s, id), { open: false, reason: word })
+        for (const proxyInfo of [null, NOWHERE, FOREIGN, routeOf(UP, id)]) {
+          for (const note of [{}, { routed: true }, { unrouted: true }, { unrouted: true, forced: true }]) {
+            for (const type of ['main_frame', 'image', 'websocket']) assert.deepEqual(decide(s, rq({ cookieStoreId: id, type, proxyInfo, ...note })), block(word), `${id} ${type}`)
+          }
+        }
+        const open = { ...s, allowLocal: true }
+        assert.deepEqual(decide(open, rq({ cookieStoreId: id, type: 'image', url: PORT, proxyInfo: null })), { verdict: 'allow', reason: 'loopback' })
+        assert.deepEqual(decide({ ...s, ready: false }, rq({ cookieStoreId: id, type: 'image' })), block('not-ready'))
+        // and no other row
+        assert.deepEqual(decide(s, rq({ cookieStoreId: Y, type: 'image', proxyInfo: routeOf(UP, Y) })), { verdict: 'allow', reason: 'ok' })
+        assert.deepEqual(decide(s, rq({ cookieStoreId: Z, type: 'image', proxyInfo: null })), { verdict: 'allow', reason: 'unmanaged' })
+      }
+    }
+  }
+})

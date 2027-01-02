@@ -154,6 +154,32 @@ interface SeenAs {
   twice: boolean
 }
 
+interface ClosingStep {
+  word: 'closing' | 'close-failed'
+  /** window while it waits for one. closed, isolation, unread, tabs-off or failed once it has failed */
+  why: string
+  /** The try that is running, null for none */
+  run: object | null
+  /** Not begun, since its number was blocked when it was read from storage */
+  idle: boolean
+  /** Read from storage, and not from a press since */
+  stored: boolean
+  /** CLOSE_SETTLE_MS are over */
+  settled: boolean
+  /** The last reload of this try has been called */
+  last: boolean
+  /** That reload was seen at the gate */
+  proved: boolean
+  /** The exit of the latest press is not read yet */
+  reading: boolean
+  url: string
+  tab: number | undefined
+  /** Page loads of its address the router was asked about, by request id, in that order */
+  loads: Map<string, { tab: number, last: boolean }>
+  wait: number
+  limit: number
+}
+
 interface KillswitchState {
   ready: boolean
   hydrateError?: string
@@ -176,6 +202,10 @@ interface KillswitchState {
   removedOn?: Map<string, string>
   /** Exits still stored for blocked container ids */
   heldExit?: Map<string, ContainerConfig>
+  /** Rows given a first exit and blocked until connections from before it are closed */
+  toClose?: Map<string, ClosingStep>
+  /** Addresses given to the tabs opened for that, since Bulkhead started */
+  helpers?: Set<string>
   /** The background page's own address, which its requests carry as origin and document */
   self: string
   /** Token to what it was issued for. Read by the router and the gate alike */
@@ -231,6 +261,9 @@ interface BlockEntry {
 // decide.js
 declare function decide(state: KillswitchState, req: GateRequest): Verdict
 declare function configOf(state: KillswitchState, id: string): ContainerConfig | undefined
+declare function isHelper(state: KillswitchState, req: { url: string, type?: string }): boolean
+declare function waitsForClose(state: KillswitchState, id: string | undefined): boolean
+declare function closesFirst(state: KillswitchState, id: string): boolean
 declare function forcedDirect(state: KillswitchState, id: string | undefined): boolean
 declare function hasExit(state: KillswitchState): boolean
 declare function exitState(c: ContainerConfig | undefined): GateState
@@ -278,6 +311,9 @@ declare const R: {
   PRE_ROUTE: string
   CHECK_TAKEN: string
   PREVIEW: string
+  CLOSING: string
+  CLOSE_FAILED: string
+  HELPER: string
   THUMBNAIL: string
   ERROR: string
   TOR_DOWN: string
@@ -390,6 +426,13 @@ declare var providers: {
 // ui/fmt.js
 declare var fmt: {
   timeAgo(ts: number | undefined, now: number): string
+  tellsFirst(entry: { host?: unknown, gate?: { open?: unknown, reason?: unknown } } | undefined, always?: boolean): boolean
+  closeWords(id: string, name: string, target: string, inSettings: boolean): { group: string, lead: string, text: string, go: string, stay: string }
+  closingOf(c: { gate?: { open?: unknown, reason?: unknown } } | undefined): 'closing' | 'close-failed' | ''
+  closingWords(c: ContainerView, priv?: boolean, made?: boolean): { pill: string, short: string, note: string, retry: string }
+  closingSaid(who: string, c: ContainerView, short: string): string
+  closingMore(c: ContainerView): string
+  canRetry(c: ContainerView): boolean
   DIRECT: {
     name: string, tabName: string, pill: string, badge: string, cell: string, tab: string, tabOn: string, ways: string, follow: string, followText: string, text: string, foot: string, what: string, on: string
     tooTaken: string, rows: string[][], taken: string, choose: string, off: string, offTip: string, made: string, refusal: string, restart: string, help: string, facts: string[]
@@ -490,7 +533,7 @@ declare var fmt: {
   cardHead(c: ContainerView): { place: string, addr: string, cc: string }
   cardCheck(c: ContainerView): { text: string, warn: boolean, link: string, name: string }
   torLabel(port: { user?: unknown, label?: unknown, port?: unknown } | undefined): string
-  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean, heldDirect?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
+  blockedWords(reason: string, c: ContainerView | undefined, x: { container: boolean, port?: TorPortView, via?: string, target?: boolean, priv?: boolean, made?: boolean, heldDirect?: boolean, unset?: boolean }): { label: string, advice: string, amber: boolean, retry: string, circuit: boolean, damaged: boolean, load: boolean, gone: boolean }
   blockedExit(c: ContainerView | undefined, port: TorPortView | undefined, x: { container: boolean, ready: boolean, damaged: string, none?: string }): { provider: string, lead: string, text: string }
   stillBlocked(st: Status): string
   inUseWords(names: string[], gone: number, what: 'exit' | 'port' | 'tor', full?: boolean, restart?: boolean): string
@@ -532,7 +575,11 @@ interface DamageWords {
 
 // ui/parts.js
 declare var parts: {
+  giveExit(x: { entry: ContainerView | undefined, id: string, host: string | undefined, name?: string, always?: boolean, send: (msg: any) => Promise<any>, warned?: { event: MouseEvent, at: number } }): Promise<any>
   forceDirect(x: { id: string, name: string, host: string, send: (msg: any) => Promise<any>, event: MouseEvent, at: number }): Promise<any>
+  /** The warning before a first exit */
+  closeNote(words: { group: string, lead: string, text: string, go: string, stay: string }, o: { look: string, busy: boolean, go: (e: MouseEvent) => void, back: () => void }): HTMLElement
+  settle(box: HTMLElement, at: number | null, limit: number): void
   directRows(): HTMLElement
   directFacts(): HTMLElement
   /** props: class, text, on<event>, dataK, dataPress and ariaLabel, a property, or an attribute */
@@ -606,10 +653,13 @@ interface PickerOptions {
   currentHost: string
   /** host -> who else uses it, worded to follow "used by", and how many */
   assigned?: Record<string, { who: string, n: number }>
-  onPick(host: string): void
+  /** row is the one pressed, e is missing where Enter in the search box picked it */
+  onPick(host: string, row: HTMLElement, e?: MouseEvent): void
+  /** The list was drawn again and the warning under a row went with it */
+  onDrop(): void
   onFavorite(host: string, on: boolean): void
 }
-declare function createPicker(opts: PickerOptions): { el: HTMLElement, focus(): void }
+declare function createPicker(opts: PickerOptions): { el: HTMLElement, list: HTMLElement, tell(row: HTMLElement, box: HTMLElement): void, untell(): void, focus(): void }
 
 // ui/provider-picker.js
 interface ProviderPickerOptions {
@@ -644,6 +694,8 @@ declare function createProviderPicker(o: ProviderPickerOptions): { el: HTMLEleme
 /** A container as the pages get it: no password, and the gate's answer, which they never work out themselves */
 type ContainerView = Omit<ContainerConfig, 'password'> & {
   gate: GateState
+  /** With the gate's reason closing: window. With close-failed: closed, isolation, unread, tabs-off or failed, and any other value reads as failed */
+  closeWhy?: string
   /** Its check asks inside I2P or Tor, which takes its time */
   slow?: boolean
 }
@@ -663,6 +715,10 @@ interface StatusContext {
   perSite?: boolean
   /** The exit last seen was seen from the site of the tab that is asking */
   forSite?: boolean
+  /** The row is Private windows */
+  priv?: boolean
+  /** Its number was given out twice, so it cannot go back to no exit */
+  made?: boolean
   /** Another proxy holds this tab's route, or one of the container's tabs' */
   takeover?: { via: string }
 }
@@ -722,6 +778,8 @@ interface StateSnapshot {
   /** Ids in names that Firefox doesn't list */
   unlisted: string[]
   privateAllowed: boolean
+  /** Every window is private for as long as Firefox runs. Only there when it is so */
+  alwaysPrivate?: boolean
   /** The setup card was ticked while it asked for the settings it asks for now */
   prefsAck: boolean
   /** It was ticked while it asked for fewer */
@@ -764,6 +822,8 @@ type PageSnapshot = Pick<StateSnapshot, 'ready' | 'hydrateError' | 'damaged' | '
   tunnelSuspect: boolean
   /** Its own id, and only there if that is closed and was on Force direct */
   heldDirect?: string[]
+  /** Its own id, and only there if that waits for its closing and was given to a new container while it had an exit or was closed */
+  made?: string[]
 }
 
 // Firefox background-window global; gone from lib.dom

@@ -48,7 +48,30 @@
     $('version').textContent = `v${st.version}`
     // assigning a server changes the WebRTC line
     renderHardening().catch(() => null)
-    if (st.recheckAll) follow()
+    if (st.recheckAll || Object.values(st.containers).some(c => fmt.closingOf(c) === 'closing')) follow()
+    sayClosing()
+  }
+
+  // for what is said, the table has its own
+  /** @param {string} id @param {ContainerView | undefined} c */
+  const statusOf = (id, c) => {
+    const st0 = /** @type {StateSnapshot} */ (snapshot)
+    return fmt.status(c, { now: Date.now(), port: providers.torPortOf(c, st0.torPorts), priv: id === 'firefox-private', made: st0.made.includes(id) })
+  }
+
+  // which containers were being switched when the page last looked
+  /** @type {Set<string>} */
+  let switching = new Set()
+  function sayClosing () {
+    if (!snapshot) return
+    const nameOf = (/** @type {string} */ id) => (identities.find(i => i.cookieStoreId === id) || { name: contextName(id) }).name
+    const now = new Set(Object.keys(snapshot.containers).filter(id => fmt.closingOf(containerOf(id)) === 'closing'))
+    for (const id of switching) {
+      const c = containerOf(id)
+      if (now.has(id) || !c) continue
+      sayTable(fmt.liveLine(nameOf(id), c, statusOf(id, c), ''))
+    }
+    switching = now
   }
 
   // while "Re-check all" runs the page asks more often, so the note beside
@@ -250,8 +273,9 @@
         accept.dataset.press = 'acts'
         accept.addEventListener('click', async () => {
           accept.disabled = true
-          await send({ cmd: 'assign', cookieStoreId: id, host, name: who })
+          const out = await parts.giveExit({ entry: containerOf(id), id, host, name: who, send })
           await refresh()
+          if (out && out.code === 'tell') openPicker(id)
         })
         row.append(accept)
       }
@@ -297,8 +321,9 @@
         move.dataset.press = 'acts'
         move.addEventListener('click', async () => {
           move.disabled = true
-          await send({ cmd: 'assign', cookieStoreId: o.cookieStoreId, host: o.alternative?.host, name: who })
+          const out = await parts.giveExit({ entry: containerOf(o.cookieStoreId), id: o.cookieStoreId, host: o.alternative?.host, name: who, send })
           await refresh()
+          if (out && out.code === 'tell') openPicker(o.cookieStoreId)
         })
         const free = document.createElement('span')
         free.className = 'sub'
@@ -559,7 +584,7 @@
       // check and still carries none of their traffic.
       const st = shut && entry
         ? { ...fmt.status(undefined, { now: Date.now() }), look: 'down' }
-        : fmt.status(entry, { now: Date.now(), takeover: reroute, port, perSite: st0.torPerSite })
+        : fmt.status(entry, { now: Date.now(), takeover: reroute, port, priv: isPrivate, made: st0.made.includes(id), perSite: st0.torPerSite })
       const early = unknown ? { look: 'down', pill: fmt.DAMAGE.pill } : { look: 'unknown', pill: fmt.STARTING.pill }
       const held = ident.held === true && !blind
       const statusCell = h('td', null, blind && !shut ? pill(early) : held ? pill({ look: 'down', pill: fmt.HELD.pill }) : pill(st))
@@ -575,7 +600,7 @@
               `${other} The exit is fine.`,
               fmt.timeAgo(reroute.at, Date.now())
             ].filter(Boolean).join(' · ')
-          : [st.short, st.line].filter(Boolean).join(' · ') }))
+          : [st.short && `${st.short} ${fmt.closingMore(c)}`.trim(), st.line].filter(Boolean).join(' · ') }))
         if (st.raw) statusCell.append(h('code', { class: 'sub', text: st.raw }))
         if (!may.remove) statusCell.append(h('span', { class: 'sub', text: fmt.MADE.line }))
       }
@@ -585,7 +610,7 @@
       const actions = h('div', { class: 'row rowacts' })
       if (c) {
         const fixed = !may.remove
-        if (!(c.provider === 'custom' && c.check === 'off') || st.retry) {
+        if (fmt.canRetry(c) && (!(c.provider === 'custom' && c.check === 'off') || st.retry)) {
           const word = st.retry || 'Re-check'
           // busy and still focusable, since disabled would drop the focus to the page
           actions.append(h('button', { type: 'button', dataK: `re:${id}`, ariaLabel: `${word} ${who}`, ariaDisabled: ui.busy[id] ? 'true' : null, text: word, onclick: async () => {
@@ -815,7 +840,8 @@
           const now = containerOf(cookieStoreId)
           const who = ident ? ident.name : contextName(cookieStoreId)
           if (setOn(cookieStoreId) === before) return
-          if (fmt.onDirect(now)) sayTable(fmt.DIRECT.saidOn(who))
+          if (fmt.closingOf(now) === 'closing') sayTable(fmt.closingSaid(who, /** @type {ContainerView} */ (now), statusOf(cookieStoreId, now).short))
+          else if (fmt.onDirect(now)) sayTable(fmt.DIRECT.saidOn(who))
           else if (before === 'direct') sayTable(fmt.DIRECT.saidOff(who, now ? fmt.exitName(now) : ''))
           else if (!now) sayTable(fmt.DIRECT.saidNone(who))
         }).catch(refreshFailed)

@@ -24,7 +24,7 @@ const buildDir = join(root, '.cache', 'e2e-src')
 // Case J alone can spend a minute or more on a slow network; a budget that
 // ends the run early surfaces as MISSING lines for whatever case happened
 // to be last, which points the blame at the wrong place entirely.
-const timeoutMs = 420_000
+const timeoutMs = 500_000
 // listed through a test pref, so no downloaded lists are needed; a reserved
 // name, so nothing ever answers for it
 const TRACKER = 'tracker.bulkhead.example'
@@ -34,7 +34,7 @@ const REDIRECTOR = 'redirect.bulkhead.example'
 // the local exit carries them to the canary
 const PRECONNECT = 'preconnect.bulkhead.example'
 const TAIL_NAMES = ['tail-window', 'tail-moved', 'tail-load', 'tail-strip', 'tail-ws', 'tail-over', 'tail-other', 'tail-img', 'tail-frame', 'tail-bad']
-const PRECONNECTS = ['update', 'create', 'page', 'reader', 'later', 'control', 'removed', ...TAIL_NAMES].map(name => `${name}.${PRECONNECT}`)
+const PRECONNECTS = ['update', 'create', 'page', 'reader', 'later', 'control', 'removed', 'first', 'idle', ...TAIL_NAMES].map(name => `${name}.${PRECONNECT}`)
 
 const CHECKS = 'checks.bulkhead.example'
 const PAGES = 'pages.bulkhead.example'
@@ -103,6 +103,8 @@ async function runSuite (name) {
     '--pref=devtools.console.stdout.chrome=true',
     '--pref=network.proxy.failover_direct=false',
     '--pref=network.trr.mode=5',
+    // so that a tab in the background gets its turn on a busy machine too
+    '--pref=dom.ipc.processPriorityManager.enabled=false',
     ...bench.prefs
   ]
 
@@ -265,12 +267,29 @@ async function mainBench () {
     if (req.url === '/foreign-hits') return res.end(JSON.stringify(foreignHits))
     if (req.url === '/tail-hits') return res.end(JSON.stringify(canaryHits.filter(u => u.includes('bulkhead-tail'))))
     if (req.url === '/removed') return res.end(JSON.stringify({ ticks: canaryHits.filter(u => u.includes('bulkhead-removed-tick')).length, slow: canaryHits.includes('/removed-slow'), hop: canaryHits.some(u => u.includes('bulkhead-removed-hop')), nav: canaryHits.some(u => u.includes('bulkhead-removed-nav')), direct: leakConnections }))
+    if (req.url === '/idle') return res.end(JSON.stringify({ open: idling }))
+    if (req.url === '/first') return res.end(JSON.stringify({ early: canaryHits.filter(u => u.includes('bulkhead-first-early')).length, late: canaryHits.filter(u => u.includes('bulkhead-first-late')).length, direct: leakConnections }))
     if (req.url === '/later-hits') return res.end(JSON.stringify(canaryHits.filter(u => u.includes('bulkhead-later')).length))
     if (req.url === '/preconnects') return res.end(JSON.stringify({ direct: leakConnections, pages: canaryHits.filter(u => u.includes('bulkhead-preconnect')).length, page: canaryHits.includes('/preconnect-page') }))
     res.end('ok')
   })
   await new Promise(r => canary.listen(0, '127.0.0.1', r))
   const canaryPort = /** @type {{ port: number }} */ (canary.address()).port
+
+  // ends no connection by itself while the suite runs
+  const keeps = createServer((req, res) => {
+    void req
+    res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' })
+    res.end('<!doctype html><title>idle</title>')
+  })
+  keeps.keepAliveTimeout = 600_000
+  let idling = 0
+  keeps.on('connection', (sock) => {
+    idling++
+    sock.on('close', () => idling--)
+  })
+  await new Promise(r => keeps.listen(0, '127.0.0.1', r))
+  const keepsPort = /** @type {{ port: number }} */ (keeps.address()).port
 
   // A preconnect sends no request, so this counts connections, not hits.
   let leakConnections = 0
@@ -281,7 +300,7 @@ async function mainBench () {
 
   // A local SOCKS exit that actually works, for the cases that need a healthy
   // custom assignment with or without a tunnel.
-  const socks = socksServer(undefined, t => t.host === REDIRECTOR || PRECONNECTS.includes(t.host) ? { host: '127.0.0.1', port: canaryPort } : t)
+  const socks = socksServer(undefined, t => t.host === `idle.${PRECONNECT}` ? { host: '127.0.0.1', port: keepsPort } : t.host === REDIRECTOR || PRECONNECTS.includes(t.host) ? { host: '127.0.0.1', port: canaryPort } : t)
   await new Promise(r => socks.listen(0, '127.0.0.1', r))
   const socksPort = /** @type {{ port: number }} */ (socks.address()).port
 
@@ -351,6 +370,9 @@ async function mainBench () {
     '[test] O unmanaged foreign=true',
     '[test] O load ws=true logged=false moved=true',
     '[test] O limit rate=true sub=true unmanaged=true',
+    '[test] V first ok=true blocked=closing tabs=1 gone=true open=true early=0 late=1 direct=0',
+    '[test] V closing container before=true after=0',
+    '[test] V closing default before=true after=0',
     '[test] E race notup=true',
     '[test] P install tab=true reported=true asked=false',
     '[test] P notices carried=true requests=1 cookie=false origin=false logged=false',
@@ -399,6 +421,8 @@ async function mainBench () {
     verdict (lines) {
       void lines
       canary.close()
+      keeps.closeAllConnections()
+      keeps.close()
       leak.close()
       socks.close()
       foreign.kill()
@@ -714,6 +738,7 @@ async function torBench () {
     '[test] T hostile answers=exit n=12 ports=true',
     '[test] T switch relay=true tor=true/0 custom=true/0 none=0 health=up,up flags=true/true login=true>false arrived=3',
     '[test] T staged page other=true own=true',
+    '[test] T first ok=true blocked=closing tabs=1 gone=true open=true early=0 late=1 login=true direct=0',
     '[test] T tor off ok=true assign=no/true/true looked=,,true,true connections=0 seen=true view=false',
     '[test] T released webrtc=true/true/0 back=proxy_only private=true',
     '[test] T closed sockets seen=true direct=0 other=0',

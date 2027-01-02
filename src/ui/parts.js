@@ -237,6 +237,36 @@
       TOR_NOTICE.map(text => h('p', null, rich(text))))
   }
 
+  const CLEAR = 14
+
+  // The focus goes to the box, so a second Enter does not answer what was not read
+  /** @param {{ group: string, lead: string, text: string, go: string, stay: string }} words @param {{ look: string, busy: boolean, go: (e: MouseEvent) => void, back: () => void }} o @returns {HTMLElement} */
+  function closeNote (words, o) {
+    return h('div', { class: `${o.look} closenote`, role: 'group', tabIndex: -1, dataK: 'close-note', ariaLabel: words.group, ariaDescribedby: 'close-note-text' },
+      h('p', { id: 'close-note-text' }, h('strong', { text: words.lead }), ` ${words.text}`),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', class: 'primary', dataK: 'close-go', dataPress: 'takes', ariaDisabled: o.busy ? 'true' : null, text: words.go, onclick: o.go }),
+        h('button', { type: 'button', class: 'quiet', dataK: 'close-back', text: words.stay, onclick: o.back })))
+  }
+
+  // Brings the box into view with its buttons always below the point that was
+  // pressed, so a slow second click there meets the row or the text
+  /** @param {HTMLElement} box @param {number | null} at the pointer's height, null for the keyboard @param {number} limit how far down the popup or window goes */
+  function settle (box, at, limit) {
+    const acts = /** @type {HTMLElement} */ (box.querySelector('.row'))
+    const top = () => acts.getBoundingClientRect().top
+    if (at !== null && top() < at + CLEAR) acts.style.marginTop = `${Math.ceil(at + CLEAR - top())}px`
+    const list = /** @type {HTMLElement | null} */ (box.closest('.picker-list'))
+    const dialog = /** @type {HTMLElement | null} */ (box.closest('dialog'))
+    const bottom = () => box.getBoundingClientRect().bottom - (list ? list.getBoundingClientRect().bottom - 1 : limit)
+    if (list && bottom() > 0) {
+      const room = limit - (dialog || document.body).getBoundingClientRect().bottom
+      if (room > 0) list.style.maxHeight = `${list.offsetHeight + Math.min(Math.ceil(bottom()), Math.floor(room))}px`
+    }
+    const by = Math.min(bottom(), at === null ? Infinity : top() - at - CLEAR)
+    if (by > 0) (list || dialog || document.documentElement).scrollTop += Math.floor(by)
+  }
+
   /** @param {string} key @param {string} text @param {'' | 'down' | 'up' | 'out'} dir @param {() => void} press @param {Record<string, unknown>} [more] */
   function tact (key, text, dir, press, more) {
     return h('button', { type: 'button', class: 'tact', dataK: key, onclick: press, ...more }, text, dir ? glyph(dir) : null)
@@ -284,6 +314,18 @@
   /** @param {MouseEvent | undefined} e @returns {DOMStringMap} the marks of the control that was pressed */
   const pressed = e => /** @type {HTMLElement | null} */ (e && e.currentTarget)?.dataset || {}
 
+  // The one way an exit is given to a row. One with none gets it only by the
+  // button of the warning, and a caller without that press is told to show it.
+  /** @param {{ entry: ContainerView | undefined, id: string, host: string | undefined, name?: string, always?: boolean, send: (msg: any) => Promise<any>, warned?: { event: MouseEvent, at: number } }} x @returns {Promise<any>} left when the press did not count */
+  async function giveExit ({ entry, id, host, name, always, send, warned }) {
+    const press = { cmd: 'assign', cookieStoreId: id, host, ...(name === undefined ? {} : { name }) }
+    if (!warned) return fmt.tellsFirst(entry, always) ? { ok: false, code: 'tell' } : send(press)
+    const on = pressed(warned.event)
+    // a script of this page may press it, as it may every exit
+    if (on.k !== 'close-go' || !fmt.mayPress({ trusted: true, kind: on.press, detail: warned.event?.detail, at: warned.at, now: performance.now() })) return { ok: false, left: true }
+    return send({ ...press, told: true })
+  }
+
   // The one way a container is put on Force direct
   /** @param {{ id: string, name: string, host: string, send: (msg: any) => Promise<any>, event: MouseEvent, at: number }} x host is the word for what the page showed @returns {Promise<any>} left when the press did not count */
   async function forceDirect ({ id, name, host, send, event, at }) {
@@ -291,5 +333,5 @@
     return send({ cmd: 'forceDirect', cookieStoreId: id, name, host })
   }
 
-  root.parts = { forceDirect, h, put, redraw, rich, glyph, mark, pill, nameTag, focusQuiet, uncovered, torFacts, torNotice, directRows, directFacts, tact, labelRow, circQuestion, muteBox, CIRCUITS }
+  root.parts = { giveExit, forceDirect, h, put, redraw, rich, glyph, mark, pill, nameTag, focusQuiet, uncovered, torFacts, torNotice, closeNote, settle, directRows, directFacts, tact, labelRow, circQuestion, muteBox, CIRCUITS }
 })(globalThis)

@@ -7,7 +7,7 @@
 // TEST_TUNNEL is set by a generated test-config.js: cases that need live
 // Mullvad relays are skipped without a tunnel, everything else runs anywhere.
 
-/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, NOTES_MAX, notesFloor:writable, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, assign, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, relayTriedAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS */
+/* global state, blockLog, lastBlockedPage, rerouted, routedAt, noteRouted, NOTES_MAX, notesFloor:writable, moveTail, tail, tailMovedAt, tailFrame, tailFrameLoading, tailFrameMoves:writable, TAIL_FRAME_MOVES, TAIL_FRAME_LOAD_MS, TAIL_OVERLAP_MS, TAIL_PERIOD_MS, unassign, probe, probesInFlight, RECHECK_DELAY_MS, refreshRelays, refreshNotices, settingsOpened, noticesAsked:writable, installOpened:writable, fetchJson:writable, NOTICES_URL, PROBE_SPREAD_MS, relayMemo, relayRecheckAt:writable, relayTriedAt:writable, applyHardening, setLimitWebRTC, saveCustomExit, log, TEST_TUNNEL, TEST_CANARY_PORT, TEST_SOCKS_PORT, TEST_FOREIGN_PORT, TEST_EXIT_PORT, TEST_LEAK_PORT, nextProbeAt, PROBE_INTERVAL_DOWN_MS, CLOSE_SETTLE_MS */
 
 ;(() => {
   /** @param {string} line */
@@ -63,6 +63,44 @@
       await sleep(250)
     }
     return cond()
+  }
+
+  // only ends a run that is stuck
+  const STUCK_MS = 60000
+
+  /** @param {string} id */
+  const waits = id => /** @type {Map<string, { word: string, why: string }>} */ (state.toClose).get(id)
+  // a step that failed does not open the row by itself
+  /** @param {string} id @returns {Promise<boolean>} */
+  const opens = async (id) => {
+    await waitFor(() => !waits(id) || /** @type {{ word: string }} */ (waits(id)).word === 'close-failed', STUCK_MS)
+    return !waits(id)
+  }
+
+  // the row cannot open before the caller has looked at it, however slow the machine
+  const holdClosing = () => {
+    const timer = globalThis.setTimeout
+    let letGo = () => {}
+    const looked = new Promise((resolve) => {
+      letGo = () => resolve(undefined)
+    })
+    globalThis.setTimeout = /** @type {any} */ ((/** @type {() => void} */ fn, /** @type {number} */ ms) => timer(ms === CLOSE_SETTLE_MS ? () => looked.then(fn) : fn, ms))
+    return () => {
+      globalThis.setTimeout = timer
+      letGo()
+    }
+  }
+
+  /** @param {number[]} ids */
+  const allGone = async ids => (await Promise.all(ids.map(id => browser.tabs.get(id).then(() => false, () => true)))).every(Boolean)
+
+  // gives an exit as the pages do, then waits for its closing step
+  const giveExit = globalThis.assign
+  /** @param {string} id @param {string} host */
+  const assign = async (id, host) => {
+    const out = await giveExit(id, host, undefined, true)
+    if (out.ok && !await opens(id)) t(`FAIL closing step of ${id}: ${JSON.stringify(waits(id))}`)
+    return out
   }
 
   const webrtc = () => browser.privacy.network.webRTCIPHandlingPolicy.get({})
@@ -370,6 +408,7 @@
     // page must replace the first, or Back lands on the one that continues.
     // Run in the default context: getViews cannot see an extension page in
     // a container tab.
+    await assign('firefox-default', `custom:${localCx.id}`)
     late = 'proxy'
     lateDefault = true
     await assign('firefox-default', `custom:${takeCx.id}`)
@@ -846,6 +885,70 @@
     }
     await unassign(cxId)
     await browser.contextualIdentities.remove(cxId).catch(() => null)
+
+    // A container's first exit: blocked from the press on, one tab of
+    // Bulkhead's own that goes again, and open by itself.
+    const firstIdent = await browser.contextualIdentities.create({ name: 'bulkhead-first', color: 'green', icon: 'circle' })
+    const firstId = firstIdent.cookieStoreId
+    const quietCx = await saveCustomExit({ label: 'e2e quiet', host: '127.0.0.1', port: TEST_SOCKS_PORT, check: 'off' })
+    const reached = async () => (await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/first`)).json()
+    /** @param {string} marker */
+    const firstPage = marker => `http://first.preconnect.bulkhead.example:${TEST_LEAK_PORT}/?bulkhead-first-${marker}`
+    /** @type {number[]} */
+    const firstTabs = []
+    /** @param {browser.tabs.Tab} tab */
+    const firstSeen = (tab) => {
+      if (tab.cookieStoreId === firstId) firstTabs.push(Number(tab.id))
+    }
+    const firstBefore = await reached()
+    browser.tabs.onCreated.addListener(firstSeen)
+    const firstAt = Date.now()
+    const firstLetGo = holdClosing()
+    const firstOut = await giveExit(firstId, `custom:${quietCx.id}`, undefined, true)
+    const firstTab = await browser.tabs.create({ url: firstPage('early'), cookieStoreId: firstId, active: false })
+    await waitFor(() => outcomeOf('bulkhead-first-early') === 'completed' || Boolean(lastBlockedPage && lastBlockedPage.container === firstId), STUCK_MS)
+    const firstReason = lastBlockedPage && lastBlockedPage.container === firstId ? lastBlockedPage.reason : 'NONE-LEAKED'
+    // the blocked page loads by itself once the row is open, so it goes first
+    await browser.tabs.remove(Number(firstTab.id)).catch(() => null)
+    firstLetGo()
+    const firstOpen = await opens(firstId)
+    const firstTook = Date.now() - firstAt
+    browser.tabs.onCreated.removeListener(firstSeen)
+    const firstHelpers = firstTabs.filter(id => id !== firstTab.id)
+    const firstGone = await waitForAsync(() => allGone(firstHelpers), STUCK_MS)
+    // time for one that should not arrive
+    await sleep(500)
+    const firstEarly = await reached()
+    const lateTab = await browser.tabs.create({ url: firstPage('late'), cookieStoreId: firstId, active: false })
+    await waitForAsync(async () => (await reached()).late > 0, STUCK_MS)
+    const firstAfter = await reached()
+    t(`V first ok=${firstOut.ok} blocked=${firstReason} tabs=${firstHelpers.length} gone=${firstGone} open=${firstOpen} early=${firstEarly.early} late=${firstAfter.late} direct=${firstAfter.direct - firstBefore.direct} took=${firstTook}`)
+    await browser.tabs.remove(Number(lateTab.id)).catch(() => null)
+
+    // The closing step closes connections the row's container opened before.
+    // The server ends none itself, so it was the step.
+    for (const [who, id] of [['container', firstId], ['default', 'firefox-default']]) {
+      await assign(id, `custom:${quietCx.id}`)
+      const idle = async () => (await (await fetch(`http://127.0.0.1:${TEST_CANARY_PORT}/idle`)).json()).open
+      const idleTab = await browser.tabs.create({ url: `http://idle.preconnect.bulkhead.example:${TEST_LEAK_PORT}/`, ...(who === 'container' ? { cookieStoreId: id } : {}), active: false })
+      const idleOpen = await waitForAsync(async () => await idle() > 0, STUCK_MS)
+      await waitForAsync(async () => (await browser.tabs.get(Number(idleTab.id))).status === 'complete', STUCK_MS)
+      await sleep(1000)
+      if (idleTab.id !== undefined) await browser.tabs.remove(idleTab.id).catch(() => null)
+      await unassign(id)
+      await waitFor(() => !state.containers[id], STUCK_MS)
+      await sleep(4000)
+      const idleBefore = idleOpen && await idle() > 0
+      await assign(id, `custom:${quietCx.id}`)
+      // far below the time after which either side ends one by itself
+      await waitForAsync(async () => await idle() === 0, 10000)
+      const idleAfter = await idle()
+      t(`V closing ${who} before=${idleBefore} after=${idleAfter}`)
+      if (idleAfter) t('FAIL connections a container had are not closed when it gets an exit')
+      await unassign(id)
+      await waitFor(() => !state.containers[id], STUCK_MS)
+    }
+    await browser.contextualIdentities.remove(firstId).catch(() => null)
 
     // Default context on the tunnel's own endpoint. Tunnel down: ordinary
     // tabs AND the extension's own fetches must fail closed. Tunnel up: the

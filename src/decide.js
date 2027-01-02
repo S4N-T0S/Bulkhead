@@ -38,6 +38,12 @@
     CHECK_TAKEN: 'check-taken',
     // Link Preview's fetch of a linked page, see refusesPreview.
     PREVIEW: 'preview',
+    // A row that got its first exit, blocked until connections from before
+    // it are closed, or because that could not be done.
+    CLOSING: 'closing',
+    CLOSE_FAILED: 'close-failed',
+    // The tab Bulkhead reloads for that.
+    HELPER: 'helper',
     // See refusesThumbnail. Blocked, but not flagged or listed.
     THUMBNAIL: 'thumbnail',
     ERROR: 'error',
@@ -276,6 +282,34 @@
     return Object.hasOwn(state.containers, id) && isForced(state.containers[id])
   }
 
+  // The tab opened to close a row's connections is known by its whole
+  // address, since a page can ask for that host too.
+  const HELPED = new Set(['main_frame', 'speculative'])
+  /** @param {KillswitchState} state @param {{ url: string, type?: string }} req @returns {boolean} */
+  function isHelper (state, req) {
+    return typeof req.type === 'string' && HELPED.has(req.type) && state.helpers instanceof Set && state.helpers.has(req.url)
+  }
+
+  // A blocked number keeps its own reason.
+  /** @param {KillswitchState} state @param {string | undefined} id @returns {boolean} */
+  function waitsForClose (state, id) {
+    if (typeof id !== 'string' || !(state.toClose instanceof Map) || !state.toClose.has(id)) return false
+    if (state.removed instanceof Set && state.removed.has(id)) return false
+    return !forcedDirect(state, id)
+  }
+
+  // whether an exit given to this row now is its first
+  /** @param {KillswitchState} state @param {string} id @returns {boolean} */
+  function closesFirst (state, id) {
+    return waitsForClose(state, id) || !usableProxy(configOf(state, id))
+  }
+
+  /** @param {KillswitchState} state @param {string} id @returns {string} */
+  function closeReason (state, id) {
+    const step = state.toClose instanceof Map ? state.toClose.get(id) : undefined
+    return step && step.word === R.CLOSE_FAILED ? R.CLOSE_FAILED : R.CLOSING
+  }
+
   // an entry nothing can use counts, since it may have been an exit
   /** @param {KillswitchState} state @returns {boolean} */
   function hasExit (state) {
@@ -381,6 +415,7 @@
   // for the badge and the pages
   /** @param {KillswitchState} state @param {string} id @returns {{ open: boolean, reason: string }} */
   function gateOf (state, id) {
+    if (waitsForClose(state, id)) return { open: false, reason: closeReason(state, id) }
     return forcedDirect(state, id) ? { open: true, reason: R.FORCED } : gateState(state, configOf(state, id))
   }
 
@@ -390,6 +425,8 @@
    * @returns {Verdict}
    */
   function decide (state, req) {
+    if (isHelper(state, req)) return v(BLOCK, R.HELPER)
+
     // 0. A health check must never be blocked by health; if it were, a
     //    container marked down could never be observed recovering and the
     //    killswitch would latch shut for good. Only a token this session
@@ -432,10 +469,11 @@
     const id = req.cookieStoreId
     const known = typeof id === 'string' && id !== ''
     const c = known ? configOf(state, id) : undefined
+    const waits = known && waitsForClose(state, id)
 
     //    The router sent this nowhere. Letting it on ends in a proxy error, or
     //    in a false takeover alarm if the container has checked out since.
-    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, c && !usableProxy(c) && !forcedDirect(state, id) ? R.NO_PROXY : R.NOT_READY)
+    if (routedNowhere(req.proxyInfo) && req.type !== 'speculative') return v(BLOCK, waits ? closeReason(state, id) : c && !usableProxy(c) && !forcedDirect(state, id) ? R.NO_PROXY : R.NOT_READY)
 
     // 2. Loopback, once the user has opted in. Sits above the speculative
     //    and unattributed rules on purpose: whoever issued this request, its
@@ -460,6 +498,9 @@
       if (req.routed === true || (req.unrouted === true && req.forced !== true)) return v(BLOCK, R.NOT_READY)
       return req.proxyInfo == null ? v(ALLOW, R.FORCED) : v(BLOCK, R.REROUTED)
     }
+
+    //    Ahead of the exit's own state, and also with no exit read yet.
+    if (waits) return v(BLOCK, closeReason(state, id))
 
     // 4. A container we manage. Deliberately checked before the strict-mode
     //    branches, so relaxing strict can never re-open a container whose
@@ -661,7 +702,7 @@
     return { verdict, reason }
   }
 
-  const api = { decide, configOf, forcedDirect, hasExit, exitState, gateState, gateOf, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, refusesPasskeyLookup, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
+  const api = { decide, configOf, isHelper, waitsForClose, closesFirst, forcedDirect, hasExit, exitState, gateState, gateOf, torLock, webrtcLocked, prefetchOff, opensWith, startingHealth, OPENS, OPEN_REASONS, refusesRoute, refusesPreconnect, limitsWebRTC, removedHold, refusesThumbnail, refusesPreview, refusesStatus, refusesPasskeyLookup, routedNowhere, UNROUTABLE_HOST, ours, issuedFor, strayCheck, ownLook, isLoopbackUrl, neverProxied, probeTraversed, routedThrough, usableProxy, R, PROBE_MARKER, TOR_USERNAME, ALLOW, BLOCK }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api

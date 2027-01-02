@@ -412,7 +412,7 @@ tr:last-child td { border-bottom: none; }
   border-left: 3px solid var(--warn);
   padding-left: 7px;
 }
-.picker-rowwrap.open { background: var(--warn-bg); }
+.picker-rowwrap.open, .picker-tunnel.open { background: var(--warn-bg); }
 .picker-confirm {
   font-family: var(--font);
   font-size: 12px;
@@ -598,6 +598,10 @@ tr:last-child td { border-bottom: none; }
   font-size: 12px;
 }
 .pp-edit.ask { background: var(--warn-bg); border-left-color: var(--warn); }
+.closenote p { margin: 0 0 7px; }
+.closenote .row { flex-wrap: wrap; gap: 6px; }
+.closenote .row .primary { max-width: 100%; white-space: normal; text-align: left; }
+.closenote:focus-visible { outline-offset: -2px; }
 .pp-edit p { margin: 0; }
 .pp-edit .row { flex-wrap: wrap; gap: 6px; }
 .pp-edit .row .primary { max-width: 100%; white-space: normal; text-align: left; }

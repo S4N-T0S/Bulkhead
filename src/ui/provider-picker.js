@@ -4,7 +4,7 @@
 // provider. An exit is assigned only by a press that names it, and every
 // such press goes through choose().
 ;(function (root) {
-  const { h, put, mark, tact, labelRow, circQuestion, muteBox, torFacts, torNotice, directFacts, CIRCUITS } = parts
+  const { h, put, mark, tact, labelRow, circQuestion, muteBox, closeNote, settle, torFacts, torNotice, directFacts, CIRCUITS } = parts
   const { DIRECT } = fmt
 
   /** @type {Record<string, string>} */
@@ -15,6 +15,8 @@
   const LOOK_TIP = 'Asks each port on this computer. Nothing leaves it.'
   const WEBRTC = ['This also turns on Block WebRTC leaks. ', 'Video calls stop working in every tab.']
   const CIRCUIT_SAID_MS = 12000
+  // Firefox shows no more of a popup
+  const POPUP_MAX = 600
 
   /** @param {string} s */
   const cap = s => s ? s[0].toUpperCase() + s.slice(1) : s
@@ -30,7 +32,7 @@
 
     let snap = o.snapshot()
     let closed = false
-    /** @type {{ el: HTMLElement, focus(): void } | null} */
+    /** @type {ReturnType<typeof createPicker> | null} */
     let servers = null
 
     const pk = {
@@ -53,6 +55,9 @@
       ask: '',
       /** @type {{ host: string, provider: string, label: string, from?: string } | null} */
       leave: null,
+      // the exit pressed, while the warning before a first exit is on screen
+      /** @type {{ host: string, provider: string, label: string, at: number | null } | null} */
+      note: null,
       mute: false,
       word: '',
       openedAt: 0,
@@ -105,36 +110,102 @@
     // a container that moves to another provider keeps its cookies, so that
     // move is confirmed first
     // from is set on a move to no exit, and says what the container leaves
-    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {MouseEvent} [e] */
-    function choose (next, e) {
+    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {MouseEvent} [e] @param {HTMLElement} [row] the server's row */
+    function choose (next, e, row) {
       const cur = current()
+      // a row still at its first exit has used none, so it leaves none
+      const first = fmt.tellsFirst(cur, snap.alwaysPrivate)
+      const at = e && e.detail > 0 ? e.clientY : null
       const away = next.from !== undefined
-      if (away ? fmt.asksDirect(next.from || '', snap.cookieNoteOff) : providers.asksCookieNote(cur && cur.provider, next.provider, snap.cookieNoteOff)) {
+      if (away ? fmt.asksDirect(next.from || '', snap.cookieNoteOff) : !first && providers.asksCookieNote(cur && cur.provider, next.provider, snap.cookieNoteOff)) {
         Object.assign(pk, { leave: next, mute: false, ask: '', ports: false, circAsk: false, openedAt: performance.now() })
         draw({ sel: 'leave-stay', show: true })
         return
       }
-      assign(next, false, e)
+      if (first && !away) return warn(next, at, row)
+      assign(next, false, { event: e, at })
     }
 
-    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {boolean} mute @param {MouseEvent} [event] the press */
-    async function assign (next, mute, event) {
+    /** @param {{ host: string, provider: string, label: string }} next @param {number | null} at where the pointer pressed @param {HTMLElement} [row] */
+    function warn (next, at, row) {
+      if (pk.note && pk.note.host === next.host) return
+      unwarn()
+      const dialog = /** @type {HTMLElement | null} */ (el.closest('dialog'))
+      const top = dialog ? dialog.getBoundingClientRect().top : 0
+      pk.note = { ...next, at }
+      Object.assign(pk, { ask: '', circAsk: false, openedAt: performance.now() })
+      if (row && servers) servers.tell(row, noteBox(pk.note))
+      else draw()
+      const box = byKey('close-note')
+      if (!box) {
+        // its row is not in the list
+        pk.note = null
+        return
+      }
+      // a centred dialog would move as the box makes it taller
+      if (dialog) dialog.style.marginTop = `${top}px`
+      box.focus({ preventScroll: true })
+      settle(box, at, inPopup ? POPUP_MAX : window.innerHeight - 16)
+    }
+
+    /** @param {{ host: string, provider: string }} next @returns {HTMLElement | undefined} */
+    function rowOf (next) {
+      if (next.provider !== 'mullvad' || !servers || pk.tab !== 'mullvad') return undefined
+      return /** @type {HTMLElement[]} */ ([...servers.list.querySelectorAll('.picker-row')]).find(r => r.dataset.host === next.host)
+    }
+
+    function unwarn () {
+      pk.note = null
+      if (servers) servers.untell()
+    }
+
+    /** @param {{ host: string, provider: string, label: string }} next */
+    function noteBox (next) {
+      return closeNote(fmt.closeWords(o.store, o.name, next.label, !inPopup), {
+        look: next.provider === 'tor' ? 'pp-edit ask' : 'picker-confirm',
+        busy: pk.busy,
+        go: (e) => {
+          if (!bounced(e)) assign(next, false, { event: e, warned: true })
+        },
+        back: () => {
+          const row = rowOf(next)
+          unwarn()
+          if (row) row.focus({ preventScroll: true })
+          else draw({ sel: next.provider === 'tor' ? 'tor-yes' : `row:${next.host}` })
+        }
+      })
+    }
+
+    /** @param {{ host: string, provider: string, label: string, from?: string }} next @param {boolean} mute @param {{ event?: MouseEvent, at?: number | null, warned?: boolean }} by the press, where the pointer was, and whether it answered the warning */
+    async function assign (next, mute, by) {
       if (pk.busy) return
       pk.busy = true
       setError('')
       const who = { cookieStoreId: o.store, name: o.name }
+      const { event, at = null, warned } = by
       const kind = next.provider === 'direct' || next.provider === 'remove' || next.provider === 'allow' ? next.provider : 'assign'
       const sends = {
         direct: () => parts.forceDirect({ id: o.store, name: o.name, host: next.from || '', send: o.send, event: /** @type {MouseEvent} */ (event), at: pk.openedAt }),
         remove: () => o.send({ cmd: 'unassign', ...who, gone: false, host: next.host }),
         allow: () => o.send({ cmd: 'allowBare', ...who }),
-        assign: () => o.send({ cmd: 'assign', ...who, host: next.host })
+        assign: () => parts.giveExit({ entry: current(), id: o.store, host: next.host, name: o.name, always: snap.alwaysPrivate, send: o.send, ...(warned && event ? { warned: { event, at: pk.openedAt } } : {}) })
       }
       const out = await sends[kind]()
       pk.busy = false
       if (closed || (out && out.left)) return
+      if (kind === 'assign' && !warned && out && out.code === 'tell') {
+        // the page showed an exit that is gone
+        pk.leave = null
+        await o.refresh()
+        if (closed) return
+        // the list may not be in the page until this puts it back
+        draw()
+        warn(next, at, rowOf(next))
+        return
+      }
       if (!out || !out.ok) {
         setError(fmt.failed(kind, out, inPopup))
+        unwarn()
         await o.refresh()
         if (!closed) draw({ keep: true })
         return
@@ -173,6 +244,7 @@
 
     /** @param {string} p @param {{ tab?: boolean, sel?: string, show?: boolean, initial?: boolean }} [focus] */
     function selectTab (p, focus) {
+      unwarn()
       Object.assign(pk, { tab: p, way: 'direct', sel: '', touched: false, ports: false, circAsk: false, facts: false, ask: '', leave: null, mute: false, openedAt: performance.now() })
       draw(focus || { tab: true })
       if (p === 'tor') firstLook()
@@ -226,7 +298,10 @@
         onFavorite: (host, on) => {
           o.send({ cmd: 'favorite', host, on })
         },
-        onPick: host => choose({ host, provider: 'mullvad', label: host === 'mullvad-direct' ? 'the Mullvad tunnel exit' : host }),
+        onPick: (host, row, e) => choose({ host, provider: 'mullvad', label: host === 'mullvad-direct' ? 'the Mullvad tunnel exit' : host }, e, row),
+        onDrop: () => {
+          pk.note = null
+        },
         onQuery: q => providers.alsoMatches(q, snap).map(x => h('button', { type: 'button', class: 'linkbtn', text: x.text, onclick: () => selectTab(x.tab, x.host ? { sel: `row:${x.host}`, show: true } : { tab: true }) }))
       })
       return servers
@@ -477,7 +552,7 @@
       if (rtcLine) put(panel, h('p', { class: 'sub' }, WEBRTC[0], h('strong', { text: WEBRTC[1] })))
       // the port on the button is the one it was drawn with, whatever a late look says
       const target = { host: `tor:${chosen.id}`, provider: 'tor', label: `Tor on port ${chosen.port}` }
-      put(panel, h('div', { class: 'gorow' },
+      const foot = () => h('div', { class: 'gorow' },
         acting
           ? h('button', {
               type: 'button',
@@ -491,13 +566,15 @@
               onfocus: () => {
                 pk.touched = true
               },
-              onclick: () => choose(target)
+              onclick: (/** @type {MouseEvent} */ e) => choose(target, e)
             })
           : circuitBlock(inPopup && snap.tab ? 'site' : 'all', /** @type {ContainerView} */ (cur)),
         h('button', { type: 'button', class: 'qbtn', dataK: 'facts', title: FACTS, ariaLabel: FACTS, text: '?', onclick: () => {
           pk.facts = true
           draw()
-        } })))
+        } }))
+      if (pk.note && pk.note.label !== target.label) unwarn()
+      put(panel, pk.note ? noteBox(pk.note) : foot())
       return { el: panel, focus: () => {
         const to = byKey('port')
         if (to) to.focus()
@@ -544,21 +621,24 @@
           const shared = others(host)
           const isCur = Boolean(cur) && /** @type {ContainerView} */ (cur).host === host
           const asking = pk.ask === host
+          const told = Boolean(pk.note) && /** @type {{ host: string }} */ (pk.note).host === host
           const needAsk = shared.n > 0 && !isCur
           const check = fmt.checkWords('custom', e)
           const target = { host, provider: 'custom', label: e.label }
-          put(rows, h('div', { class: `picker-rowwrap${asking ? ' open' : ''}` },
+          put(rows, h('div', { class: `picker-rowwrap${asking || told ? ' open' : ''}` },
             h('button', {
               type: 'button',
               class: 'picker-row two',
               dataK: `row:${host}`,
               dataPress: 'acts',
               ariaCurrent: isCur ? 'true' : null,
-              ariaExpanded: needAsk ? String(asking) : null,
+              ariaExpanded: told || needAsk ? String(asking || told) : null,
               ariaControls: asking ? `${prefix}-share` : null,
               onclick: (/** @type {MouseEvent} */ ev) => {
-                if (!needAsk) return choose(target)
+                if (told) return
+                if (!needAsk) return choose(target, ev)
                 if (asking && bounced(ev)) return
+                unwarn()
                 pk.ask = asking ? '' : host
                 pk.openedAt = performance.now()
                 draw({ sel: asking ? `row:${host}` : 'share-keep', show: !asking })
@@ -567,6 +647,7 @@
             h('span', { class: 'l1' }, isCur ? h('span', { ariaHidden: 'true', text: '✓' }) : null, h('span', { class: 'nm', text: e.label }), h('span', { class: 'addr', text: `${e.host}:${e.port}` })),
             h('span', { class: 'l2' }, check.warn ? h('span', { class: 'warnword', text: check.text }) : check.text),
             shared.n ? h('span', { class: 'l2', text: `used by ${shared.who}` }) : null)))
+          if (told) put(rows, noteBox(/** @type {{ host: string, provider: string, label: string }} */ (pk.note)))
           if (asking) {
             put(rows, h('div', { class: 'picker-confirm', id: `${prefix}-share`, role: 'group', ariaLabel: `Share ${e.label}?` },
               h('p', { text: `Already used by ${shared.who}. Share it and ${shared.n > 1 ? 'all of them' : 'both'} come out at the same address, which links them together.` }),
@@ -576,7 +657,7 @@
                   draw({ sel: `row:${host}` })
                 } }),
                 h('button', { type: 'button', class: 'quiet', dataK: 'share-go', dataPress: 'takes', text: 'Share anyway', onclick: (/** @type {MouseEvent} */ ev) => {
-                  if (!bounced(ev)) choose(target)
+                  if (!bounced(ev)) choose(target, ev)
                 } }))))
           }
         }
@@ -684,7 +765,7 @@
         }, fmt.MUTE),
         h('div', { class: 'row' },
           h('button', { type: 'button', class: pk.tab === 'direct' ? 'danger' : 'primary', dataK: 'leave-go', dataPress: 'takes', ariaDisabled: pk.busy ? 'true' : null, text: words.go, onclick: (/** @type {MouseEvent} */ ev) => {
-            if (!bounced(ev)) assign(next, pk.mute, ev)
+            if (!bounced(ev)) assign(next, pk.mute, { event: ev, at: ev.detail > 0 ? ev.clientY : null })
           } }),
           h('button', { type: 'button', class: 'quiet', dataK: 'leave-stay', text: words.stay, onclick: () => {
             pk.leave = null
@@ -718,12 +799,14 @@
       if (pk.leave && (pk.leave.from === undefined ? !cur : pk.leave.from !== word())) pk.leave = null
       // what stands here now is as new to the user as a tab just opened
       if (pk.word !== word()) Object.assign(pk, { word: word(), openedAt: performance.now() })
+      if (pk.note && !pk.busy && (!fmt.tellsFirst(cur) || pk.note.provider !== pk.tab)) unwarn()
       if (!inPopup) o.head(`Exit for ${o.name}`, fmt.nowWords(cur, fmt.noExitName(o.store, snap)))
 
       const about = pk.tab === 'direct'
       const dialog = inPopup ? null : /** @type {HTMLElement | null} */ (el.closest('dialog'))
       const top = dialog ? dialog.getBoundingClientRect().top : 0
-      if (dialog) dialog.style.marginTop = ''
+      const scrolled = servers ? servers.list.scrollTop : 0
+      if (dialog && !pk.note) dialog.style.marginTop = ''
       if (pk.facts && (about || pk.tab === 'tor') && !pk.leave) {
         body.replaceChildren(
           h('div', { class: 'row backbar pp-head' },
@@ -768,6 +851,10 @@
       // bring its tick under the pointer
       if (dialog && about && pk.leave) dialog.style.marginTop = `${Math.max(16, Math.min(top, window.innerHeight - dialog.offsetHeight - 16))}px`
 
+      if (servers) servers.list.scrollTop = scrolled
+      const said = pk.note && byKey('close-note')
+      if (said && pk.note) settle(said, pk.note.at, inPopup ? POPUP_MAX : window.innerHeight - 16)
+
       const tab = byKey(`tab:${pk.tab}`)
       /** @param {HTMLElement | null} to @param {boolean} [show] */
       const go = (to, show) => (to || tab || panel.el).focus({ preventScroll: !show })
@@ -804,6 +891,7 @@
       o.loadRelays().then(res => res && Array.isArray(res.relays) ? res.relays : null, () => null).then((relays) => {
         if (closed) return
         pk.relays = relays
+        if (pk.note && pk.note.provider === 'mullvad') pk.note = null
         servers = null
         const waiting = opening && pk.tab === 'mullvad' && !pk.leave && document.activeElement === byKey('tab:mullvad')
         draw(waiting ? { initial: true } : { keep: true })

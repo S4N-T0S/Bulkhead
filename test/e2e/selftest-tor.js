@@ -4,7 +4,7 @@
 // loaded ahead of background.js, points the checker table at names the
 // runner's exits carry to it and refuses anything that would leave.
 
-/* global state, blockLog, assign, unassign, probe, checkNow, recheckAll, recheckJob, setCheck, saveCustomExit, deleteCustomExit, hydrate, route, issueCheck, releaseCheck, probesInFlight, nextProbeAt, lastErrorProbe, pageFails, routedAt, providers, relayMemo:writable, relayRecheckAt:writable, onMullvad, testLookedOn, noticesAsked:writable, fetchJson:writable, log, TEST, testLookups, testOutside, UNROUTABLE_HOST, RECHECK_DELAY_MS */
+/* global state, blockLog, unassign, probe, checkNow, recheckAll, recheckJob, setCheck, saveCustomExit, deleteCustomExit, hydrate, route, issueCheck, releaseCheck, probesInFlight, nextProbeAt, lastErrorProbe, pageFails, routedAt, providers, relayMemo:writable, relayRecheckAt:writable, onMullvad, testLookedOn, noticesAsked:writable, fetchJson:writable, log, TEST, testLookups, testOutside, UNROUTABLE_HOST, RECHECK_DELAY_MS, CLOSE_SETTLE_MS */
 /* global lastBlockedPage, lastAsked, siteOfTab, addTorPort, removeTorPort, setTorEnabled, setLimitWebRTC, getHardening, getState, syncWebRTC, syncPrefetch, newCircuit, lookForTor, look, lookAfterError, looking, lookedAt, torLogins, torSeen, torPortList, tabSite, tail, tailMovedAt:writable, rerouted, scheduleProbe, exitState, TOR_USERNAME */
 
 ;(() => {
@@ -68,6 +68,50 @@
       await sleep(100)
     }
     return Boolean(cond())
+  }
+
+  // only ends a run that is stuck
+  const STUCK_MS = 60000
+
+  /** @param {string} id */
+  const waits = id => /** @type {Map<string, { word: string, why: string }>} */ (state.toClose).get(id)
+  // a step that failed does not open the row by itself
+  /** @param {string} id @returns {Promise<boolean>} */
+  const opens = async (id) => {
+    await waitFor(() => !waits(id) || /** @type {{ word: string }} */ (waits(id)).word === 'close-failed', STUCK_MS)
+    return !waits(id)
+  }
+
+  // the row cannot open before the caller has looked at it, however slow the machine
+  const holdClosing = () => {
+    const timer = globalThis.setTimeout
+    let letGo = () => {}
+    const looked = new Promise((resolve) => {
+      letGo = () => resolve(undefined)
+    })
+    globalThis.setTimeout = /** @type {any} */ ((/** @type {() => void} */ fn, /** @type {number} */ ms) => timer(ms === CLOSE_SETTLE_MS ? () => looked.then(fn) : fn, ms))
+    return () => {
+      globalThis.setTimeout = timer
+      letGo()
+    }
+  }
+
+  /** @param {number[]} ids */
+  const allGone = async ids => (await Promise.all(ids.map(id => browser.tabs.get(id).then(() => false, () => true)))).every(Boolean)
+  /** @param {() => Promise<boolean>} cond */
+  async function until (cond) {
+    const end = Date.now() + STUCK_MS
+    while (Date.now() < end && !await cond()) await sleep(100)
+    return cond()
+  }
+
+  // gives an exit as the pages do, then waits for its closing step
+  const giveExit = globalThis.assign
+  /** @param {string} id @param {string} host */
+  const assign = async (id, host) => {
+    const out = await giveExit(id, host, undefined, true)
+    if (out.ok && !await opens(id)) t(`FAIL closing step of ${id}: ${JSON.stringify(waits(id))}`)
+    return out
   }
 
   /** @param {string} path */
@@ -787,8 +831,13 @@
     const onionLine = dlg().querySelector('.torrows').textContent.includes('No ordinary website is contacted.')
     const untouched = (await assignments()) === held && !cfg(pickId)
     inDlg('tor-yes').click()
-    await waitFor(() => cfg(pickId), 5000)
-    await waitFor(() => !dlg().open, 3000)
+    // a first exit, so the page says first what happens
+    await waitFor(() => inDlg('close-go'), STUCK_MS)
+    await sleep(500)
+    if (inDlg('close-go')) inDlg('close-go').click()
+    await waitFor(() => cfg(pickId), STUCK_MS)
+    await waitFor(() => !dlg().open, STUCK_MS)
+    if (!await opens(pickId)) t('FAIL closing step of bh-pick')
     t(`G tor tab opened=${opened} mullvad=${askedMullvad} listed=${listed} arrowed=${arrowed} chosen=${chosen} onion=${onionLine} stored=${untouched ? 'no' : 'CHANGED'} pressed=${cfg(pickId) && cfg(pickId).host === `tor:${second.id}`} closed=${!dlg().open}`)
     const after = (await browser.storage.local.get('containers')).containers
     await browser.storage.local.set({ containers: { ...after, ...Object.fromEntries(onIt.map(c => [c, allExits[c]])) } })
@@ -862,6 +911,9 @@
     const portWords = /Port \d+ is already in the list\./.test(String(notAdded[0].error)) && /already in the list/.test(String(notAdded[1].error)) && /between 1 and 65535/.test(String(notAdded[2].error))
     t(`T ports added=${added.every(a => a.ok)} listed=${torPortList.map(p => p.port).join(',') === `9050,9150,${P1},${P2},${TEST.shut}`} check=${torPortList.map(p => p.check).join(',')} label=${torPortList[2].label}/${torPortList[3].label.length} refused=${notAdded.map(r => r.ok ? 'TAKEN' : 'no').join(',')} words=${portWords}`)
 
+    // torA has an exit first, so that the press below is from one to another
+    const plainFirst = await exitOn('tor first', 'exit-1', 'off')
+    await put(torA, `custom:${plainFirst}`)
     await setLimitWebRTC(false)
     /** @type {string[]} */
     const order = []
@@ -1297,6 +1349,38 @@
     await stage(torA, 'x'.repeat(500))
     const heard = lastBlockedPage !== shownBefore && lastBlockedPage !== null && lastBlockedPage.container === torA && lastBlockedPage.reason === 'x'.repeat(64)
     t(`T staged page other=${unheard} own=${heard}`)
+
+    const newcomer = await container('bh-tor-first')
+    const loginsBefore = await passwords('tor-1', 'page-7')
+    const newcomerAt = Date.now()
+    /** @type {number[]} */
+    const newcomerTabs = []
+    /** @param {browser.tabs.Tab} tab */
+    const newcomerSeen = (tab) => {
+      if (tab.cookieStoreId === newcomer) newcomerTabs.push(Number(tab.id))
+    }
+    browser.tabs.onCreated.addListener(newcomerSeen)
+    const newcomerLetGo = holdClosing()
+    const newcomerOut = await giveExit(newcomer, hostA, undefined, true)
+    const earlyTab = await browser.tabs.create({ url: page(7, '/ok?bulkhead-tor-first-early'), cookieStoreId: newcomer, active: false })
+    await waitFor(() => outcomeOf('bulkhead-tor-first-early') === 'completed' || (lastBlockedPage && lastBlockedPage.container === newcomer), STUCK_MS)
+    await browser.tabs.remove(Number(earlyTab.id)).catch(() => null)
+    const newcomerReason = lastBlockedPage && lastBlockedPage.container === newcomer ? lastBlockedPage.reason : 'NONE-LEAKED'
+    newcomerLetGo()
+    const newcomerOpen = await opens(newcomer)
+    const newcomerTook = Date.now() - newcomerAt
+    browser.tabs.onCreated.removeListener(newcomerSeen)
+    const newcomerHelpers = newcomerTabs.filter(id => id !== earlyTab.id)
+    const newcomerGone = await until(() => allGone(newcomerHelpers))
+    const lateTab = await browser.tabs.create({ url: page(7, '/ok?bulkhead-tor-first-late'), cookieStoreId: newcomer, active: false })
+    await waitFor(() => outcomeOf('bulkhead-tor-first-late') !== 'none', STUCK_MS)
+    // time for one that should not arrive
+    await sleep(500)
+    await browser.tabs.remove(Number(lateTab.id)).catch(() => null)
+    const newLogins = (await passwords('tor-1', 'page-7')).filter(l => !loginsBefore.includes(l))
+    t(`T first ok=${newcomerOut.ok} blocked=${newcomerReason} tabs=${newcomerHelpers.length} gone=${newcomerGone} open=${newcomerOpen} early=${await arrived('bulkhead-tor-first-early')} late=${await arrived('bulkhead-tor-first-late')} login=${newLogins.length === 1 && newLogins[0] === pw(newcomer, 7)} direct=${await direct('bulkhead-tor-first')} took=${newcomerTook}`)
+    await unassign(newcomer)
+    await browser.contextualIdentities.remove(newcomer).catch(() => null)
 
     for (const id of [torA, torB, torC]) await unassign(id)
     await waitFor(() => !cfg(torA) && !cfg(torB) && !cfg(torC), 5000)

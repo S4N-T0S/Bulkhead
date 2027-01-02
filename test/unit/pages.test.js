@@ -221,6 +221,8 @@ test('a blocked page that waited for an exit does not load by itself once its co
     ['proxy-unverified', snap(exit(false, 'proxy-unverified'))],
     ['not-ready', snap(exit(false, 'proxy-unverified'))],
     ['proxy-down', snap(exit(false, 'proxy-down', { health: 'down' }))],
+    ['closing', snap(exit(false, 'closing'))],
+    ['close-failed', snap(exit(false, 'close-failed', { closeWhy: 'closed' }))],
     ['rerouted', snap(exit(false, 'proxy-unverified'))],
     // a blocked number, also where the page was opened while Bulkhead started
     ['no-proxy', snap(undefined, { removed: true })],
@@ -266,11 +268,55 @@ test('a page another proxy took from Force direct says so, and then offers Try a
   assert.deepEqual(page.went, [TARGET])
 })
 
+test('a page of a row that is closing loads by itself once the row opens, and one that could not be closed has a press for another try', LIMIT, async () => {
+  for (const opens of [exit(true, 'unchecked', { check: 'off', health: 'unchecked' }), exit(true, 'ok')]) {
+    let st = snap(exit(false, 'closing', { health: opens.health }))
+    const page = await blockedPage('closing', () => st)
+    assert.deepEqual([page.went, page.shows(), page.text('status')], [[], ['Switching', 'Re-check and retry'], ''])
+    st = snap(exit(false, 'close-failed', { closeWhy: 'closed', health: opens.health }))
+    await page.tick()
+    assert.deepEqual([page.went, page.shows(), page.text('status')], [[], ['Switching failed', 'Try again'], ''])
+    const asked = page.sent.length
+    await page.press('retry')
+    assert.deepEqual(page.sent.slice(asked).map((/** @type {any} */ m) => m.cmd), ['probe', 'getState'])
+    assert.deepEqual(page.sent[asked], { cmd: 'probe', cookieStoreId: ID, tabId: 4 })
+    assert.deepEqual([page.went, page.text('status')], [[], 'Still blocked.'])
+    st = snap(opens)
+    await page.tick()
+    assert.deepEqual(page.went, [TARGET])
+  }
+  const stuck = await blockedPage('close-failed', () => snap(exit(false, 'close-failed', { closeWhy: 'isolation' })))
+  assert.deepEqual([stuck.went, stuck.shows()], [[], ['Switching failed', '']])
+  // a page stopped for something else keeps up as well
+  const other = await blockedPage('no-proxy', () => snap(exit(false, 'closing')))
+  assert.deepEqual(other.shows(), ['Switching', 'Re-check and retry'])
+  const PRIV = 'firefox-private'
+  const waits = await blockedPage('closing', () => ({ ...snap(), containers: { [PRIV]: exit(false, 'closing', { closeWhy: 'window' }) } }), { id: PRIV })
+  assert.match(waits.text('explain'), /^Waiting for a private window\. /)
+})
+
+test('the button that loads the page is the main one on Force direct, and a page that waits for a window keeps its own', LIMIT, async () => {
+  let st = snap(exit(false, 'closing', { closeWhy: 'window' }))
+  const page = await blockedPage('closing', () => st)
+  /** @type {Record<string, unknown>} */
+  const main = {}
+  for (const el of ['options', 'load']) {
+    page.$(el).classList = { toggle: (/** @type {string} */ name, /** @type {boolean} */ on) => {
+      if (name === 'primary') main[el] = on
+    } }
+  }
+  await page.tick()
+  assert.deepEqual([page.shows(), main], [['Switching', 'Re-check and retry'], { options: false, load: false }])
+  st = snap(DIRECT)
+  await page.tick()
+  assert.deepEqual([page.shows(), main], [['Force direct is on', 'Load without an exit'], { options: false, load: true }])
+})
+
 test('a page in the tab of another container never loads by itself, and is not told that it was allowed without an exit', LIMIT, async () => {
   const from = { id: 'firefox-container-2', own: ID }
-  let st = snap(exit(false, 'check-taken'))
-  const page = await blockedPage('check-taken', () => st, from)
-  assert.deepEqual([page.went, page.shows()], [[], ['Another proxy took the check', 'Re-check and retry']])
+  let st = snap(exit(false, 'closing'))
+  const page = await blockedPage('closing', () => st, from)
+  assert.deepEqual([page.went, page.shows()], [[], ['Switching', 'Re-check and retry']])
   st = snap(exit(true, 'ok'))
   for (let i = 0; i < 2; i++) await page.tick()
   assert.deepEqual(page.went, [])
@@ -285,11 +331,12 @@ test('a page in the tab of another container never loads by itself, and is not t
   assert.deepEqual([freed.went, freed.$('reason').title, other.join().includes('Load without an exit')], [[], 'unknown', false])
 })
 
+const GOES = { cmd: 'assign', cookieStoreId: ID, host: ON_EXIT.host, name: 'Work' }
 const ON_IT = { cmd: 'forceDirect', cookieStoreId: ID, name: 'Work', host: 'none' }
 /** @param {object} [over] @param {object} [on] the control */
-const click = (over = {}, on = { k: 'direct-go', press: 'takes' }) => ({ isTrusted: true, detail: 1, clientY: 100, ...over, currentTarget: { dataset: on } })
+const click = (over = {}, on = { k: 'close-go', press: 'takes' }) => ({ isTrusted: true, detail: 1, clientY: 100, ...over, currentTarget: { dataset: on } })
 
-// the sender on a clock of the test
+// the two senders on a clock of the test
 const senders = (answer = () => /** @type {any} */ ({ ok: true })) => {
   /** @type {any[]} */
   const sent = []
@@ -299,8 +346,28 @@ const senders = (answer = () => /** @type {any} */ ({ ok: true })) => {
     sent.push({ ...msg })
     return answer()
   }
-  return { sent, clock, force: (/** @type {any} */ x) => ctx.parts.forceDirect({ id: ID, name: 'Work', host: 'none', send, ...x }) }
+  return { sent, clock, give: (/** @type {any} */ x) => ctx.parts.giveExit({ id: ID, host: ON_EXIT.host, name: 'Work', send, ...x }), force: (/** @type {any} */ x) => ctx.parts.forceDirect({ id: ID, name: 'Work', host: 'none', send, ...x }) }
 }
+
+test('an exit goes to a row with none only from the button of the warning, and a page that was behind is told so', LIMIT, async () => {
+  const first = [undefined, DIRECT, { ...ON_EXIT, host: '', gate: { open: false, reason: 'no-proxy' } }, exit(false, 'close-failed')]
+  const later = [exit(true, 'ok'), exit(false, 'proxy-down', { health: 'down' }), exit(false, 'closing'), exit(false, 'closing', { closeWhy: 'window' })]
+  for (const entry of later) {
+    const s = senders()
+    assert.deepEqual([{ ...await s.give({ entry }) }, s.sent], [{ ok: true }, [GOES]])
+  }
+  const behind = senders(() => ({ ok: false, code: 'tell' }))
+  assert.deepEqual([{ ...await behind.give({ entry: later[0] }) }, behind.sent], [{ ok: false, code: 'tell' }, [GOES]])
+  for (const entry of first) {
+    const s = senders()
+    assert.deepEqual([{ ...await s.give({ entry }) }, s.sent], [{ ok: false, code: 'tell' }, []])
+    for (const warned of [
+      { event: click(), at: undefined }, { event: click(), at: 9_700 }, { event: click({ detail: 2 }), at: 1 },
+      { event: click({}, { k: 'close-go', press: 'acts' }), at: 1 }, { event: click({}, { k: 'row:x', press: 'takes' }), at: 1 }, { event: undefined, at: 1 }
+    ]) assert.deepEqual([{ ...await s.give({ entry, warned }) }, s.sent], [{ ok: false, left: true }, []], JSON.stringify(warned))
+    assert.deepEqual([{ ...await s.give({ entry, warned: { event: click(), at: 1 } }) }, s.sent], [{ ok: true }, [{ ...GOES, told: true }]])
+  }
+})
 
 test('Force direct is sent from one place, and only by a real first press of a guarded control that says since when it is there', LIMIT, async () => {
   const s = senders()
@@ -339,6 +406,7 @@ const pickerOn = async (w, tab, o = {}) => {
   const done = { n: 0 }
   const send = async (/** @type {any} */ msg) => {
     if (msg.cmd !== 'lookForTor') sent.push({ ...msg })
+    // past the wrapper of the rig, which would add the mark
     return JSON.parse(JSON.stringify(await w.listeners.message[0](msg, sender)))
   }
   const read = async () => JSON.parse(JSON.stringify(await w.message({ cmd: 'getState', ...(sender === POPUP ? { tabId: 4 } : {}) }, sender)))
@@ -437,6 +505,7 @@ test('the last tab turns Force direct on, off and to no exit, with a question wh
         await page.press('leave-go')
       }
       assert.deepEqual([page.sent.length, page.done.n, await at(w)], [1, 1, to], what)
+      assert.equal('told' in page.sent[0], false, what)
       if (to !== 'direct') continue
       const off = await pickerOn(w, 'direct')
       await off.press('direct-off')
@@ -445,12 +514,105 @@ test('the last tab turns Force direct on, off and to no exit, with a question wh
   }
 })
 
+test('a first exit from the picker waits for the warning, also with "Do not show again" ticked, and one from exit to exit does not', LIMIT, async () => {
+  for (const sender of [SETTINGS, POPUP]) {
+    for (const ticked of [false, true]) {
+      const w = world({ customExits: [CUSTOM, SPARE], cookieNoteOff: ticked })
+      w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+      await w.advance(50)
+      const page = await pickerOn(w, 'custom', { sender })
+      const row = `row:custom:${CUSTOM.id}`
+      await page.press(row)
+      assert.deepEqual([page.sent, page.find('close-go').textContent], [[], 'Use ssh box'])
+      await page.press('close-go', 100)
+      await page.press(row)
+      assert.deepEqual(page.sent, [])
+      await page.press('close-back')
+      assert.deepEqual([page.sent, page.find('close-go')], [[], undefined])
+      await page.press(row)
+      await page.press(`row:custom:${SPARE.id}`)
+      assert.deepEqual([page.sent, page.find('close-go').textContent], [[], 'Use spare'])
+      await page.press('close-go')
+      assert.deepEqual([page.sent, page.done.n], [[{ cmd: 'assign', cookieStoreId: ID, host: `custom:${SPARE.id}`, name: ID, told: true }], 1])
+
+      const next = await pickerOn(w, 'custom', { sender })
+      await next.press(row)
+      assert.deepEqual([next.sent, next.find('close-go')], [[{ cmd: 'assign', cookieStoreId: ID, host: `custom:${CUSTOM.id}`, name: ID }], undefined])
+    }
+  }
+})
+
+test('a picker that still shows an exit taken off elsewhere sends no mark, and then shows the warning for the same exit', LIMIT, async () => {
+  const w = world({ containers: { [ID]: STORED }, customExits: [CUSTOM, SPARE] })
+  await w.advance(50)
+  const page = await pickerOn(w, 'custom')
+  await w.message({ cmd: 'unassign', cookieStoreId: ID, name: ID, gone: false, host: ON_EXIT.host }, SETTINGS)
+  await page.press(`row:custom:${SPARE.id}`)
+  const press = { cmd: 'assign', cookieStoreId: ID, host: `custom:${SPARE.id}`, name: ID }
+  assert.deepEqual([page.sent, page.done.n, page.find('close-go').textContent], [[press], 0, 'Use spare'])
+  await page.press('close-go')
+  assert.deepEqual([page.sent, page.done.n], [[press, { ...press, told: true }], 1])
+})
+
+test('a blocked page whose exit was removed while its row was closing says so, and offers no try that does nothing', LIMIT, async () => {
+  for (const before of [exit(false, 'close-failed', { closeWhy: 'closed' }), exit(false, 'close-failed', { closeWhy: 'isolation' }), exit(false, 'closing')]) {
+    let st = snap(before)
+    const page = await blockedPage(before.gate.reason, () => st)
+    st = snap()
+    await page.tick()
+    assert.deepEqual([page.went, page.shows()[1], page.text('explain'), page.text('exit')], [[], '', 'The exit was removed before Bulkhead finished switching. Open the page again to load it without an exit.', 'Follow Firefox'])
+  }
+  const held = await blockedPage('no-proxy', () => snap(undefined, { removed: true, heldDirect: [ID] }))
+  assert.equal(held.text('exit'), 'Not set')
+})
+
 test('a page another proxy took from Force direct speaks of no exit, also where the other proxy is gone at its first look', LIMIT, async () => {
   const taken = snap(DIRECT, { reroutedTabs: { 4: { id: ID, via: '192.0.2.1:8080', at: 1, main: true } } })
   for (const st of [taken, snap(DIRECT)]) {
     const page = await blockedPage('rerouted', () => st)
     assert.match(page.text('explain'), /Force direct allows none, so Bulkhead stopped it\. To use that proxy here, turn off Force direct\./)
     assert.doesNotMatch(page.text('explain'), /The exit is fine/)
+  }
+})
+
+test('a move to a Mullvad server shows the warning in place of the cookie question where the exit was taken off elsewhere', LIMIT, async () => {
+  for (const sender of [SETTINGS, POPUP]) {
+    const w = world({ containers: { [ID]: STORED }, customExits: [CUSTOM] })
+    w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+    await w.advance(50)
+    const page = await pickerOn(w, 'mullvad', { sender })
+    await page.press('mullvad-direct')
+    assert.deepEqual([page.sent, Boolean(page.find('leave-go'))], [[], true])
+    await w.message({ cmd: 'unassign', cookieStoreId: ID, name: ID, gone: false, host: ON_EXIT.host }, SETTINGS)
+    await page.press('leave-go')
+    const press = { cmd: 'assign', cookieStoreId: ID, host: 'mullvad-direct', name: ID }
+    const go = page.find('close-go')
+    assert.deepEqual([page.sent, page.done.n, page.find('leave-go'), go && go.textContent], [[press], 0, undefined, 'Use the Mullvad tunnel exit'])
+    await page.press('close-go')
+    assert.deepEqual([page.sent, page.done.n], [[press, { ...press, told: true }], 1])
+  }
+})
+
+test('the warning before Tor goes away when another port is chosen above it, and a press assigns the port its button names', LIMIT, async () => {
+  for (const sender of [SETTINGS, POPUP]) {
+    const w = world({ torPorts: [{ id: 'tor', check: 'local' }, { id: 'browser', check: 'local' }] })
+    w.tabs = [{ id: 4, cookieStoreId: ID, url: 'https://example.com/' }]
+    await w.advance(50)
+    const page = await pickerOn(w, 'tor', { sender })
+    await page.press('port')
+    await page.press('row:tor:tor')
+    await page.press('tor-yes')
+    assert.equal(page.find('close-go').textContent, 'Use Tor on port 9050')
+    await page.press('port')
+    await page.press('row:tor:tor')
+    assert.equal(page.find('close-go').textContent, 'Use Tor on port 9050')
+    await page.press('port')
+    await page.press('row:tor:browser')
+    assert.deepEqual([page.sent, page.find('close-go')], [[], undefined])
+    await page.press('tor-yes')
+    assert.equal(page.find('close-go').textContent, 'Use Tor on port 9150')
+    await page.press('close-go')
+    assert.deepEqual(page.sent, [{ cmd: 'assign', cookieStoreId: ID, host: 'tor:browser', name: ID, told: true }])
   }
 })
 
@@ -464,6 +626,96 @@ test('Force direct goes out with the exit the question named, and is refused whe
   await page.press('leave-go')
   assert.deepEqual([page.sent, page.done.n], [[{ cmd: 'forceDirect', cookieStoreId: ID, name: ID, host: ON_EXIT.host }], 0])
   assert.equal((await w.message(rowIn, SETTINGS)).containers[ID].host, `custom:${SPARE.id}`)
+})
+
+// the popup or Settings on the real background, where the test can change what getState answers
+/** @param {any} w @param {any} sender @param {(st: any, msg: any) => any} over @param {any} [more] */
+const pageOn = async (w, sender, over, more) => {
+  const clock = { t: 10_000 }
+  /** @type {any[]} */
+  const sent = []
+  const message = async (/** @type {any} */ msg) => {
+    if (!/^(get|settings|take)/.test(msg.cmd)) sent.push({ ...msg })
+    const out = await w.listeners.message[0](msg, sender)
+    return msg.cmd === 'getState' ? over(JSON.parse(JSON.stringify(out)), msg) : out
+  }
+  const page = open({ message }, sender, ['ui/parts.js'], { performance: { now: () => clock.t }, createProviderPicker: () => null, ...more })
+  /** @type {Function} */
+  let tick = () => null
+  page.ctx.window.setInterval = (/** @type {Function} */ fn) => {
+    tick = fn
+    return 1
+  }
+  page.ctx.setInterval = page.ctx.window.setInterval
+  page.ctx.window.clearTimeout = () => null
+  page.ctx.browser.tabs.query = async () => [{ id: 4, cookieStoreId: 'firefox-default' }]
+  page.ctx.browser.contextualIdentities.query = async () => [{ cookieStoreId: ID, name: 'Work', colorCode: '#37adff' }]
+  run(page.ctx, sender === POPUP ? 'popup/popup.js' : 'options/options.js')
+  await settle()
+  const root = page.$(sender === POPUP ? 'view' : 'container-rows')
+  const find = (/** @type {string} */ k) => root.querySelectorAll().find((/** @type {any} */ el) => el.dataset.k === k)
+  return {
+    sent, find, root, $: page.$,
+    asking: () => page.ctx.document.body.classList.contains('asking'),
+    tick: async () => {
+      tick()
+      await settle()
+    },
+    press: async (/** @type {string} */ k, el = find(k)) => {
+      clock.t += 1000
+      assert.ok(el, k)
+      clickOn(el)
+      await settle()
+    }
+  }
+}
+
+test('damaged settings noticed under the warning of the tunnel button take the warning away and show the way to Settings', LIMIT, async () => {
+  const w = world({ prefsAck: true, prefsAckCount: 3 })
+  await w.advance(50)
+  let over = {}
+  const page = await pageOn(w, POPUP, st => ({ ...st, ...over }))
+  await page.press('tunnel')
+  assert.deepEqual([page.asking(), Boolean(page.find('close-back')), page.find('strip:damaged')], [true, true, undefined])
+  over = { damaged: 'null', damagedSince: 'running' }
+  await page.tick()
+  assert.deepEqual([page.asking(), page.find('close-note'), Boolean(page.find('strip:damaged')), page.sent], [false, undefined, true, []])
+})
+
+test('the warning of the tunnel button sends its press once, however long the popup waits for the state after it', LIMIT, async () => {
+  for (const ok of [true, false]) {
+    const w = world({ prefsAck: true, prefsAckCount: 3 })
+    await w.advance(50)
+    /** @type {Function | null} */
+    let answer = null
+    let slow = false
+    const page = await pageOn(w, POPUP, async (st) => {
+      if (slow) await new Promise(resolve => (answer = resolve))
+      return st
+    })
+    await page.press('tunnel')
+    const go = page.find('close-go')
+    slow = true
+    if (!ok) {
+      w.ctx.browser.storage.local.set = async () => {
+        throw new Error('no')
+      }
+    }
+    await page.press('close-go')
+    await w.advance(20)
+    await page.press('close-go', go)
+    await w.advance(20)
+    assert.deepEqual(page.sent, [{ cmd: 'assign', cookieStoreId: 'firefox-default', host: 'mullvad-direct', told: true }], String(ok))
+    slow = false
+    if (answer) /** @type {Function} */ (answer)()
+    await settle()
+    assert.deepEqual([page.asking(), page.find('close-note'), Boolean(page.find('change')), Boolean(page.find('tunnel'))], [false, undefined, ok, !ok])
+    if (ok) continue
+    // the button is alive again
+    await page.press('tunnel')
+    await page.press('close-go')
+    assert.equal(page.sent.length, 2)
+  }
 })
 
 test('"Try again" on a page taken from an exit loads nothing while the page still speaks of that exit and the container is on Force direct', LIMIT, async () => {
@@ -513,4 +765,116 @@ test('a press on the blocked page tells a container Firefox lists from a deleted
     await page.tick()
     assert.equal(page.text('reason'), says)
   }
+})
+
+test('in Settings a row that could not be closed has its other try where that can help, and Force direct is turned off by its own word', LIMIT, async () => {
+  const w = world({ prefsAck: true, prefsAckCount: 3 })
+  await w.advance(50)
+  const card = { init () {}, render () {}, refresh () {}, unsaved () {} }
+  const at = (/** @type {any} */ c) => pageOn(w, SETTINGS, st => ({ ...st, containers: { [ID]: c } }), { resetCard: card, providerCards: card })
+  for (const why of ['closed', 'tabs-off', 'failed']) {
+    const page = await at(exit(false, 'close-failed', { closeWhy: why }))
+    assert.equal(page.find(`re:${ID}`).textContent, 'Try again', why)
+    assert.match(page.root.textContent, /Try again opens a tab here once more, and it closes by itself\./)
+    await page.press(`re:${ID}`)
+    assert.deepEqual(page.sent, [{ cmd: 'probe', cookieStoreId: ID }])
+  }
+  for (const c of [exit(false, 'close-failed', { closeWhy: 'isolation' }), exit(false, 'close-failed', { closeWhy: 'unread' }), exit(false, 'closing')]) {
+    const page = await at(c)
+    assert.deepEqual([page.find(`re:${ID}`), Boolean(page.find(`st:${ID}`)), /Try again/.test(page.root.textContent)], [undefined, true, false], c.closeWhy)
+  }
+  const page = await at(DIRECT)
+  await page.press(`dx:${ID}`)
+  assert.deepEqual(page.sent, [{ cmd: 'unassign', cookieStoreId: ID, name: 'Work', gone: false, host: 'direct' }])
+})
+
+test('the blocked page names removing the exit only where Bulkhead takes that press', LIMIT, async () => {
+  for (const [why, says] of [
+    ['failed', 'Bulkhead could not finish closing connections opened here before an exit was set. Press Try again. If this stays blocked, restart Firefox. If another'],
+    ['isolation', 'First-party isolation was on in Firefox, so Bulkhead cannot make sure that old connections are closed. Restart Firefox.']
+  ]) {
+    const c = exit(false, 'close-failed', { closeWhy: why })
+    const twice = await blockedPage('close-failed', () => snap(c, { made: [ID] }))
+    assert.ok(twice.text('explain').startsWith(says), twice.text('explain'))
+    assert.doesNotMatch(twice.text('explain'), /remove/)
+    const free = await blockedPage('close-failed', () => snap(c, { made: ['firefox-container-2'] }))
+    assert.match(free.text('explain'), / or remove the exit\./)
+    assert.deepEqual(twice.shows(), free.shows())
+  }
+})
+
+test('the blocked page of a number given out twice is told so by the background, and does not name removing the exit', LIMIT, async () => {
+  const from = (id = ID) => ({ id: 'bulkhead@test', url: `${BASE}blocked/blocked.html?reason=close-failed&container=${id}`, tab: { id: 4, cookieStoreId: id } })
+  for (const isolated of [true, 'x']) {
+    for (const twice of [true, false]) {
+      const w = world(twice ? { containers: { [ID]: STORED }, customExits: [CUSTOM] } : { customExits: [CUSTOM] })
+      await w.advance(50)
+      if (twice) w.fire('identityCreated', { contextualIdentity: { cookieStoreId: ID, name: ID } })
+      await w.advance(50)
+      w.isolated = isolated
+      assert.equal((await w.message({ cmd: 'assign', cookieStoreId: ID, host: ON_EXIT.host, name: ID }, SETTINGS)).ok, true)
+      await w.advance(50)
+      const page = await blockedPage('close-failed', () => w.message({ cmd: 'getState', tabId: 4 }, from()))
+      assert.equal(page.shows()[0], 'Switching failed')
+      assert.match(page.text('explain'), twice ? /Restart Firefox\.$/ : /Restart Firefox, or remove the exit\.$/)
+      const out = await w.message({ cmd: 'unassign', cookieStoreId: ID, name: ID, gone: false, host: ON_EXIT.host }, SETTINGS)
+      assert.equal(out.ok, !twice, JSON.stringify(out))
+      assert.equal('made' in await w.message({ cmd: 'getState', tabId: 4 }, from('firefox-container-2')), false)
+    }
+  }
+})
+
+test('the blocked page is told of its own container\'s number, and of no other that was given out twice', LIMIT, async () => {
+  const ids = [ID, 'firefox-container-2']
+  const w = world({ containers: Object.fromEntries(ids.map(id => [id, STORED])), customExits: [CUSTOM] })
+  await w.advance(50)
+  for (const id of ids) w.fire('identityCreated', { contextualIdentity: { cookieStoreId: id, name: id } })
+  await w.advance(50)
+  w.isolated = true
+  for (const id of ids) assert.equal((await w.message({ cmd: 'assign', cookieStoreId: id, host: ON_EXIT.host, name: id }, SETTINGS)).ok, true)
+  assert.deepEqual([...(await w.message({ cmd: 'getState' }, SETTINGS)).made], ids)
+  for (const id of ids) {
+    const page = { id: 'bulkhead@test', url: `${BASE}blocked/blocked.html?reason=close-failed&container=${id}`, tab: { id: 4, cookieStoreId: id } }
+    assert.deepEqual([...(await w.message({ cmd: 'getState', tabId: 4 }, page)).made], [id])
+  }
+})
+
+// a browser in which every window is private, always
+/** @param {Record<string, unknown>} store @param {boolean} [always] */
+const lasting = (store, always = true) => world(store, [], (b) => {
+  b.extension.inIncognitoContext = always
+  b.extension.isAllowedIncognitoAccess = async () => true
+  if (always) b.windows.getAll = async () => [{ id: 1, type: 'normal', incognito: true }]
+})
+
+test('where every window is always private the picker sends a first exit at the first press, as it does for another exit', LIMIT, async () => {
+  for (const sender of [SETTINGS, POPUP]) {
+    for (const id of ['firefox-private', 'firefox-default']) {
+      const w = lasting({ customExits: [CUSTOM] })
+      await w.advance(50)
+      const page = await pickerOn(w, 'custom', { sender, id })
+      await page.press(`row:${ON_EXIT.host}`)
+      assert.deepEqual([page.find('close-note'), page.sent, page.done.n], [undefined, [{ cmd: 'assign', cookieStoreId: id, host: ON_EXIT.host, name: id }], 1])
+      assert.equal((await w.message(rowIn, SETTINGS)).containers[id].gate.open, true)
+
+      const other = lasting({ customExits: [CUSTOM] }, false)
+      await other.advance(50)
+      const asks = await pickerOn(other, 'custom', { sender, id })
+      await asks.press(`row:${ON_EXIT.host}`)
+      assert.deepEqual([Boolean(asks.find('close-note')), asks.sent, asks.done.n], [true, [], 0])
+    }
+  }
+  const s = senders()
+  assert.deepEqual([{ ...await s.give({ entry: undefined, always: true }) }, s.sent], [{ ok: true }, [GOES]])
+})
+
+test('where every window is always private the tunnel button of the popup gives the exit at once', LIMIT, async () => {
+  const w = lasting({ prefsAck: true, prefsAckCount: 3 })
+  await w.advance(50)
+  const page = await pageOn(w, POPUP, st => st)
+  await page.press('tunnel')
+  await w.advance(20)
+  await settle()
+  assert.deepEqual([page.asking(), page.find('close-note'), Boolean(page.find('change'))], [false, undefined, true])
+  assert.deepEqual(page.sent, [{ cmd: 'assign', cookieStoreId: 'firefox-default', host: 'mullvad-direct' }])
 })
